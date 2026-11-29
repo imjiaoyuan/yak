@@ -10,13 +10,16 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 - [Tools](#tools)
 - [Attachments](#attachments)
 - [Sessions](#sessions)
+- [Session tree](#session-tree)
 - [Skills](#skills)
 - [Prompt templates](#prompt-templates)
 - [Providers and models](#providers-and-models)
 - [Tuning the agent](#tuning-the-agent)
 - [The --json interface](#the---json-interface)
+- [The --rpc control mode](#the---rpc-control-mode)
+- [Session names](#session-names)
+- [HTML export](#html-export)
 - [Plugins](#plugins)
-- [Semantics](#semantics)
 
 ## The interactive session
 
@@ -27,6 +30,8 @@ Ctrl-c or esc interrupts a running task. There is no input surface while it work
 If the response stream drops after any answer text, thinking or tool-call output, yak saves the partial response and reports the failure. Unfinished tool calls are recorded as interrupted and never executed. Automatic stream recovery makes a bounded retry only before any output; no continuation instruction is inserted into the thread. A connection that sends no body bytes for 300 seconds reports an idle timeout.
 
 A project instructions file (`AGENTS.md` / `AGENTS.override.md` / `CLAUDE.md`, the nearest walking up from the working directory, `AGENTS.override.md` winning) rides the system prompt whole; the banner shows which one is in play.
+
+Rendering is on only for a real terminal: answers stream as markdown with a left margin, and piped output is the raw text. Reasoning is never printed — a dim `thinking ... end` line just marks that it happened.
 
 ## Per-run flags
 
@@ -50,7 +55,7 @@ The agent runs automatically: it does whatever it needs without asking. What sto
 
 **Your blacklist file: remove or add freely.** `~/.yak/blacklist` for every project, plus `.yak/blacklist` in one repo (its lines win). This layer only *adds* refusals on top of the hardcoded ones. Ordinary `rm` is **not** refused by default: deleting files is normal work. Each line is a command word (`deploy` stops `deploy x` and `echo hi | deploy`), a whole segment (`git push --force origin main`), a glob (`mkfs*`), or `!pattern` to re-allow. The file is seeded with `rm` and `git push --force*` plus the syntax as comments; deleting it just resets it to those rules. It is a prompt, not a fence: the check is lexical, so a command a shell builds at runtime is not seen, and neither is a command an extension tool runs for itself.
 
-A blacklist ask shows a prompt with the matched pattern highlighted. Type `a` to spare that pattern for the rest of the session. In a non-interactive run (`--json`) there is no terminal to answer at, so an ask fails closed and the call is denied. `--approval allow` answers every ask-list prompt with allow instead — meant for unattended children (a subagent driving a child `yak`): the hardcoded refusals above still deny whatever the flag says, and the interactive session never needs it.
+A blacklist ask shows a prompt with the matched pattern highlighted. Type `a` to spare that pattern for the rest of the session. A `tools` policy set to `prompt` shows the same y/n/a prompt without a pattern; there `a` allows that tool itself for the session. In a non-interactive run (`--json`) there is no terminal to answer at, so an ask fails closed and the call is denied. `--approval allow` answers every ask-list prompt with allow instead — meant for unattended children (a subagent driving a child `yak`): the hardcoded refusals above still deny whatever the flag says, and the interactive session never needs it.
 
 ## Tools
 
@@ -66,7 +71,7 @@ For JSON and JSONL, append `?q=<filter>` to the path and the file is queried ins
 
 `webfetch <url>` (example extension) grabs a page and returns it as text (HTML stripped, http(s) only, proxies honoured) so the agent can read docs without a shell.
 
-`edit` applies one or more exact-match replacements in one call; `write` creates or overwrites a file. Under context pressure an oversized tool result is cut to its head and tail with a note naming what was dropped: the full text stays in the session log, and the model can re-run the command or re-read the file when it needs the middle back.
+`edit` applies one or more exact-match replacements in one call; `write` creates or overwrites a file. Under context pressure an oversized tool result is cut to its head and tail with a note naming what was dropped; the full text is written to a private file under the user tmp directory and the note names it (`Full output: <path>`) — a failed write is reported in the result — so `read` with `offset` and `limit` inspects it without re-running the command. Large command and search results also fold runs of repeated lines, marked the same way; file reads and JSON queries are never repeat-folded.
 
 `memory` (the former `remember`) saves one durable fact to `~/.yak/YAK.md` (`- [date] one line`): ask \"记住我喜欢简洁回复\" and the agent calls it. The line is deduped (a fact already noted, either way round, is not repeated) and injected into every future session's system prompt; a hand edit to the file works the same way. For a fact only one project's sessions need, ask "记住(仅本项目)…" and the agent passes `project: true`: the line lands in `<project>/.yak/YAK.md` and rides the `<project_memory>` block inside that project. Project-scoped rules belong in an `AGENTS.md` in the repo when they must steer the agent's own behavior; project memory is for environment facts and preferences.
 
@@ -111,7 +116,7 @@ The rewind is transcript-only: files the agent wrote stay written. To take the w
 
 ## Skills
 
-Skills are `SKILL.md` folders. They are mounted by the skills extension ([`examples/extensions/skills`](https://github.com/imjiaoyuan/yak/blob/main/examples/extensions/skills), the sixth migrated agent surface moved onto the plugin system): install it once — globally into `~/.yak/extensions/` or project-local into `.yak/extensions/` — and it discovers skills from `~/.yak/extensions/skills/local`, repositories in `~/.yak/extensions/skills/repos`, `~/.agents/skills` and the nearest `.yak/skills`/`.agents/skills` walking up from where you are (later wins by name, so a project copy shadows a global one). Installed packages carrying `skills/` or a root `SKILL.md` mount through it too.
+Skills are `SKILL.md` folders. They are mounted by the skills extension ([`examples/extensions/skills`](https://github.com/imjiaoyuan/yak/blob/main/examples/extensions/skills), the sixth migrated agent surface moved onto the plugin system): install it once — globally into `~/.yak/extensions/` or project-local into `.yak/extensions/` — and it discovers skills from installed packages, `~/.agents/skills`, `~/.yak/extensions/skills/local`, collections cloned under `~/.yak/extensions/skills/repos/`, and the nearest `.agents/skills`, `.yak/skills`, `.llm/skills` or `.yak/extensions/skills/local` walking up from where you are, bounded by the git root (later wins by name, so a project copy shadows a global one). Installed packages carrying `skills/` or a root `SKILL.md` mount through it too.
 
 A skill needs a `description`: that is what the model matches a task against. The agent lists them via `/help`, you run one with `/skill:<name>`, and it can pick them itself from the system prompt. A run gets the skill's own directory, so the `references/`, `scripts/` and assets a skill points at resolve wherever you started the session. Turn one off with `disable-model-invocation`, or all of them with `"agent": {"disabled_skills": ["name", ...]}`. The prompt index lists each skill's capability sentences (whole sentences up to 300 characters), not the trigger list a pack writes for its own host: the full description stays in the file and the body loads when the skill runs.
 
@@ -164,6 +169,8 @@ If you prefer to edit config by hand, add a block like this to `config.json`:
 }
 ```
 
+Models are named `provider/model`; short aliases can be mapped in the `aliases` object of config.json.
+
 `kind` is `openai-compat`, `anthropic`, `responses`, `gemini`, or `codex` (the ChatGPT subscription). For the API-key Responses API, use `/login openai-responses` or set `kind: "responses"` with `base_url: "https://api.openai.com/v1"`; requests go to `/responses`, and `--no-stream` uses an ordinary JSON response. The Responses adapter accepts images and text attachments. `api_key` can hold the key itself or `${ENV_VAR}` to read it from the environment at request time: either works.
 
 `/model` picks the model (live list, with your saved ones pinned on top of it) and its thinking depth, switches the current session, and saves the global default for future sessions; `/thinking` changes the depth alone. Both live in the `models` object of config.json. `-m` and `YAK_MODEL` override per run, and `--thinking` beats the stored depth. If the saved model no longer resolves, you get a warning and a fallback.
@@ -197,7 +204,7 @@ Model traffic goes through the proxies in `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`
 
 ## The --json interface
 
-`--json` replaces the terminal UI with one JSON object per line (`session`, `text`, `reasoning`, `tool_start`, `tool_log`, `tool_end`, `turn_end`, `compacting` and a closing `result`) for a supervising process: an editor, a CI lane, or another agent driving a child `yak`. The task is the same task (pass one as an argument), approvals and diagnostics stay on stderr, and stdout is nothing but events. The `session` event names the conversation: `{"type": "session", "thread": <id or null>, "cwd": ...}` arrives first (a resumed thread's id up front, null for a fresh one), repeats the moment a new thread's first round lands, and the closing `result`/`error` objects carry `thread` too — so a supervisor always learns the id it would pass to `--session` or `/resume`. Sessions, usage accounting and persistence are identical to a normal run (a round's `turn_end` carries its `usage` (`input`, `output`, `cached`, `cached_write`; `input` counts the cached tokens in, so the two cache numbers are what a supervisor prices); the interactive session is what `--json` is *not*) it wants a task and exits.
+`--json` replaces the terminal UI with one JSON object per line (`session`, `text`, `reasoning`, `tool_start`, `tool_log`, `tool_end`, `turn_end`, `compacting` and a closing `result`) for a supervising process: an editor, a CI lane, or another agent driving a child `yak`. The task is the same task (pass one as an argument), approvals and diagnostics stay on stderr, and stdout is nothing but events. The `session` event names the conversation: `{"type": "session", "thread": <id or null>, "cwd": ...}` arrives first (a resumed thread's id up front, null for a fresh one), repeats the moment a new thread's first round lands, and the closing `result`/`error` objects carry `thread` too — so a supervisor always learns the id it would pass to `--session` or `/resume`. Sessions, usage accounting and persistence are identical to a normal run; a round's `turn_end` carries its `usage` (`input`, `output`, `cached`, `cached_write` — `input` counts the cached tokens in, so the two cache numbers are what a supervisor prices). Unlike the interactive session, `--json` wants a task and exits.
 
 ## The --rpc control mode
 
@@ -312,13 +319,3 @@ cp examples/extensions/subagent.py ~/.yak/extensions/subagent/main.py
 Agent definitions are markdown with frontmatter (`~/.yak/extensions/subagent/agents/scout.md`, or the project's `.yak/agents/scout.md` where the nearest wins), with `tools`, `model` and `thinking` optional; four ship in [`examples/agents/`](../examples/agents/). The tool takes `task` (+ `agent`), a parallel `tasks` batch, or a `chain` where each step gets the previous answer — or a single `task` with `fork: true`, which runs the child on a **forked branch of this conversation** (`--session <id> --fork`): the child inherits the discussion so far and appends only its own branch, the parent transcript untouched; the thread is found newest-first among recent threads whose tail records this working directory. The child's tool calls show up in your session as it works (each child owns one rewritten status row while it runs, so a parallel batch reads as N ticking lanes). The child is a plain `yak --json` process: its own tools, its own system prompt, its own budget (the extension asks the host for a longer deadline), stopped if you press ctrl+c and unable to spawn further subagents. Copy the file or don't; nothing in the core knows subagents exist.
 
 A subagent whose definition names a mutating tool (`write`, `edit`, `bash`) runs in a **git worktree** when your cwd is a git repo: its changes are committed to a `yak/subagent-*` branch and merged back when it finishes. Parallel writers merge one at a time; a conflicting merge is aborted clean and reported with the branch name left for you to resolve — nothing a writer did is dropped. `YAK_SUBAGENT_WORKTREES=0` runs writers in place instead.
-
-## Semantics
-
-Models are named `provider/model`. Short aliases can be mapped in the `aliases` object of config.json.
-
-Rendering is on only for a real terminal: answers stream as markdown with a left margin, and piped output is the raw text. Reasoning is never printed: a dim `thinking ... end` line just marks that it happened.
-
-Approval tiers are read, write and exec. Yolo mode (the default) auto-approves everything; the hardcoded refusals (privilege escalation, filesystem/machine destruction, a fork bomb, a write into a device node, `rm` at `/` or `~`) apply in either mode, and your blacklist file only adds to them. Ask mode prompts for writes and exec-tier calls with `y/n/a`, where `a` allows that tool for the rest of the session. Session ids are ULIDs.
-
-Large command and search results fold repeated lines and explicitly mark any cut. A `Full output:` path points to the original output; use `read` with `offset` and `limit` to inspect it without re-running the command. If saving the full output fails, the result says so. File reads and JSON queries are not repeat-folded.

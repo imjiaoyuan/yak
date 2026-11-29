@@ -22,7 +22,7 @@ Every runnable example in [`examples/extensions/`](../examples/extensions/), one
 | `mcp_bridge.py` | resident | mounts an MCP server (stdio or streamable HTTP) as one `<server>__<tool>` per MCP tool; config in `mcp_bridge/config.json`; a server declaring the `resources` capability also mounts `<server>__resources` + `<server>__resource`; `defer: true` mounts `<server>__search` + `<server>__call` instead of the server's whole list — the model searches the cached tools/list by name/purpose and calls through the bridge |
 | `subagent.py` | resident | runs another `yak` in its own context window against an agent definition from `~/.yak/extensions/subagent/agents/` or `.yak/agents/`; `fork: true` runs the child on a forked branch of this conversation instead (`--session <id> --fork`, the parent thread id taken from the call frame's `context`) |
 | `session_log.py` | resident | the `session_log` tool: a bounded read over this conversation's persisted thread file — `list` gives one row per round (positions), `show` replays full rounds from/to — so rounds and tool results the context projection dropped (compaction, output caps) can be recovered instead of lost; reads `context.thread` off the frame, never guesses it |
-| `skills` | resident | SKILL.md discovery as a plugin: the `<available_skills>` system-prompt section, the banner/`/help` skill list and every `/skill:<name>` command — global (`~/.yak/extensions/skills/local`, `~/.yak/extensions/skills/repos/*`, `~/.agents/skills`, `~/.yak/pkg`) and project-level (nearest `.yak/skills`/`.agents/skills`, `.yak/pkg`) homes, project shadowing user by name |
+| `skills` | resident | SKILL.md discovery as a plugin: the `<available_skills>` system-prompt section, the banner/`/help` skill list and every `/skill:<name>` command — global (`~/.yak/extensions/skills/local`, `~/.yak/extensions/skills/repos/*`, `~/.agents/skills`, `~/.yak/pkg`) and project-level (nearest `.yak/skills`/`.agents/skills`/`.llm/skills`/`.yak/extensions/skills/local`, `.yak/pkg`; bounded by the git root) homes, project shadowing user by name |
 | `repeat_guard.py` | resident | a `tool_call` deny gate for stuck loops |
 | `session_search/` | resident, Python | the `session_search` tool over a disposable SQLite FTS5 index of the persisted transcripts (`search`, `read`, `reindex`); active branch by default, thread/turn/role provenance on every hit, transcripts never modified |
 | `vector_search/` | resident, Python | the `vector_search` tool: explicit `add`/`search`/`delete`/`list` over SQLite-stored embeddings with an exact cosine rank, no vector database; `vector_search/config.json` names the OpenAI-compatible embeddings endpoint, key (`${ENV}`) and model, and a collection is pinned to that identity |
@@ -37,6 +37,10 @@ Every runnable example in [`examples/extensions/`](../examples/extensions/), one
 | `scheduler` | resident | entries in `~/.yak/schedules.json` (`at "HH:MM"` or `every_minutes`) fire standalone `yak -p` runs in the background, transcripts under `~/.yak/scheduler-logs/`; `/schedule` lists, pauses and fires by hand |
 | `review_gate` | resident | `/review [focus]` spawns a read-only `yak --json` child (its own model, or `$YAK_REVIEW_MODEL`) over the uncommitted diff and returns the reviewer's verdict |
 | `todo_board` | resident | `todo_read`/`todo_write` tools keep a persisted {step, status} board per working directory (at most one `in_progress`), rendered live as a lane row while a write runs; `/todos` shows what was left open |
+| `autolint.py` | resident | a `tool_result` observer that runs the written/edited file's formatter or linter and appends its diagnostics to what the model reads next — the cheapest moment to fix style; check-only by default (`AUTO_FIX = True` runs the formatter's write mode first), and the thread file keeps the tool's own result |
+| `session_context.py` | resident | a `system` section computed at session start — project, git branch/state, last commit and optional `.yak/rules/*.md` rule text — so the model starts knowing where it stands (the startup snapshot, not a live feed) |
+| `stop_guard.py` | resident | `/goal <text>` records a task's success condition and `/go [note]` submits it back as one continuation round — goal, previous answer and "keep working or declare DONE:" — advancing a long objective one deliberate round at a time; deliberately a command, not an automatic stop hook |
+| `usage_tracker.py` | resident | a `turn_end` ledger (`~/.yak/usage.jsonl`) plus `/usage [today\|month\|all]` totaling tokens by model, with an estimated cost when a `prices.json` beside the script maps model names to USD per million tokens (unmatched models report tokens only); subagent children are flagged `subagent: true` |
 
 ## Discovery
 
@@ -168,7 +172,7 @@ Every request carries `id` (and `"v": 1`), every reply echoes it. Requests you d
    }}
 ```
 
-`parameters` is JSON Schema; `commands` and `events` may be empty lists or omitted. Each tool may carry an optional `"tier": "read" | "write" | "exec"` (default `exec").
+`parameters` is JSON Schema; `commands` and `events` may be empty lists or omitted. Each tool may carry an optional `"tier": "read" | "write" | "exec"` (default `exec`).
 
 `params.user_dir` is the resolved yak user directory (honors `YAK_USER_PATH`), so an extension can find its global homes without guessing at `~`.
 
@@ -206,8 +210,6 @@ The reply's `result` should be a string; a list lays out as **segments** — str
 The host unwraps the envelope's `result` once. A string result prints as text, line breaks and Unicode intact; any other value prints as its pretty JSON form unless it selects the task behavior below.
 
 `args` is everything after the command name, as one string. `context` carries the live session's thread id, cwd, model, usage, context estimate, tool count and mounted plugin rows; extensions that do not need it may ignore it. The reply prints dim in the session. A command whose answer is *work for the model* replies with a task instead of text — `{"result": {"task": "…", "system": "…"}}` — and the session submits that string as one agent task (the `/skill:<name>` shape: the `skills` example reads the SKILL.md off disk and hands back a `<skill name dir>` prompt). The optional `system` is appended only for this task and is restored afterwards. `task` wins over a printed `result` when both ride the reply.
-
-The `notify.py` example uses native bell notifications on Linux/Konsole when the host has a real terminal and `tput` is available. Konsole owns the notification text (its tab title), the click action and Wayland activation, so no window-search helper or click-listener process is needed. Enable Konsole's popup for “Bell in Non-Visible Session” if it is disabled. The extension writes through the host's terminal stderr, never either process's JSON stdout. Runs without a terminal and other platforms retain desktop-notifier delivery with the answer's first line and working directory; those generic notifications do not promise click-to-terminal activation. Focus suppression, interrupted-task suppression, subagent suppression and the approval cooldown apply to both paths.
 
 **`event`**: see the table below. Only `tool_call`, `tool_result`, `compact` and `session_before_tree` replies are interpreted, and only those four wait for one (deadline 5s). Every other event is fire-and-forget: the host delivers it and moves on, so a subscriber answers `null` (or nothing at all) and a slow/no answer costs the session nothing.
 
@@ -258,6 +260,8 @@ While a call is in flight an extension may stream **lane frames** on stdout — 
 | `agent_end` | task finished or interrupted | `{cwd, final_text, interrupted, focused?}`: `cwd` (on both events, and on `agent_start`) is the session's working directory — with more than one yak running it is what tells the notifications apart. `focused` (on both events) is present only when the terminal reports focus (`ESC[I`/`ESC[O`, the focus-report mode held while yak reads input): true means the window is focused, so the user is already looking and a notification is noise — `notify.py` stays quiet then (its `NOTIFY_WHEN = "always"` opts out); absent means focus is unknown, and a gate must not guess |
 | `session_before_tree` | `/tree` picked a turn, before the session moves to it | `{thread, kept_turns, dropped_turns, dropped_ids}`: the ids leaving the active branch (the active chain minus the chain the jump lands on; the turns stay in the file as a sibling branch — nothing is deleted) — restore the workspace here (see the checkpoint example); a hook error or timeout aborts the jump before the transcript moves |
 
+The `notify.py` example uses native bell notifications on Linux/Konsole when the host has a real terminal and `tput` is available. Konsole owns the notification text (its tab title), the click action and Wayland activation, so no window-search helper or click-listener process is needed. Enable Konsole's popup for “Bell in Non-Visible Session” if it is disabled. The extension writes through the host's terminal stderr, never either process's JSON stdout. Runs without a terminal and other platforms retain desktop-notifier delivery with the answer's first line and working directory; those generic notifications do not promise click-to-terminal activation. Focus suppression, interrupted-task suppression, subagent suppression and the approval cooldown apply to both paths.
+
 ### The `tool_call` gate
 
 A `tool_call` reply may do nothing, deny, rewrite, or pre-allow:
@@ -294,9 +298,9 @@ A `compact` subscriber sees that a compaction is due and may replace the built-i
 → {"id": 7, "type": "event", "v": 1, "name": "compact",
     "params": {"reason": "trigger", "trigger_tokens": 64000, "keep_recent_tokens": 20000}}
 ← {"id": 7, "result": {"decision": "compact", "summary": "<the new context prefix>", "keep_recent_tokens": 8000}}
+```
 
 An extension that only wants to preserve text may reply with `{"preserved": [{"label": "active task list", "content": "..."}]}` and let the built-in summarizer run.
-```
 
 `trigger_tokens` is the resolved trigger (0 when automatic compaction is off — a `manual` event can still arrive then, because `/compact` is never gated on it).
 
@@ -316,12 +320,12 @@ Every extension tool is **exec-tier** by default and runs free like `bash`. A to
 
 | Phase | Limit | Override |
 |---|---|---|
-| spawn + initialize | 10s |; |
+| spawn + initialize | 10s | — |
 | tool call (resident) | 120s | the extension's `tool_timeout` in its `initialize` reply (≤ 1h), else `extensions.tool_timeout`; timeout kills the resident process before another call may respawn it |
 | script-tool call | `timeout:` manifest field | defaults to the same config value |
-| event hook | 5s |; |
-| resident stdout/stderr frame | 1 MiB per newline-delimited line; an oversized stdout frame closes the connection and fails pending calls |; |
-| tool output | capped like the bash tool (lines + 50KB + a 12k-token estimate), the cut marked in the text |; |
+| event hook | 5s | — |
+| resident stdout/stderr frame | 1 MiB per newline-delimited line; an oversized stdout frame closes the connection and fails pending calls | — |
+| tool output | capped like the bash tool (lines + 50KB + a 12k-token estimate), the cut marked in the text | — |
 
 ## Host API compatibility
 
