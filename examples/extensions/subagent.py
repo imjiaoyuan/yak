@@ -58,6 +58,20 @@ below rather than leaving a runaway process behind.
 *Depth.* A child cannot spawn a child: we pass YAK_SUBAGENT_DEPTH down and
 refuse when it is at the limit. The child's `--tools` whitelist excludes this
 extension anyway, so the guard only has to catch a hand-run child.
+*Team.* `mode: "team"` (with `task` and an optional `name`) starts a
+RESIDENT teammate instead of a one-shot child: the teammate is a long-lived
+`yak --rpc` process that keeps its session and stays addressable for the
+rest of the conversation. Spawn it with its first task, then talk to it with
+`send_message` (mid-run it steers the teammate's current round, idle it runs
+as the next task), collect answers with `wait_agent`, check who is alive and
+what they are doing with `list_agents`, stop a teammate's current run with
+`interrupt_agent`. Teammates share the working directory — no worktree — and
+coordinate on the shared task board `team_board.py` mounts (the spawn stamps
+each teammate with `YAK_TEAM_BOARD`/`YAK_TEAM_NAME`/`YAK_TEAM_ROLE`, so its
+board calls land on this team's board as its named owner). Teammates die
+with the extension (their rpc stdin hits EOF) and cannot outlive a
+`/reload`; ctrl+c disbands the team. Depth rules hold: a teammate cannot
+spawn anything.
 *Isolation.* Writers get a git worktree: when the working directory is a git
 repo and the agent's `tools:` line names a mutating tool (write, edit or
 bash), the child runs in `<tmp>/yak-wt-<pid>/<n>` on a fresh branch
@@ -113,6 +127,12 @@ WORKTREES = os.environ.get("YAK_SUBAGENT_WORKTREES", "1") != "0"
 # The tools that make an agent a writer: any one of them means its edits
 # need the worktree isolation.
 MUTATING_TOOLS = {"write", "edit", "bash"}
+# Lead-side default model for children whose definition names none: the
+# definition's `model:` line still wins.
+DEFAULT_MODEL = os.environ.get("YAK_SUBAGENT_MODEL", "").strip()
+# Resident teammates: how long wait_agent blocks, and how many may live.
+TEAM_WAIT_TIMEOUT = int(os.environ.get("YAK_TEAM_WAIT_TIMEOUT") or 600)
+MAX_TEAMMATES = int(os.environ.get("YAK_TEAM_MAX") or 4)
 # worktree roots are shared per process (parallel steps under one call).
 _WORKTREE_SEQ = [0]
 _WORKTREE_LOCK = threading.Lock()
@@ -149,11 +169,15 @@ TOOL = {
         "pipeline where each step receives the previous answer; add `fork` "
         "(single task only) to run the child on a FORKED BRANCH of this "
         "conversation instead of a blank window, so it inherits the "
-        "discussion so far (the parent transcript is untouched). A subagent "
-        "cannot ask questions, cannot spawn another subagent, and its tool "
-        "access comes from its agent definition (read-only unless the "
-        "definition says otherwise). You get its final answer, not its "
-        "transcript."
+        "discussion so far (the parent transcript is untouched). mode team "
+        "(with `task`, optional `agent` and `name`) instead starts "
+        "a RESIDENT teammate: a long-lived agent you address by name with "
+        "send_message, collect from with wait_agent, and track with "
+        "list_agents — teammates share this working directory and the task "
+        "board (team_task_*) and coordinate there. A subagent cannot ask "
+        "questions, cannot spawn another subagent, and its tool access comes "
+        "from its agent definition (read-only unless the definition says "
+        "otherwise). You get its final answer, not its transcript."
     ),
     "parameters": {
         "type": "object",
@@ -162,6 +186,15 @@ TOOL = {
             "agent": {
                 "type": "string",
                 "description": "agent definition name (scout, worker, or a *.md in ~/.yak/agents)",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["task", "team"],
+                "description": "task (default) runs to completion and returns the answer; team starts a resident teammate and returns its name at once",
+            },
+            "name": {
+                "type": "string",
+                "description": "teammate name for mode team (1-32 lowercase letters/digits/hyphens; default member-N); also the teammate's owner identity on the shared task board",
             },
             "tasks": {
                 "type": "array",
@@ -197,6 +230,63 @@ TOOL = {
         },
     },
 }
+
+# the four team surfaces: who is alive, talk, collect, stop — all no-ops
+# with a clear refusal until a teammate exists
+TEAM_TOOLS = [
+    {
+        "name": "list_agents",
+        "description": (
+            "List this session's resident teammates (started via subagent "
+            "mode:\"team\"): who is running what, who has answered, and each "
+            "teammate's own conversation thread"
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "send_message",
+        "description": (
+            "Message one resident teammate by name: mid-run it steers the "
+            "teammate's current work (picked up between tool rounds), idle it "
+            "starts as the teammate's next task. The teammate's answer is "
+            "collected with wait_agent, not here"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "teammate name from subagent mode:\"team\" or list_agents"},
+                "message": {"type": "string"},
+            },
+            "required": ["name", "message"],
+        },
+    },
+    {
+        "name": "wait_agent",
+        "description": (
+            "Wait for resident teammate(s) to finish their current run and "
+            "return the final answer(s). Without `name`, waits for every "
+            "running teammate. YAK_TEAM_WAIT_TIMEOUT bounds the wait (600s "
+            "default)"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "one teammate, or omit for all running ones"}},
+            "required": [],
+        },
+    },
+    {
+        "name": "interrupt_agent",
+        "description": (
+            "Stop one resident teammate's current run (its queued messages "
+            "still run afterwards); task-board ownership is unchanged"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+]
 
 # progress
 # One lock: the stdout parser and the stderr pump both write progress, and a
@@ -422,6 +512,28 @@ def yak_binary():
     return os.environ.get("YAK_BIN") or shutil.which("yak") or shutil.which("yak.exe")
 
 
+TEAM_TOOL_NAMES = ["team_task_create", "team_task_get", "team_task_list", "team_task_update"]
+
+
+def team_board_available():
+    """Whether team_board.py is mounted anywhere the child would discover it:
+    only then does the teammate's whitelist name the board tools (--tools is
+    a strict allowlist; naming an absent extension's tool fails the child)."""
+    homes = [os.path.join(user_dir(), "extensions")]
+    path = os.path.abspath(os.getcwd())
+    while True:
+        homes.append(os.path.join(path, ".yak", "extensions"))
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    for home in homes:
+        for entry in ("team_board.py", os.path.join("team_board", "main.py")):
+            if os.path.isfile(os.path.join(home, entry)):
+                return True
+    return False
+
+
 # worktree isolation
 def _hostname():
     import socket
@@ -617,8 +729,9 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
         cmd += ["--approval", "allow"]
     if tools:
         cmd += ["--tools", ",".join(tools)]
-    if agent.get("model"):
-        cmd += ["-m", agent["model"]]
+    model = agent.get("model") or DEFAULT_MODEL
+    if model:
+        cmd += ["-m", model]
     if agent.get("thinking"):
         cmd += ["--thinking", agent["thinking"]]
     if agent.get("prompt"):
@@ -793,6 +906,327 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
     return True, header + (final if final is not None else "(no answer)")
 
 
+# team mode — resident teammates over `yak --rpc`
+#
+# A teammate is a long-lived child process driven by the rpc protocol: we
+# write one command per stdin line (steer for everything: while the teammate
+# runs it joins its current round, while it is idle the child itself turns it
+# into the next task), and a reader thread per teammate parses its stdout.
+# The final answer of each run arrives as the --json-shaped `result` event;
+# `steer`/`prompt` answer immediately with a disposition we do not need.
+# Busy tracking is a counter of runs we still owe a result for: an idle-send
+# starts one run (+1), a mid-run steer rides the run already being counted.
+# Both races self-correct: a steer that lands on a just-idle teammate becomes
+# its own run and its result lands when expected is already 0, and a steer
+# that rides a run we thought finished is decremented by that run's result.
+_TEAM = {}
+_TEAM_LOCK = threading.RLock()
+_TEAM_SEQ = [0]
+_TEAM_IO = threading.Lock()  # one stdin write at a time, across teammates
+
+
+def team_key(session_thread):
+    """The team's board identity, the same rule team_board.py applies."""
+    key = os.environ.get("YAK_TEAM_BOARD") or session_thread or ("cwd:" + os.getcwd())
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in key)
+
+
+def team_register(session_thread, name, entry):
+    """Append one teammate to the board's members registry so team_board.py
+    can validate reassign owners; historical entries stay readable."""
+    path = os.path.join(user_dir(), "teams", team_key(session_thread) + ".members.json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        data.setdefault("lead", session_thread or ("cwd:" + os.getcwd()))
+        data.setdefault("members", {})[name] = entry
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(data, indent=1).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError as e:
+        note("[subagent] warning: could not write the members registry: %s" % e)
+
+
+def _mate_send(mate, message):
+    """One steer frame to a teammate; returns (accepted, was_idle, why_not)."""
+    with _TEAM_LOCK:
+        idle = not mate["busy"]
+    frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "steer", "message": message})
+    _TEAM_SEQ[0] += 1
+    try:
+        with _TEAM_IO:
+            mate["proc"].stdin.write(frame + "\n")
+            mate["proc"].stdin.flush()
+    except (OSError, ValueError):
+        mate["alive"] = False
+        return False, idle, "teammate %s is gone (its process exited)" % mate["name"]
+    with _TEAM_LOCK:
+        if idle:
+            mate["busy"] = True
+            mate["expected"] += 1
+        mate["last_activity"] = first_line(message)
+    return True, idle, None
+
+
+def _mate_reader(mate):
+    """One teammate's stdout: --json-shaped run events plus rpc responses."""
+    for line in mate["proc"].stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        kind = event.get("type")
+        if kind == "session":
+            mate["thread"] = event.get("thread")
+        elif kind == "tool_start":
+            mate["last_activity"] = "%s: %s" % (event.get("name"), first_line(event.get("preview", "")))
+        elif kind == "tool_end" and event.get("is_error"):
+            mate["last_activity"] = "✗ %s" % first_line(event.get("summary", ""))
+        elif kind in ("result", "error"):
+            with _TEAM_LOCK:
+                mate["expected"] = max(0, mate["expected"] - 1)
+                mate["busy"] = mate["expected"] > 0
+                if kind == "result":
+                    mate["last_text"] = event.get("text") or ""
+                    mate["last_activity"] = "answered"
+                else:
+                    mate["last_text"] = ""
+                    mate["last_error"] = event.get("message") or "the teammate failed"
+                    mate["last_activity"] = "✗ %s" % first_line(mate["last_error"])
+    mate["alive"] = False
+
+
+def _mate_stderr(mate):
+    tail = mate["stderr_tail"]
+    for line in mate["proc"].stderr:
+        line = line.rstrip("\n")
+        if len(tail) == 8:
+            tail.pop(0)
+        tail.append(line)
+
+
+def _reap(mate):
+    if mate["proc"].poll() is not None:
+        mate["alive"] = False
+
+
+def team_spawn(args, agents, depth, session_thread):
+    """Start one resident teammate; returns the tool result string."""
+    task = (args.get("task") or "").strip()
+    if not task:
+        return "error: mode team needs a `task` — the teammate's first assignment"
+    agent_name = (args.get("agent") or "worker").strip()
+    if agent_name not in agents:
+        return unknown(agents, agent_name)
+    binary = yak_binary()
+    if not binary:
+        return "error: cannot find the yak binary; set YAK_BIN"
+    name = (args.get("name") or "").strip()
+    with _TEAM_LOCK:
+        for mate in _TEAM.values():
+            _reap(mate)
+        taken = {n for n, m in _TEAM.items() if m["alive"]}
+        if len(taken) >= MAX_TEAMMATES:
+            return "error: %d teammates already live (YAK_TEAM_MAX); collect or interrupt one first" % MAX_TEAMMATES
+    if not name:
+        n = 1
+        while "member-%d" % n in taken:
+            n += 1
+        name = "member-%d" % n
+    if not (1 <= len(name) <= 32) or not all(c.islower() or c.isdigit() or c == "-" for c in name) or not name[0].isalpha() or name == "lead":
+        return "error: name must be 1-32 lowercase letters/digits/hyphens starting with a letter, not 'lead'"
+    with _TEAM_LOCK:
+        if name in taken:
+            return "error: a teammate named %s already lives; pick another name" % name
+
+    agent = agents[agent_name]
+    tools = child_tools(agent)
+    # a definition with an explicit whitelist would lock the teammate out of
+    # the shared board: name the board tools too, but only when the board
+    # extension is actually mounted (--tools is strict)
+    if tools and team_board_available():
+        tools = tools + [t for t in TEAM_TOOL_NAMES if t not in tools]
+    cmd = [binary, "--rpc"]
+    if os.environ.get("YAK_SUBAGENT_APPROVAL") == "allow":
+        cmd += ["--approval", "allow"]
+    if tools:
+        cmd += ["--tools", ",".join(tools)]
+    model = agent.get("model") or DEFAULT_MODEL
+    if model:
+        cmd += ["-m", model]
+    if agent.get("thinking"):
+        cmd += ["--thinking", agent["thinking"]]
+    if agent.get("prompt"):
+        cmd += ["--append-system-prompt", agent["prompt"]]
+    # teammates share this working directory on purpose (one checkout is what
+    # the board coordinates): no worktree, unlike one-shot writers
+    env = dict(
+        os.environ,
+        YAK_SUBAGENT_DEPTH=str(depth + 1),
+        YAK_TEAM_BOARD=team_key(session_thread),
+        YAK_TEAM_NAME=name,
+        YAK_TEAM_ROLE="worker",
+    )
+    mate = {
+        "name": name,
+        "agent": agent_name,
+        "proc": None,
+        "busy": False,
+        "expected": 0,
+        "alive": True,
+        "thread": None,
+        "last_text": "",
+        "last_error": "",
+        "last_activity": "",
+        "stderr_tail": [],
+        "started": time.time(),
+    }
+    try:
+        mate["proc"] = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as e:
+        return "error: cannot start the teammate (%s); set YAK_BIN" % e
+    threading.Thread(target=_mate_reader, args=(mate,), daemon=True).start()
+    threading.Thread(target=_mate_stderr, args=(mate,), daemon=True).start()
+    with _children_lock:
+        _children.add(mate["proc"])
+    team_register(session_thread, name, {"agent": agent_name, "started": int(mate["started"])})
+    accepted, _was_idle, why = _mate_send(mate, "Task: " + task)
+    if not accepted:
+        return "error: %s\n%s" % (why, "\n".join(mate["stderr_tail"]))
+    with _TEAM_LOCK:
+        _TEAM[name] = mate
+    return (
+        "[%s] teammate started (%s)\n"
+        "Address it with send_message, collect with wait_agent, see it on "
+        "list_agents. Its board identity is %s; team_board tools land on this "
+        "team's shared board when installed. Task: %s"
+        % (name, agent_name, name, first_line(task))
+    )
+
+
+def team_list(_args):
+    with _TEAM_LOCK:
+        mates = list(_TEAM.values())
+        for mate in mates:
+            _reap(mate)
+        alive = [m for m in mates if m["alive"]]
+    if not alive:
+        return "no resident teammates — start one with subagent mode:\"team\""
+    rows = []
+    for m in sorted(alive, key=lambda m: m["started"]):
+        state = "running: %s" % m["last_activity"] if m["busy"] else ("idle · last: %s" % first_line(m["last_text"]) if m["last_text"] else "idle")
+        rows.append("%s (%s, thread %s)\n    %s" % (m["name"], m["agent"], m["thread"] or "starting", state))
+    return "resident teammates:\n\n" + "\n".join(rows)
+
+
+def team_send(args):
+    name = (args.get("name") or "").strip()
+    message = str(args.get("message") or "").strip()
+    if not name or not message:
+        return "error: pass the teammate `name` and the `message`"
+    with _TEAM_LOCK:
+        mate = _TEAM.get(name)
+        if mate:
+            _reap(mate)
+    if mate is None or not mate["alive"]:
+        return "error: no teammate named %s — list_agents shows who lives" % name
+    accepted, was_idle, why = _mate_send(mate, message)
+    if not accepted:
+        return "error: %s" % why
+    return (
+        "[%s] %s\ncollect the answer with wait_agent name:\"%s\""
+        % (name, "queued as its next task" if was_idle else "steered its current run", name)
+    )
+
+
+def team_interrupt(args):
+    name = (args.get("name") or "").strip()
+    with _TEAM_LOCK:
+        mate = _TEAM.get(name)
+        if mate:
+            _reap(mate)
+    if mate is None or not mate["alive"]:
+        return "error: no teammate named %s" % name
+    frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "abort"})
+    _TEAM_SEQ[0] += 1
+    try:
+        with _TEAM_IO:
+            mate["proc"].stdin.write(frame + "\n")
+            mate["proc"].stdin.flush()
+    except (OSError, ValueError):
+        mate["alive"] = False
+        return "error: teammate %s is gone" % name
+    return (
+        "[%s] run aborted; it ends with an interrupted result (collect with "
+        "wait_agent). Queued messages still run afterwards; its task-board "
+        "ownership is unchanged" % name
+    )
+
+
+def team_wait(args):
+    name = (args.get("name") or "").strip()
+    deadline = time.time() + TEAM_WAIT_TIMEOUT
+    ticker = start_ticker()
+    try:
+        while True:
+            if _abandoned.is_set():
+                return "[team] interrupted"
+            with _TEAM_LOCK:
+                mates = list(_TEAM.values())
+                for mate in mates:
+                    _reap(mate)
+                targets = [m for m in mates if m["alive"] and (not name or m["name"] == name)]
+                if name and not targets:
+                    return "error: no teammate named %s" % name
+                busy = [m for m in targets if m["busy"]]
+                snapshot = {m["name"]: dict(m) for m in targets}
+            if not busy:
+                break
+            for m in busy:
+                lane("team %s" % m["name"], m["last_activity"] or "working")
+            if time.time() >= deadline:
+                still = ", ".join(m["name"] for m in busy)
+                return "error: wait_agent timed out after %ds; still running: %s (their answers stay collectable)" % (TEAM_WAIT_TIMEOUT, still)
+            time.sleep(0.5)
+    finally:
+        stop_ticker(ticker)
+        with _LIVE_LOCK:
+            for label in [l for l in _LIVE if l.startswith("team ")]:
+                _LIVE.pop(label, None)
+    if not snapshot:
+        return "no resident teammates"
+    blocks = []
+    for mate_name in sorted(snapshot):
+        m = snapshot[mate_name]
+        if m["last_error"]:
+            blocks.append("[%s] failed: %s\n%s" % (mate_name, m["last_error"], "\n".join(m["stderr_tail"])))
+        elif m["last_text"]:
+            blocks.append("[%s] %s" % (mate_name, m["last_text"]))
+        else:
+            blocks.append("[%s] idle, no answer collected yet" % mate_name)
+    return clamp("\n\n".join(blocks))
+
+
 def first_line(text):
     """A lane row is one line; a verdict detail that spans lines keeps its
     first (the report carries the whole text)."""
@@ -830,7 +1264,7 @@ def unknown(agents, name):
     return "error: no agent named '%s'; available: %s" % (name, known)
 
 
-def handle(args, session_thread=None):
+def handle(args, session_thread=None, tool_name="subagent"):
     _abandoned.clear()
     depth = int(os.environ.get("YAK_SUBAGENT_DEPTH") or 0)
     if depth >= MAX_DEPTH:
@@ -845,6 +1279,18 @@ def handle(args, session_thread=None):
             "(e.g. YAK_BIN=/path/to/target/release/yak)"
         )
     agents = load_agents()
+    if tool_name == "list_agents":
+        return team_list(args)
+    if tool_name == "send_message":
+        return team_send(args)
+    if tool_name == "wait_agent":
+        return team_wait(args)
+    if tool_name == "interrupt_agent":
+        return team_interrupt(args)
+    if args.get("mode") == "team":
+        if args.get("tasks") or args.get("chain") or args.get("fork"):
+            return "error: mode team takes a single `task` (plus optional agent/name) — batches, chains and forks are one-shot shapes"
+        return team_spawn(args, agents, depth, session_thread)
     default_agent = (args.get("agent") or "worker").strip()
     # writers run isolated when the working directory is a git repo;
     # readers never pay the worktree cost
@@ -1007,7 +1453,7 @@ def main():
                 {
                     "id": request["id"],
                     "result": {
-                        "tools": [TOOL],
+                        "tools": [TOOL] + TEAM_TOOLS,
                         "commands": ["agents"],
                         "events": [],
                         # a subagent runs for minutes; the host otherwise
@@ -1021,6 +1467,7 @@ def main():
                 out = handle(
                     request.get("args") or {},
                     (request.get("context") or {}).get("thread"),
+                    request.get("name") or "subagent",
                 )
             except Exception as e:  # a tool error is a result, never a crash
                 out = "error: subagent extension failed: %s" % e
