@@ -87,7 +87,7 @@ The plugin wire protocol has its own full reference: [`docs/extensions.md`](docs
 
 Runnable examples of all kinds ship in this repo — copy what you need; nothing mounts unless you install it:
 
-- [`examples/extensions/`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, subagents and more
+- [`examples/extensions/`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, a [native bioinformatics plugin](examples/extensions/bioinformatics/README.md), subagents and more
 - [`examples/workflows/`](https://github.com/imjiaoyuan/yak/tree/main/examples/workflows): JSON graphs for the `workflow.py` orchestration extension — see its README
 - [`examples/skills/`](https://github.com/imjiaoyuan/yak/tree/main/examples/skills): `release-checklist` and `commit-hygiene` — plain SKILL.md folders the skills extension mounts
 - [`examples/agents/`](https://github.com/imjiaoyuan/yak/tree/main/examples/agents): subagent definitions
