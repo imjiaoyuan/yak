@@ -27,14 +27,6 @@ def ancestors(path):
 
 def search_dirs(cwd, user_dir):
     dirs = []
-    for root in (os.path.join(cwd, ".yak", "pkg"), os.path.join(user_dir, "pkg")):
-        try:
-            for name in os.listdir(root):
-                path = os.path.join(root, name, "commands")
-                if os.path.isdir(path):
-                    dirs.append(path)
-        except OSError:
-            pass
     for directory in ancestors(cwd):
         dirs.extend(
             os.path.join(directory, name)

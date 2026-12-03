@@ -14,13 +14,7 @@ pub fn discover_dirs(cwd: &Path) -> Result<Vec<PathBuf>, String> {
         .or_else(|| crate::core::paths::nearest_dir_up(cwd, ".llm/extensions", true))
     {
         dirs.push(d);
-        // project-local packages ride the same root: they are code under the
-        // project's own `.yak`
-        dirs.extend(crate::commands::pkg::extension_dirs(true)?);
     }
-    // Packages follow project extensions, so an installed package cannot
-    // shadow an extension supplied by the project.
-    dirs.extend(crate::commands::pkg::extension_dirs(false)?);
     dirs.push(crate::core::config::user_dir().join("extensions"));
     Ok(dirs)
 }

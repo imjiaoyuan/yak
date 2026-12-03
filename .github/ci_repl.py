@@ -195,59 +195,6 @@ def read_until_after(fd, first, second, timeout=30.0):
         f"tail: {out_bytes()[-400:]!r}")
 
 
-def install_lane(binary, work, env):
-    """Drive `yak install` through both of its pickers on a pty: the scope
-    menu and the checkbox selection. The e2e lane installs with flags (it has
-    no tty), so the keys — and the keep lists they write — are only real
-    here. Returns the recap the picker printed."""
-    pkg = tempfile.mkdtemp()
-    name = os.path.basename(pkg)
-    os.makedirs(os.path.join(pkg, "skills", "demo"))
-    with open(os.path.join(pkg, "SKILL.md"), "w") as f:
-        f.write("---\nname: wholegit\ndescription: smoke\n---\nbody\n")
-    with open(os.path.join(pkg, "skills", "demo", "SKILL.md"), "w") as f:
-        f.write("---\nname: demo\ndescription: smoke\n---\nbody\n")
-    os.makedirs(os.path.join(pkg, "extensions"))
-    for stem in ("hello", "bye"):
-        with open(os.path.join(pkg, "extensions", stem), "w") as f:
-            f.write(
-                "#!/usr/bin/env python3\n"
-                f"# --- yak-tool: {stem}\n"
-                "# description: smoke\n"
-                "# args: text (string) the text\n"
-                "# arg-mode: argv\n"
-                "import sys\n"
-                "print(1)\n"
-            )
-    for argv in (
-        ["git", "init", "-q", "."],
-        ["git", "add", "-A"],
-        ["git", "-c", "user.email=ci@ci", "-c", "user.name=ci", "commit", "-qm", "pkg"],
-    ):
-        subprocess.run(argv, cwd=pkg, check=True, capture_output=True)
-
-    OUT.clear()
-    OUT_DONE.clear()
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(work)
-        os.execve(binary, [binary, "install", "-l", pkg], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-    threading.Thread(target=drain_reader, args=(fd,), daemon=True).start()
-
-    # install mounts everything a package carries: no picker, nothing to
-    # answer on the terminal, and -l still decides where the clone lands
-    read_until(fd, rb"skills: ")
-    time.sleep(0.3)
-    screen = out_bytes()
-    _, status = os.waitpid(pid, 0)
-    assert os.waitstatus_to_exitcode(status) == 0, f"install exited {status}"
-
-    clone = os.path.join(work, ".yak", "pkg", name)
-    assert os.path.isdir(clone), f"install did not land in the project (screen {screen[-400:]!r})"
-    return screen
-
-
 def provider_relogin_lane(binary, work, env):
     """Removing and re-adding the active provider must discard the old model
     and credentials, then adopt the new default without another /model."""
@@ -879,10 +826,6 @@ def main():
     read_until(fd, rb"\x1b\[<u")  # popped on exit
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0, f"exit code {status}"
-
-    # install pickers: scope menu, then the checkbox item list
-    screen = install_lane(binary, work, env)
-    assert b"skills: " in screen, f"layout not recapped: {screen[-500:]!r}"
 
     resume_picker_lane(binary, work, env)
     provider_relogin_lane(binary, work, env)

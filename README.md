@@ -83,33 +83,17 @@ The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.
 
 The plugin wire protocol has its own full reference: [`docs/extensions.md`](docs/extensions.md).
 
-## Packages
-
-A package bundles extensions, skills and prompt templates into one git repository and shares them as a unit: `yak install git:github.com/user/repo[@ref]` clones it, and what the clone carries mounts into the normal discovery walks.
-
-- `extensions/`, `skills/` and `commands/` directories mount as they stand.
-- A `SKILL.md` at the repository root counts as a single whole-repo skill — the shape most standalone skill repos ship (`SKILL.md` + `references/` at the top) — so `yak install https://github.com/user/my-skill` lands `/skill:my-skill` with no extra step.
-- `bin/<name>` registers `yak <name> args…`: it execs from any directory, arguments passed through and the exit code out, so a package can add its own CLI surface (`yak im start` from the `im` package) without any core change.
+## Extension examples
 
 Runnable examples of all kinds ship in this repo — copy what you need; nothing mounts unless you install it:
 
 - [`examples/extensions/`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, subagents and more
 - [`examples/workflows/`](https://github.com/imjiaoyuan/yak/tree/main/examples/workflows): JSON graphs for the `workflow.py` orchestration extension — see its README
-- [`examples/skills/`](https://github.com/imjiaoyuan/yak/tree/main/examples/skills): `release-checklist`, `commit-hygiene` and `pkg-skill-audit` — plain SKILL.md folders the skills extension mounts
+- [`examples/skills/`](https://github.com/imjiaoyuan/yak/tree/main/examples/skills): `release-checklist` and `commit-hygiene` — plain SKILL.md folders the skills extension mounts
 - [`examples/agents/`](https://github.com/imjiaoyuan/yak/tree/main/examples/agents): subagent definitions
 - [`examples/commands/`](https://github.com/imjiaoyuan/yak/tree/main/examples/commands): `init`, a prompt template that refreshes a repository's `AGENTS.md` from its current tree
 
-`install` reports what it recognized (skills, extensions, prompts); a repo carrying none of them is called out instead of mounting nothing silently. Where the clone goes is the only question: `-g` (the default) puts it in `~/.yak/pkg/`, `-l` in the project's `.yak/pkg/`, project winning over user — a piped or CI install takes the same path, with nothing to prompt.
-
-Re-running `install` refreshes a clone (`git fetch` + reset); a pinned `@ref` clone moves only via `install repo@new-ref`. `yak list` shows what each package carries, `yak remove NAME` deletes it. There is no npm lane: git only. Review any third-party package before installing: extensions run with full system access.
-
-```bash
-yak install git:github.com/user/yak-deploy    # → ~/.yak/pkg/yak-deploy
-yak install git:github.com/user/yak-deploy@v2 # pinned
-yak install -l https://github.com/user/my-skill        # project-local skill
-yak list
-yak remove yak-deploy
-```
+Copy only trusted extensions: they run with your user permissions. See [plugin installation and migration](docs/extensions.md).
 
 ## Help
 
@@ -124,7 +108,6 @@ agentic task with tools.
 
 Available commands:
   export     Export a conversation as markdown (also: /export)
-  install    Install a git package (also: remove, list)
   threads    List recent conversations (--all, --json, -n N)
 
 Notable flags:
@@ -138,17 +121,6 @@ Flags:
 ```
 
 ```
-Clone a package into the pkg directory (re-run to refresh)
-
-Usage: yak install git:github.com/user/repo[@ref] [OPTIONS] SOURCE
-
-Options:
-  -l, --local           Install project-local (.yak/pkg/ instead of ~/.yak/pkg/)
-  -g, --global          Install into the user directory (default)
-  -h, --help            Show this message and exit
-```
-
-```
 Export a conversation as markdown or self-contained HTML
 
 Usage: yak export [OPTIONS] PATH
@@ -157,24 +129,6 @@ Options:
   -h, --help            Show this message and exit
       --thread ID       Thread id to export
       --html            Write one self-contained HTML file instead of markdown
-```
-
-```
-Delete an installed package
-
-Usage: yak remove NAME [OPTIONS] 
-
-Options:
-  -h, --help            Show this message and exit
-```
-
-```
-List installed packages and what they carry
-
-Usage: yak list [OPTIONS] 
-
-Options:
-  -h, --help            Show this message and exit
 ```
 
 ```

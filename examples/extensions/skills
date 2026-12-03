@@ -12,18 +12,16 @@ full description stays in the file and the body loads on demand.
 
 Discovery, lowest priority first so later entries shadow earlier by name:
 
-  <user_dir>/pkg/*/            installed packages (yak install)
-  <project>/.yak/pkg/*/        project-local packages
   ~/.agents/skills/            the agentskills interop dir
   <user_dir>/skills/           our own global dir
   <project>/.agents/skills/    interop, project-level (nearest walking up)
   <project>/.yak/skills/       our own project dir (nearest walking up)
 
 A skill is <dir>/<name>/SKILL.md (the standard layout) or a flat
-<dir>/<name>.md; a package may also carry one whole-repo SKILL.md at its
-root. The `description` is required — it is what the model matches a task
-against. `disable-model-invocation: true` hides it from the system prompt
-(`/skill:<name>` still works). Config `[agent] disabled_skills` drops
+<dir>/<name>.md; a cloned skill repo may also carry one whole-repo SKILL.md
+at its root. The `description` is required — it is what the model matches a
+task against. `disable-model-invocation: true` hides it from the system
+prompt (`/skill:<name>` still works). Config `[agent] disabled_skills` drops
 entries by name.
 
 Protocol: newline-delimited JSON on stdio (docs/extensions.md).
@@ -154,15 +152,15 @@ def load_dir(d, out):
                 out.append(defn)
 
 
-def load_package(pkg, out):
-    """One installed package: a whole-repo SKILL.md at the root plus its
+def load_skill_repo(repo, out):
+    """One cloned skill repo: a whole-repo SKILL.md at the root plus its
     skills/ entries."""
-    root = pkg / "SKILL.md"
+    root = repo / "SKILL.md"
     if root.is_file():
-        defn = parse_skill_md(root, pkg.name)
+        defn = parse_skill_md(root, repo.name)
         if defn:
             out.append(defn)
-    load_dir(pkg / "skills", out)
+    load_dir(repo / "skills", out)
 
 
 def nearest_dir_up(cwd, rel, stop_at_git_root=True):
@@ -185,15 +183,6 @@ def discover(user_dir, cwd, disabled):
     """The merged, shadowed, disabled-filtered list — lowest priority
     loaded first so later entries replace earlier by name."""
     defs = []
-    for pkg_root in (Path(user_dir) / "pkg",
-                     nearest_dir_up(cwd, ".yak/pkg") or cwd / ".yak" / "pkg"):
-        try:
-            pkgs = sorted(pkg_root.iterdir())
-        except OSError:
-            continue
-        for pkg in pkgs:
-            if pkg.is_dir():
-                load_package(pkg, defs)
     home = Path.home()
     load_dir(home / ".agents" / "skills", defs)
     load_dir(Path(user_dir) / "extensions" / "skills" / "local", defs)
@@ -202,7 +191,7 @@ def discover(user_dir, cwd, disabled):
         for repo in sorted(repos.iterdir()):
             if repo.is_dir():
                 load_dir(repo, defs)
-                load_package(repo, defs)
+                load_skill_repo(repo, defs)
     for rel in (".agents/skills", ".yak/skills", ".llm/skills", ".yak/extensions/skills/local"):
         d = nearest_dir_up(cwd, rel)
         if d:

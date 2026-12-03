@@ -1,7 +1,7 @@
 """Cross-platform end-to-end smoke for CI: an OpenAI-style SSE mock runs
 in-process, the freshly built binary resolves a provider from a scratch
 config.json, runs one-shot agent tasks, then exercises the extension host
-(a user extension registering a tool) and the package commands.
+(a user extension registering a tool).
 Exit code is nonzero on any assertion failure."""
 
 import http.server
@@ -1093,47 +1093,6 @@ def main():
         f"the examples lane lost coverage: ran={ran} skipped={skipped}"
     print(f"examples: {len(ran)} probed, {len(skipped)} skipped {skipped}")
 
-    # package lane: a local git repo installs into .yak/pkg (project), its
-    # extension mounts, list/remove work
-    pkgrepo = os.path.join(work, "pkgrepo")
-    os.makedirs(os.path.join(pkgrepo, "extensions"))
-    os.makedirs(os.path.join(pkgrepo, "skills", "demo"))
-    write_extension(os.path.join(pkgrepo, "extensions"), "hello")
-    # a repo root SKILL.md is itself one skill (the shape standalone skill
-    # repos ship: SKILL.md + references/ at the top)
-    open(os.path.join(pkgrepo, "SKILL.md"), "w").write(
-        "---\nname: wholegit\ndescription: whole repo skill\n---\nbody\n")
-    open(os.path.join(pkgrepo, "skills", "demo", "SKILL.md"), "w").write(
-        "---\nname: demo\ndescription: skills dir skill\n---\nbody\n")
-    subprocess.run(["git", "init", "-q", pkgrepo], check=True)
-    subprocess.run(["git", "-C", pkgrepo, "add", "-A"], check=True)
-    subprocess.run(["git", "-C", pkgrepo, "-c", "user.email=t@t", "-c",
-                    "user.name=t", "commit", "-qm", "pkg"], check=True)
-    p = run([binary, "install", "-l", pkgrepo], env, cwd=work,
-            stdin=subprocess.DEVNULL)
-    assert p.returncode == 0, f"install rc={p.returncode} err={p.stderr[-400:]}"
-    out = p.stdout + p.stderr
-    assert "skills: wholegit (repo root), demo" in out and "extensions:" in out, \
-        f"install did not report the package layout: {out[-400:]!r}"
-    ext_name = "hello.cmd" if sys.platform == "win32" else "hello"
-    assert os.path.exists(os.path.join(work, ".yak", "pkg", "pkgrepo", "extensions", ext_name))
-    ls = run([binary, "list"], env, cwd=work, stdin=subprocess.DEVNULL)
-    lsout = ls.stdout + ls.stderr
-    assert "pkgrepo" in lsout and "wholegit (repo root)" in lsout, f"list: {lsout[-300:]!r}"
-    # a plain re-install refreshes the same clone; the scope flags are the
-    # only thing that decides where it lands, so they are exclusive
-    p = run([binary, "install", "-l", pkgrepo], env, cwd=work,
-            stdin=subprocess.DEVNULL)
-    assert p.returncode == 0, f"refresh rc={p.returncode} err={p.stderr[-300:]}"
-    assert "skills: wholegit (repo root), demo" in p.stdout + p.stderr, \
-        f"refresh lost the layout: {(p.stdout + p.stderr)[-300:]!r}"
-    p = run([binary, "install", "-l", "-g", pkgrepo], env, cwd=work,
-            stdin=subprocess.DEVNULL)
-    assert p.returncode == 2, f"-l and -g must conflict: rc={p.returncode}"
-    p = run([binary, "remove", "pkgrepo"], env, cwd=work, stdin=subprocess.DEVNULL)
-    assert p.returncode == 0 and not os.path.exists(os.path.join(work, ".yak", "pkg", "pkgrepo")), \
-        f"remove rc={p.returncode}"
-
     # builtin-tool lane: the model writes a real file through the write
     # tool; round 2 must carry the tool result back as a role:"tool"
     # message paired with the assistant tool_calls turn
@@ -1273,7 +1232,7 @@ def main():
         system = seen.get("system") or ""
         assert "<available_skills>" in system, \
             f"the skills block never reached the system prompt: {system[-400:]!r}; extension diagnostics: {sk.stderr[-1500:]!r}"
-        for name in ("pkg-skill-audit", "release-checklist"):
+        for name in ("commit-hygiene", "release-checklist"):
             assert f"<name>{name}</name>" in system, \
                 f"the shipped skill {name} must be listed: {system[-400:]!r}"
         assert "<description>project copy wins</description>" in system, \

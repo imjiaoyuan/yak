@@ -8,16 +8,6 @@ pub fn floor_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// [A-Za-z0-9_-]{1,max}: the name class shared by the plugin surfaces
-/// (script tools); callers layer their extra rules.
-pub fn valid_plugin_name(name: &str, max: usize) -> bool {
-    !name.is_empty()
-        && name.len() <= max
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
 pub fn ceil_boundary(s: &str, mut idx: usize) -> usize {
     while idx < s.len() && !s.is_char_boundary(idx) {
         idx += 1;
