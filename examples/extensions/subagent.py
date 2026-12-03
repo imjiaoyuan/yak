@@ -80,8 +80,8 @@ terminating writer commits its diff there (if any) and the parent repo
 merges the branch back: a clean merge lands the changes, a conflict aborts
 the merge and reports the branch for you to resolve, and the branch always
 survives (deleted only after a clean merge) — nothing a writer did is ever
-lost. Readers (no mutating tool) and non-repo directories run in place,
-unchanged. Set YAK_SUBAGENT_WORKTREES=0 to disable the isolation.
+lost. Readers run in place. Writers refuse to start if a worktree cannot
+be created, unless YAK_SUBAGENT_WORKTREES=0 explicitly disables isolation.
 *Abort.* ctrl+c in the parent abandons the call; the host tells us with an
 `interrupt` message, which a reader thread picks up while the main thread is
 busy — every running child is killed on the spot (this is why stdin is read
@@ -545,7 +545,7 @@ def _hostname():
 
 def git(repo, *args, **kw):
     """One git invocation; returns (rc, out). Never raises and never hangs:
-    a caller treats a failed git as degraded isolation, not a crash, and
+    a caller can report a failed git without crashing, and
     run(timeout=..) alone cannot guarantee that on Windows — after the kill
     it still waits for the pipes to close, and whatever holds them can hold
     the thread forever. The second, hard deadline leaks the git process
@@ -603,19 +603,13 @@ def git(repo, *args, **kw):
 
 
 def repo_root(start):
-    """The repo root above `start`, or (None, why). A repo without commits
-    yet (no HEAD to branch from) does not qualify: worktree add would
-    fail; the why carries the git failure so a lane can show it."""
+    """The repo root above `start`, or (None, why)."""
     rc, out = git(start, "rev-parse", "--show-toplevel")
     if rc != 0:
         return None, out or "git rev-parse failed"
     root = out.splitlines()[0] if out else None
     if not root:
         return None, "git rev-parse returned nothing"
-    # a repository with no commit has no tree to fork a worktree from
-    rc, _ = git(root, "rev-parse", "--verify", "HEAD")
-    if rc != 0:
-        return None, "the repo has no commit to fork from"
     return root, ""
 
 
@@ -637,7 +631,10 @@ def make_worktree(root):
         path = os.path.join(base, "wt-%d" % n)
         branch = "yak/subagent-%d-%d" % (os.getpid(), n)
         os.makedirs(base, exist_ok=True)
-        rc, out = git(root, "worktree", "add", path, "-b", branch)
+        rc, base_commit = git(root, "rev-parse", "--verify", "HEAD^{commit}")
+        if rc != 0:
+            return None, "cannot resolve a base commit: %s" % first_line(base_commit)
+        rc, out = git(root, "worktree", "add", "-b", branch, path, base_commit)
     if rc != 0:
         return None, "git worktree add failed: %s" % (out.splitlines()[-1] if out else path)
     return path, branch
@@ -705,17 +702,14 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
         # silent stall (the exact bug this pinned down on windows CI)
         lane(label, "resolving the repo")
         root, why_not = repo_root(os.getcwd())
-        if root:
-            lane(label, "forking a worktree")
-            path, branch = make_worktree(root)
-            if path:
-                wt = (path, branch, root)
-                cwd = path
-            else:
-                lane(label, "no worktree isolation: %s" % branch)
-        else:
-            lane(label, "not a git repo: the writer runs in place (%s)"
-                 % first_line(why_not))
+        if not root:
+            return False, "[%s] writer not started: %s" % (label, first_line(why_not))
+        lane(label, "forking a worktree")
+        path, branch = make_worktree(root)
+        if not path:
+            return False, "[%s] writer not started: %s" % (label, branch)
+        wt = (path, branch, root)
+        cwd = path
     if session:
         # a fork child keeps its session (its branch must persist in the
         # thread file, that is what a fork is) — so no --no-session here
