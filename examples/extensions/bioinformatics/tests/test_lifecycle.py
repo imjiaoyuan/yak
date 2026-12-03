@@ -145,6 +145,7 @@ class StandaloneBootstrapTests(unittest.TestCase):
                         self.fail(f"Plugin closed stdout for frame {frame['id']}; exit={process.poll()}; stderr={''.join(errors)}")
                     reply = json.loads(line)
                     self.assertEqual(reply["id"], frame["id"])
+                    self.assertIsNone(process.poll(), "Bootstrap parent exited while the resident was still active")
                     self.assertIn("result", reply)
                     if frame["id"] == 2:
                         match = json.loads(reply["result"])["results"][0]

@@ -17,8 +17,9 @@ def main() -> None:
     if Path(sys.prefix).resolve() != environment.resolve():
         arguments = [str(python), "-u", str(root / "main.py")]
         if os.name == "nt":
-            # Windows execv joins arguments without quoting paths containing spaces.
-            arguments = [subprocess.list2cmdline([value]) for value in arguments]
+            # Windows has no process overlay: retain the tracked parent, inherit
+            # protocol streams, and propagate the local interpreter's exit code.
+            raise SystemExit(subprocess.call(arguments))
         os.execv(str(python), arguments)
     if sys.version_info < (3, 10):
         print("bioinformatics: Python 3.10 or newer is required", file=sys.stderr)

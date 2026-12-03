@@ -81,7 +81,7 @@ def main() -> None:
         assert "bioinformatics host smoke passed" in result.stdout, result.stdout
         assert len(Model.requests) == 3, len(Model.requests)
         names = {row["function"]["name"] for row in Model.requests[0]["tools"]}
-        assert {"bioinformatics_search", "bioinformatics_call"} <= names, names
+        assert {"bioinformatics_search", "bioinformatics_call"} <= names, (names, result.stderr, result.stdout)
         search = [row for row in Model.requests[1]["messages"] if row["role"] == "tool"]
         assert search and 'pdb_download_url' in search[-1]["content"], search
         calls = [row for row in Model.requests[2]["messages"] if row["role"] == "tool"]
