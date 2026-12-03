@@ -50,7 +50,7 @@ def main() -> None:
     binary = str(Path(sys.argv[1]).resolve())
     source = Path(__file__).resolve().parents[1] / "examples/extensions/bioinformatics"
     with tempfile.TemporaryDirectory(prefix="yak bioinformatics ") as scratch:
-        root = Path(scratch)
+        root = Path(scratch).resolve()
         user = root / "user with spaces"
         plugin = user / "extensions/bioinformatics"
         shutil.copytree(source, plugin, ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache", "tests"))
@@ -58,7 +58,7 @@ def main() -> None:
         python = plugin / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         locations = subprocess.run([str(python), "-c", "import json, site; print(json.dumps(site.getsitepackages()))"],
                                    capture_output=True, text=True, check=True, timeout=10)
-        packages = Path(json.loads(locations.stdout)[0])
+        packages = Path(json.loads(locations.stdout)[-1])
         packages.mkdir(parents=True, exist_ok=True)
         (packages / "test-dependencies.pth").write_text("\n".join(site.getsitepackages()) + "\n", encoding="utf-8")
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:

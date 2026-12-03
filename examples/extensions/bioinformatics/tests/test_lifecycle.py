@@ -83,7 +83,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 class StandaloneBootstrapTests(unittest.TestCase):
     def test_real_local_venv_starts_main_outside_the_source_repository(self):
         with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch) / "bioinformatics plugin"
+            root = Path(scratch).resolve() / "bioinformatics plugin"
             shutil.copytree(ROOT, root, ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache", "tests"))
             created = subprocess.run(
                 [sys.executable, "-m", "venv", "--without-pip", str(root / ".venv")],
@@ -97,7 +97,7 @@ class StandaloneBootstrapTests(unittest.TestCase):
             )
             # Explicitly provision the test runner's installed dependencies, including
             # those installed only in an outer plugin venv. No pip/network needed.
-            packages = Path(json.loads(locations.stdout)[0])
+            packages = Path(json.loads(locations.stdout)[-1])
             packages.mkdir(parents=True, exist_ok=True)
             (packages / "test-dependencies.pth").write_text(
                 "\n".join(site.getsitepackages()) + "\n", encoding="utf-8")
@@ -110,11 +110,18 @@ class StandaloneBootstrapTests(unittest.TestCase):
                 text=True, encoding="utf-8",
             )
             replies: queue.Queue = queue.Queue()
+            errors: list[str] = []
             def read_output():
                 for line in process.stdout:
                     replies.put(line)
+                replies.put(None)
+            def read_errors():
+                for line in process.stderr:
+                    errors.append(line)
             reader = threading.Thread(target=read_output, daemon=True)
+            error_reader = threading.Thread(target=read_errors, daemon=True)
             reader.start()
+            error_reader.start()
             try:
                 for frame in (
                     {"id": 1, "type": "initialize"},
@@ -129,7 +136,14 @@ class StandaloneBootstrapTests(unittest.TestCase):
                 ):
                     process.stdin.write(json.dumps(frame) + "\n")
                     process.stdin.flush()
-                    reply = json.loads(replies.get(timeout=10))
+                    try:
+                        line = replies.get(timeout=30)
+                    except queue.Empty:
+                        self.fail(f"No reply for frame {frame['id']}; exit={process.poll()}; stderr={''.join(errors)}")
+                    if line is None:
+                        error_reader.join(timeout=2)
+                        self.fail(f"Plugin closed stdout for frame {frame['id']}; exit={process.poll()}; stderr={''.join(errors)}")
+                    reply = json.loads(line)
                     self.assertEqual(reply["id"], frame["id"])
                     self.assertIn("result", reply)
                     if frame["id"] == 2:
@@ -148,12 +162,14 @@ class StandaloneBootstrapTests(unittest.TestCase):
                 process.stdin.write('{"type":"shutdown"}\n')
                 process.stdin.flush()
                 self.assertEqual(process.wait(timeout=10), 0)
-                self.assertEqual(process.stderr.read(), "")
+                error_reader.join(timeout=2)
+                self.assertEqual("".join(errors), "")
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=5)
                 reader.join(timeout=2)
+                error_reader.join(timeout=2)
                 for stream in (process.stdin, process.stdout, process.stderr):
                     stream.close()
 

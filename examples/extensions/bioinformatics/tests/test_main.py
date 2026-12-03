@@ -27,7 +27,7 @@ def local_python(root: Path) -> Path:
 class MainBootstrapTests(unittest.TestCase):
     def test_missing_local_environment_fails_cleanly(self):
         with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
+            root = Path(scratch).resolve()
             shutil.copy2(MAIN, root / "main.py")
             result = subprocess.run(
                 [sys.executable, "-u", str(root / "main.py")],
@@ -41,7 +41,7 @@ class MainBootstrapTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the fake environment uses a POSIX shell script")
     def test_bootstrap_execs_the_local_environment(self):
         with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
+            root = Path(scratch).resolve()
             shutil.copy2(MAIN, root / "main.py")
             python = local_python(root)
             python.parent.mkdir(parents=True)
@@ -63,7 +63,7 @@ class MainBootstrapTests(unittest.TestCase):
 
     def test_matching_prefix_runs_runtime_without_exec(self):
         with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
+            root = Path(scratch).resolve()
             shutil.copy2(MAIN, root / "main.py")
             local_python_path = local_python(root)
             local_python_path.parent.mkdir(parents=True)
@@ -88,7 +88,7 @@ runpy.run_path({str(root / 'main.py')!r}, run_name="__main__")
 
     def test_missing_runtime_dependency_is_reported(self):
         with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
+            root = Path(scratch).resolve()
             shutil.copy2(MAIN, root / "main.py")
             local_python_path = local_python(root)
             local_python_path.parent.mkdir(parents=True)
