@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,7 +15,11 @@ def main() -> None:
         print(f"bioinformatics: missing plugin environment at {environment}; see {root / 'README.md'} for installation instructions", file=sys.stderr)
         raise SystemExit(1)
     if Path(sys.prefix).resolve() != environment.resolve():
-        os.execv(str(python), [str(python), "-u", str(root / "main.py")])
+        arguments = [str(python), "-u", str(root / "main.py")]
+        if os.name == "nt":
+            # Windows execv joins arguments without quoting paths containing spaces.
+            arguments = [subprocess.list2cmdline([value]) for value in arguments]
+        os.execv(str(python), arguments)
     if sys.version_info < (3, 10):
         print("bioinformatics: Python 3.10 or newer is required", file=sys.stderr)
         raise SystemExit(1)
