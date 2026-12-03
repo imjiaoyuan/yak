@@ -2,9 +2,9 @@
 """model_pin — a resident yak extension: no commands, one file.
 
 Copy to ~/.yak/extensions/model_pin, chmod +x, /reload. It listens to
-`agent_start` and writes `<cwd>: <model>` into `<user_dir>/model-pins.json`
+`agent_start` and writes `<cwd>: <model>` into `extensions/model_pin/pins.json` under the user directory
 —the table yak's startup model resolution already reads (the nearest
-pinned ancestor of cwd wins). Every task thus records the model it ran on
+pinned ancestor of cwd wins). Each non-subagent task thus records the model it ran on
 for its directory, and the next yak started there picks it up. `/model`
 changes the global default and the current session; this extension separately
 remembers the current directory when its next task starts. The core reads
@@ -65,6 +65,7 @@ def record(cwd, model):
 
 
 def main():
+    child = os.environ.get("YAK_SUBAGENT_DEPTH", "0").strip() not in ("", "0")
     for line in sys.stdin:
         try:
             msg = json.loads(line)
@@ -72,8 +73,8 @@ def main():
             continue
         mid, kind = msg.get("id"), msg.get("type")
         if kind == "initialize":
-            reply({"id": mid, "result": {"events": ["agent_start"]}})
-        elif kind == "event" and msg.get("name") == "agent_start":
+            reply({"id": mid, "result": {"events": [] if child else ["agent_start"]}})
+        elif not child and kind == "event" and msg.get("name") == "agent_start":
             p = msg.get("params") or {}
             cwd, model = p.get("cwd"), p.get("model")
             if cwd and model:
