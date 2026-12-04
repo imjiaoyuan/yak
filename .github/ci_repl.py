@@ -445,6 +445,8 @@ def main():
     shutil.copyfile(os.path.join(here, "examples", "extensions", "skills"),
                     os.path.join(proj_ext, "skills"))
     os.chmod(os.path.join(proj_ext, "skills"), 0o755)
+    shutil.copytree(os.path.join(here, "examples", "extensions", "_learning"),
+                    os.path.join(proj_ext, "_learning"))
     skill_dir = os.path.join(work, ".yak", "skills", "probe")
     os.makedirs(os.path.join(skill_dir, "references"))
     with open(os.path.join(skill_dir, "SKILL.md"), "w") as f:

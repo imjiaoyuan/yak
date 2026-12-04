@@ -17,8 +17,22 @@ import worker
 
 BACKGROUND_TIMEOUT = 300
 MANUAL_WAIT = 105
-EVENTS = ["agent_start", "input", "agent_end", "session_before_tree"]
+DEFAULT_MIN_TOOL_CALLS = 3
+EVENTS = ["agent_start", "input", "tool_result", "agent_end", "session_before_tree"]
 _OUT_LOCK = threading.Lock()
+
+
+def min_tool_calls():
+    """The automatic-review gate: a task that made fewer model-driven tool
+    calls than this is chat, not work, and is not reviewed. Override per host
+    with YAK_EVOLVE_MIN_TOOL_CALLS (0 reviews every finished task)."""
+    raw = os.environ.get("YAK_EVOLVE_MIN_TOOL_CALLS")
+    if raw is None:
+        return DEFAULT_MIN_TOOL_CALLS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_MIN_TOOL_CALLS
 
 
 def note(text):
@@ -43,6 +57,7 @@ class Evolve:
         self.task = ""
         self.final_text = ""
         self.task_id = uuid.uuid4().hex
+        self.tool_calls = 0
         self.review_enabled = not child_marker()
         self.state = worker.ReviewState(os.path.join(self.user_dir, "extensions", "evolve", "state.json"))
         self.workers = worker.WorkerManager(self._review_finished)
@@ -62,13 +77,15 @@ class Evolve:
             self.cwd = context.get("cwd") or params.get("cwd") or self.cwd
             self.task = params.get("task") or ""
             self.final_text = ""
-            self.task_id = uuid.uuid4().hex
+            self.tool_calls = 0
         elif name == "input":
             self.workers.cancel_all("new user input")
+        elif name == "tool_result":
+            self.tool_calls += 1
         elif name == "session_before_tree":
             self.workers.cancel_all("session branch changed")
             self.task_id = uuid.uuid4().hex
-            self.task, self.final_text = "", ""
+            self.task, self.final_text, self.tool_calls = "", "", 0
         elif name == "agent_end" and not params.get("interrupted"):
             self.final_text = params.get("final_text") or ""
             self.background_review(context)
@@ -81,9 +98,10 @@ class Evolve:
                 "skills": "yes" if "skill_manage" in names else "no"}
 
     def _turn(self, context):
-        # Task identity must survive the task-boundary context refresh; its
-        # message count changes between agent_end and a later /refine.
-        return self.task_id
+        """The persisted turn id: stable across context refreshes, unique per
+        round, shared by every process that saw the turn."""
+        turn = (context or {}).get("turn")
+        return turn if isinstance(turn, str) and turn else "task-" + self.task_id
 
     def child_argv(self, thread, prompt, capabilities):
         binary = os.environ.get("YAK_BIN") or shutil.which("yak")
@@ -121,11 +139,11 @@ class Evolve:
         return thread, self._turn(context), self.child_argv(thread, prompt, capabilities)
 
     def background_review(self, context):
+        if self.tool_calls < min_tool_calls():
+            return  # chat, not work: no evidence to mine
         thread, turn, argv = self._prepare(context)
-        entry = self.state.get(thread)
-        if entry and entry.get("last_key") == turn:
-            return
-        self.state.mark_running(thread, turn)
+        if not self.state.claim(thread, turn):
+            return  # already reviewed or running, here or in another yak
         self.workers.start(thread, turn, argv, self.child_environment(), BACKGROUND_TIMEOUT,
                            cwd=context.get("cwd") or self.cwd)
 

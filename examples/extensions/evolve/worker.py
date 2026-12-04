@@ -1,70 +1,46 @@
 """Bounded child reviews and private, cross-process serialized review state."""
 
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
-import review
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _learning import storage  # noqa: E402
+
+import review  # noqa: E402
 
 MAX_THREADS = 64
 MAX_ROUNDS = 16
 MAX_INPUT_TOKENS = 120_000
 
 
-def private_dir(path):
-    path = Path(path)
-    if path.is_symlink():
-        raise ValueError("refusing symlinked evolve state directory")
-    missing, current = [], path
-    while not current.exists():
-        missing.append(current)
-        current = current.parent
-    for directory in reversed(missing):
-        directory.mkdir(mode=0o700, exist_ok=True)
-    if not path.is_dir():
-        raise NotADirectoryError(str(path))
-    if os.name != "nt":
-        os.chmod(path, 0o700)
-
-
 class ReviewState:
+    """One bounded result per thread, under an OS advisory lock: a crash
+    releases the lock, and two yak processes can never both claim a turn."""
+
     VERSION = 1
 
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = path
         self._lock = threading.RLock()
 
-    @contextmanager
     def transaction(self):
-        with self._lock:
-            private_dir(self.path.parent)
-            lock = self.path.with_suffix(".lock")
-            deadline = time.monotonic() + 2
-            while True:
-                try:
-                    lock.mkdir(mode=0o700)
-                    break
-                except FileExistsError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("evolve state is locked; inspect stale lock: " + str(lock))
-                    time.sleep(0.02)
-            try:
-                yield
-            finally:
-                lock.rmdir()
+        storage.private_dir(self._dir())
+        return storage.locked(self.path, timeout=10.0)
+
+    def _dir(self):
+        return os.path.dirname(self.path)
 
     def _load(self):
-        if self.path.is_symlink():
+        if os.path.islink(self.path):
             raise ValueError("refusing symlinked evolve state")
         try:
-            with self.path.open(encoding="utf-8") as stream:
+            with open(self.path, encoding="utf-8") as stream:
                 data = json.load(stream)
         except FileNotFoundError:
             return {"version": self.VERSION, "threads": {}}
@@ -75,39 +51,53 @@ class ReviewState:
         return data
 
     def _save(self, data):
-        fd, temp = tempfile.mkstemp(prefix=".state-", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(data, stream, ensure_ascii=False)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, self.path)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+        payload = json.dumps(data, ensure_ascii=False) + "\n"
+        storage.atomic_write(self.path, payload.encode("utf-8"))
+
+    def _prune(self, entries):
+        for key in sorted(entries, key=lambda key: entries[key].get("updated", 0))[:-MAX_THREADS]:
+            del entries[key]
 
     def get(self, thread):
-        with self.transaction():
+        with self.transaction(), self._lock:
             return self._load()["threads"].get(thread)
 
+    def claim(self, thread, turn):
+        """Atomically take this turn: False when it is already reviewed or
+        running (this process or another one)."""
+        with self.transaction(), self._lock:
+            entries = self._load()["threads"]
+            entry = entries.get(thread)
+            if entry and (entry.get("last_key") == turn or entry.get("status") == "running"):
+                return False
+            entries[thread] = self._entry(turn, "running")
+            self._prune(entries)
+            self._save({"version": self.VERSION, "threads": entries})
+            return True
+
     def mark_running(self, thread, turn):
-        self.record(thread, turn, "running")
+        with self.transaction(), self._lock:
+            entries = self._load()["threads"]
+            entries[thread] = self._entry(turn, "running")
+            self._prune(entries)
+            self._save({"version": self.VERSION, "threads": entries})
 
     def record(self, thread, turn, status, text="", error="", child_thread=None, usage=None):
-        with self.transaction():
-            data = self._load()
-            entries = data["threads"]
-            if status != "running" and thread in entries and entries[thread].get("last_key") != turn:
+        with self.transaction(), self._lock:
+            entries = self._load()["threads"]
+            if thread in entries and entries[thread].get("last_key") != turn:
                 return
-            entries[thread] = {
-                "last_key": turn, "status": status, "result": text[:4000],
-                "error": error[:1500], "updated": time.time(),
-                "child_thread": child_thread, "usage": usage or {},
-            }
-            for key in sorted(entries, key=lambda key: entries[key].get("updated", 0))[:-MAX_THREADS]:
-                del entries[key]
-            self._save(data)
+            entries[thread] = self._entry(turn, status, text, error, child_thread, usage)
+            self._prune(entries)
+            self._save({"version": self.VERSION, "threads": entries})
+
+    @staticmethod
+    def _entry(turn, status, text="", error="", child_thread=None, usage=None):
+        return {
+            "last_key": turn, "status": status, "result": (text or "")[:4000],
+            "error": (error or "")[:1500], "updated": time.time(),
+            "child_thread": child_thread, "usage": usage or {},
+        }
 
 
 def kill_tree(process):
@@ -158,9 +148,9 @@ class ChildReview:
         started = time.monotonic()
         try:
             self.outcome = self._execute(started)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        except Exception as error:  # a crashed worker must not read as "never ran"
             self._kill()
-            self.outcome = review.ReviewResult("failed", error=str(error))
+            self.outcome = review.ReviewResult("failed", error="the review worker crashed: %r" % (error,))
         try:
             self.on_done(self, self.outcome)
         finally:
@@ -176,14 +166,20 @@ class ChildReview:
                 env=self.env, cwd=self.cwd, start_new_session=os.name != "nt",
             )
             process = self._process
-        # Consume both pipes concurrently, but retain only bounded diagnostics
-        # and structured outcomes, not streamed reasoning or the full transcript.
+        # Consume both pipes concurrently; keep structured outcomes, bounded
+        # diagnostics and the cumulative usage, never the streamed transcript.
         events, errors = [], []
         budget_error = []
         tool_errors = {}
+        rounds = {"count": 0, "armed": False}
+
+        def budget_trip(reason):
+            if not budget_error:
+                budget_error.append(reason)
+            self._kill()
 
         def read_stdout():
-            rounds, inputs = 0, 0
+            used = {"input": 0, "output": 0, "cached": 0, "cached_write": 0}
             active_tool = None
             for line in process.stdout:
                 try:
@@ -197,19 +193,33 @@ class ChildReview:
                     events.append(line)
                 elif kind == "tool_start":
                     active_tool = event.get("name")
+                    # a tool call after the final round means one more
+                    # provider request is coming: the budget is spent
+                    if rounds["armed"]:
+                        budget_trip("review exceeded its %d-round budget" % MAX_ROUNDS)
+                        return
                 elif kind == "tool_end" and active_tool:
                     if event.get("is_error"):
                         tool_errors[active_tool] = event.get("summary") or "tool failed"
                     else:
                         tool_errors.pop(active_tool, None)
                 elif kind == "turn_end":
-                    rounds += 1
+                    rounds["count"] += 1
                     usage = event.get("usage") or {}
-                    inputs += usage.get("input", 0) or 0
-                    if rounds >= MAX_ROUNDS or inputs > MAX_INPUT_TOKENS:
-                        budget_error.append("review exceeded its round/input-token budget")
-                        self._kill()
+                    for field in used:
+                        used[field] += usage.get(field) or 0
+                    events.append(json.dumps({"type": "usage", "usage": dict(used)}) + "\n")
+                    inputs = used.get("input", 0) or 0
+                    if rounds["count"] > MAX_ROUNDS or inputs > MAX_INPUT_TOKENS:
+                        budget_trip(
+                            "review exceeded its round/input-token budget "
+                            "(%d rounds, %d input tokens)" % (rounds["count"], inputs)
+                        )
                         return
+                    if rounds["count"] >= MAX_ROUNDS:
+                        # the round that lands ON the cap may still finish
+                        # cleanly; only a further request is a violation
+                        rounds["armed"] = True
 
         def read_stderr():
             for line in process.stderr:
@@ -235,6 +245,7 @@ class ChildReview:
         for pipe in (process.stdout, process.stderr):
             pipe.close()
         found = review.parse_events("".join(events))
+        usage = found["usage"] or _cumulative_usage(events)
         status, error = "ok", ""
         if self._cancelled.is_set():
             status, error = "cancelled", self._cancel_reason
@@ -255,10 +266,23 @@ class ChildReview:
         if error and errors:
             error += "\n" + "".join(errors)[-1500:]
         return review.ReviewResult(status, text=found["text"] or "", error=error,
-                                   child_thread=found["child_thread"], usage=found["usage"],
+                                   child_thread=found["child_thread"], usage=usage,
                                    returncode=process.returncode, cancelled=self._cancelled.is_set(),
                                    interrupted=found["interrupted"], timed_out=timed_out,
                                    duration=time.monotonic() - started)
+
+
+def _cumulative_usage(events):
+    """The summed turn_end usage lines the reader appended, so a cancelled or
+    budget-tripped review still reports what it spent."""
+    for line in reversed(events):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "usage":
+            return event.get("usage") or {}
+    return {}
 
 
 class WorkerManager:

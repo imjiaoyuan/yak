@@ -17,8 +17,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "examples/extensions/evolve"
 sys.path.insert(0, str(PLUGIN))
-import review
-import worker
+sys.path.insert(0, str(ROOT / "examples/extensions"))
+import review  # noqa: E402
+import worker  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("evolve_main", PLUGIN / "main.py")
 main = importlib.util.module_from_spec(spec)
@@ -30,14 +31,11 @@ with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:], "marker": os.environ.get("YAK_EVOLVE_REVIEW")}) + "\\n")
 print(json.dumps({"type":"session", "thread":"child-thread"}), flush=True)
 mode = os.environ.get("MOCK_MODE", "ok")
+if mode == "sleep":
+    time.sleep(60)
 if mode == "grandchild":
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     time.sleep(60)
-if mode == "sleep":
-    time.sleep(60)
-if mode == "badtool":
-    print(json.dumps({"type":"tool_start", "name":"skill_manage"}), flush=True)
-    print(json.dumps({"type":"tool_end", "is_error":True, "summary":"write conflict"}), flush=True)
 if mode == "fail":
     print(json.dumps({"type":"error", "message":"deliberate failure"}), flush=True)
     sys.exit(1)
@@ -46,6 +44,15 @@ if mode == "noresult":
 if mode == "budget":
     print(json.dumps({"type":"turn_end", "usage":{"input":120001}}), flush=True)
     time.sleep(60)
+if mode == "toolerror":
+    print(json.dumps({"type":"tool_start", "name":"skill_manage"}), flush=True)
+    print(json.dumps({"type":"tool_end", "is_error":True, "summary":"write conflict"}), flush=True)
+rounds = int(os.environ.get("MOCK_ROUNDS", "0"))
+for _ in range(rounds):
+    print(json.dumps({"type":"turn_end", "usage":{"input":10}}), flush=True)
+if os.environ.get("MOCK_TRAILING", "1") == "1":
+    print(json.dumps({"type":"tool_start", "name":"read"}), flush=True)
+    print(json.dumps({"type":"tool_end", "is_error":False, "summary":"ok"}), flush=True)
 print(json.dumps({"type":"result", "thread":"child-thread", "text":"Nothing to save.", "usage":{"input":10,"output":2}}), flush=True)
 '''
 
@@ -76,9 +83,11 @@ class Fixture(unittest.TestCase):
         self.env = dict(os.environ, YAK_USER_PATH=str(self.user), YAK_BIN=str(self.mock), MOCK_LOG=str(self.log))
         self.env.pop("YAK_EVOLVE_REVIEW", None)
         self.env.pop("YAK_SUBAGENT_DEPTH", None)
+        self.env.pop("YAK_EVOLVE_MIN_TOOL_CALLS", None)
 
-    def context(self, thread="parent-thread", names=None):
-        return {"thread": thread, "cwd": str(self.project), "model":"provider/model", "messages":4,
+    def context(self, thread="parent-thread", names=None, turn="turn-001"):
+        return {"thread": thread, "turn": turn, "cwd": str(self.project), "model":"provider/model",
+                "messages":4,
                 "tool_names": names if names is not None else ["read", "memory", "skill_manage", "bash"]}
 
     def calls(self):
@@ -102,17 +111,30 @@ class StateTests(Fixture):
 
     @unittest.skipIf(os.name == "nt", "POSIX permissions")
     def test_state_files_are_private(self):
+        self.root.chmod(0o755)
         state = worker.ReviewState(self.user / "extensions/evolve/state.json")
         state.record("a", "one", "ok")
         self.assertEqual(stat.S_IMODE(state.path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(state.path.parent.stat().st_mode), 0o700)
-
-    @unittest.skipIf(os.name == "nt", "POSIX permissions")
-    def test_creating_state_does_not_chmod_unmanaged_ancestors(self):
-        self.root.chmod(0o755)
-        state = worker.ReviewState(self.user / "extensions/evolve/state.json")
-        state.record("a", "one", "ok")
         self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o755)
+
+    def test_claim_is_atomic_across_processes(self):
+        path = self.user / "extensions/evolve/state.json"
+        script = (
+            "import sys\n"
+            "sys.path.insert(0, %r)\n" % str(ROOT / "examples" / "extensions")
+            + "from evolve import worker\n"
+            "state = worker.ReviewState(%r)\n" % str(path)
+            + "print('won' if state.claim('a', 'turn-x') else 'lost')\n"
+        )
+        racers = [subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        outs = sorted(r.communicate() for r in racers)
+        results = sorted(out[0].strip() for out in outs)
+        for out in outs:
+            if out[0].strip() not in ("won", "lost"):
+                raise AssertionError("racer crashed: " + out[1])
+        self.assertEqual(results, ["lost", "lost", "lost", "won"])
 
     def test_old_completion_cannot_overwrite_a_newer_review(self):
         state = worker.ReviewState(self.user / "extensions/evolve/state.json")
@@ -130,10 +152,10 @@ class StateTests(Fixture):
 
 
 class WorkerTests(Fixture):
-    def start_child(self, mode="ok", timeout=3):
+    def start_child(self, mode="ok", timeout=3, env=None):
         child = worker.ChildReview("parent", "turn", [sys.executable, str(self.mock)],
-                                   dict(self.env, MOCK_MODE=mode), timeout, lambda *args: None,
-                                   cwd=str(self.project))
+                                   dict(env or self.env, MOCK_MODE=mode), timeout,
+                                   lambda *args: None, cwd=str(self.project))
         child.start()
         self.addCleanup(child.cancel)
         return child
@@ -151,16 +173,23 @@ class WorkerTests(Fixture):
                 self.assertEqual(result.status, "failed")
                 self.assertTrue(result.error)
 
-    def test_failed_tool_is_not_hidden_by_a_successful_final_answer(self):
-        result = self.start_child("badtool").wait(5)
+    def test_a_full_round_budget_may_still_finish_cleanly(self):
+        result = self.start_child("ok", env=dict(self.env, MOCK_ROUNDS=str(worker.MAX_ROUNDS),
+                                                  MOCK_TRAILING="0")).wait(8)
+        self.assertTrue(result.ok, result.error)
+
+    def test_a_request_past_the_budget_is_stopped(self):
+        result = self.start_child("ok", env=dict(self.env, MOCK_ROUNDS=str(worker.MAX_ROUNDS + 1))).wait(8)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("budget", result.error)
+
+    def test_failure_reports_usage_and_tool_errors(self):
+        result = self.start_child("toolerror").wait(5)
         self.assertEqual(result.status, "failed")
         self.assertIn("write conflict", result.error)
-
-    def test_cancellation_stops_descendants_holding_the_pipes(self):
-        child = self.start_child("grandchild")
-        wait_for(self.calls)
-        child.cancel("new task")
-        self.assertEqual(child.wait(5).status, "cancelled")
+        result = self.start_child("budget").wait(8)
+        self.assertEqual(result.status, "failed")
+        self.assertGreater(result.usage.get("input", 0), 120000 - 1)
 
     def test_timeout_and_budget_stop_the_child(self):
         for mode in ("sleep", "budget"):
@@ -168,6 +197,13 @@ class WorkerTests(Fixture):
                 result = self.start_child(mode, timeout=0.3).wait(5)
                 self.assertFalse(result.ok)
                 self.assertIn(result.status, ("timeout", "failed"))
+
+    def test_cancellation_stops_descendants_holding_the_pipes(self):
+        child = self.start_child("grandchild")
+        wait_for(self.calls)
+        child.cancel("new task")
+        result = child.wait(5)
+        self.assertEqual(result.status, "cancelled")
 
     def test_cancellation_reaps_the_process(self):
         child = self.start_child("sleep")
@@ -180,10 +216,11 @@ class WorkerTests(Fixture):
 
 @unittest.skipIf(os.name == "nt", "resident fake executable uses a POSIX shebang")
 class ResidentTests(Fixture):
-    def start(self, mode="ok", marker=False):
+    def start(self, mode="ok", marker=False, env_extra=None):
         env = dict(self.env, MOCK_MODE=mode)
         if marker:
             env["YAK_EVOLVE_REVIEW"] = "1"
+        env.update(env_extra or {})
         self.process = subprocess.Popen([sys.executable, str(PLUGIN / "main.py")],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -214,8 +251,10 @@ class ResidentTests(Fixture):
     def event(self, name, context=None, **params):
         return self.request({"type":"event", "name":name, "params":params, "context":context or self.context()})
 
-    def begin(self):
+    def begin(self, tools=3):
         self.event("agent_start", task="fix parser", model="provider/model")
+        for _ in range(tools):
+            self.event("tool_result", tool="read")
 
     def end(self, context=None, interrupted=False):
         return self.event("agent_end", context, final_text="tests passed", interrupted=interrupted)
@@ -243,6 +282,7 @@ class ResidentTests(Fixture):
         self.begin()
         self.end()
         entry = wait_for(self.entry)
+        self.assertEqual(entry["last_key"], "turn-001")
         self.assertEqual(entry["child_thread"], "child-thread")
         calls = self.calls()
         argv = calls[0]["argv"]
@@ -252,14 +292,23 @@ class ResidentTests(Fixture):
         self.end()
         time.sleep(0.1)
         self.assertEqual(len(self.calls()), 1)
-        refreshed = self.context()
-        refreshed["messages"] = 8
-        response = self.request({"type":"run_command", "name":"refine", "args":"", "context":refreshed})
-        self.assertIn("last review", response["result"])
-        self.assertEqual(len(self.calls()), 1)
-        self.begin()  # identical task text is still a different task
-        self.end()
+        self.begin()  # a new task means a new review, same text or not
+        self.end(self.context(turn="turn-002"))
         wait_for(lambda: len(self.calls()) == 2)
+
+    def test_small_tasks_are_not_reviewed_by_default(self):
+        self.start()
+        self.begin(tools=0)
+        self.end()
+        time.sleep(0.2)
+        self.assertEqual(self.calls(), [])
+        # the override belongs to the review host, so a second resident runs
+        # with YAK_EVOLVE_MIN_TOOL_CALLS=0 in its own environment
+        self.stop()
+        self.start(env_extra={"YAK_EVOLVE_MIN_TOOL_CALLS": "0"})
+        self.begin(tools=0)
+        self.end()
+        wait_for(self.entry)
 
     def test_only_available_maintenance_tools_are_selected(self):
         self.start()
@@ -316,6 +365,17 @@ class ResidentTests(Fixture):
         self.begin()
         response = self.request({"type":"run_command", "name":"refine", "args":"parser lesson", "context":self.context()})
         self.assertIn("Nothing to save.", response["result"])
+
+    def test_manual_refine_without_focus_replays_the_last_result(self):
+        self.start()
+        self.begin()
+        self.end()
+        wait_for(self.entry)
+        refreshed = self.context()
+        refreshed["messages"] = 8  # the boundary refresh changes the count
+        response = self.request({"type":"run_command", "name":"refine", "args":"", "context":refreshed})
+        self.assertIn("last review", response["result"])
+        self.assertEqual(len(self.calls()), 1)
 
     def test_persistence_failure_is_not_reviewed_as_an_old_transcript(self):
         self.start()

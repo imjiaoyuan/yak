@@ -799,10 +799,16 @@ impl Extensions {
     /// task starts with cannot carry a first task's thread (`null` until the
     /// thread file exists), and `agent_end` fires inside the run, before the
     /// task-level refresh — so the round boundary patches it here instead.
-    pub fn set_context_thread(&self, thread: Option<&str>, persist_error: Option<&str>) {
+    pub fn set_context_thread(
+        &self,
+        thread: Option<&str>,
+        turn: Option<&str>,
+        persist_error: Option<&str>,
+    ) {
         let mut context = crate::core::sync::lock(&self.context);
         if let Some(obj) = context.as_object_mut() {
             obj.insert("thread".to_string(), json!(thread));
+            obj.insert("turn".to_string(), json!(turn));
             obj.insert("persist_error".to_string(), json!(persist_error));
         }
     }

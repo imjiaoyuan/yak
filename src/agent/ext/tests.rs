@@ -1176,7 +1176,7 @@ done
 fn round_persistence_errors_reach_the_shared_context() {
     let extensions = Extensions::empty();
     extensions.set_context(json!({"thread": "existing", "tools": 0}));
-    extensions.set_context_thread(Some("existing"), Some("disk full"));
+    extensions.set_context_thread(Some("existing"), None, Some("disk full"));
     let context = crate::core::sync::lock(&extensions.context);
     assert_eq!(context["thread"], "existing");
     assert_eq!(context["persist_error"], "disk full");
