@@ -1200,6 +1200,8 @@ def main():
     if os.path.isfile(skills_ext):
         os.makedirs(os.path.join(user, "extensions", "skills"), exist_ok=True)
         shutil.copyfile(skills_ext, os.path.join(user, "extensions", "skills", "main.py"))
+        shutil.copytree(os.path.join(here, "examples", "extensions", "_learning"),
+                        os.path.join(user, "extensions", "_learning"))
         if sys.platform == "win32":
             probe = subprocess.run(
                 [sys.executable, os.path.join(user, "extensions", "skills", "main.py")],

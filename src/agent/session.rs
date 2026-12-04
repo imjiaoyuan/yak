@@ -103,6 +103,9 @@ pub struct Session {
     /// being written — a disk-full session that looks healthy is lost work
     /// nobody noticed until /resume
     pub persist_error: Option<String>,
+    /// the last persisted round's turn id: context frames carry it so a
+    /// resident can name the exact turn it saw (`agent_end`'s review target)
+    pub last_turn: Option<String>,
 }
 
 impl Session {
@@ -143,6 +146,7 @@ impl Session {
         self.seed.clear();
         self.conversation_id = None;
         self.branch_parent = None;
+        self.last_turn = None;
         self.usage = crate::core::http::Usage::default();
         self.last_usage = None;
         self.refresh_extension_context();
@@ -160,6 +164,7 @@ impl Session {
         );
         serde_json::json!({
             "thread": self.conversation_id.as_deref(),
+            "turn": self.last_turn.as_deref(),
             "persist_error": self.persist_error.as_deref(),
             "cwd": self.cwd,
             "model": self.model.as_ref().map(|model| model.model_id.clone()),
@@ -814,7 +819,7 @@ impl Session {
         let mut on_round_end =
             |messages: &[crate::providers::Msg], usage: Option<crate::core::http::Usage>| {
                 let created = self.conversation_id.is_none();
-                persist_round(
+                let turn_id = persist_round(
                     self.store.as_ref(),
                     &mut self.conversation_id,
                     &mut self.branch_parent,
@@ -825,6 +830,7 @@ impl Session {
                     &round_reasoning.borrow(),
                     round_started.get(),
                 );
+                self.last_turn = turn_id.clone();
                 if created && self.conversation_id.is_some() {
                     on_session(self.conversation_id.as_deref());
                 }
@@ -833,6 +839,7 @@ impl Session {
                 // id to the shared context here, not at task end
                 self.extensions.set_context_thread(
                     self.conversation_id.as_deref(),
+                    turn_id.as_deref(),
                     self.persist_error.as_deref(),
                 );
                 round_reasoning.borrow_mut().clear();
@@ -865,7 +872,7 @@ impl Session {
                 Ok(outcome)
             }
             Err(failure) => {
-                persist_round(
+                self.last_turn = persist_round(
                     self.store.as_ref(),
                     &mut self.conversation_id,
                     &mut self.branch_parent,
@@ -919,12 +926,10 @@ fn persist_round(
     usage: Option<crate::core::http::Usage>,
     reasoning: &str,
     started: std::time::Instant,
-) {
-    let Some(store) = store else {
-        return;
-    };
+) -> Option<String> {
+    let store = store?;
     if messages.is_empty() && usage.is_none() {
-        return;
+        return None;
     }
     // Only a text-only answer can live solely in response. Reasoning and
     // opaque state must keep their whole assistant message for replay.
@@ -1006,8 +1011,9 @@ fn persist_round(
         }
     };
     if conversation_id.is_none() && !thread_id.is_empty() {
-        *conversation_id = Some(thread_id);
+        *conversation_id = Some(thread_id.clone());
     }
+    (!thread_id.is_empty()).then_some(turn.id)
 }
 /// One event as the `--json` stream writes it. The mapping is a contract:
 /// the field names are what supervising processes parse, so a new
@@ -1588,6 +1594,7 @@ mod tests {
             json: false,
             unattended_allow: false,
             persist_error: None,
+            last_turn: None,
         }
     }
 
@@ -1869,6 +1876,7 @@ mod tests {
             json: true,
             unattended_allow: false,
             persist_error: None,
+            last_turn: None,
         };
         let (_outcome, _) = session
             .run_task("list the files", vec![])
@@ -1989,6 +1997,7 @@ done
             json: true,
             unattended_allow: false,
             persist_error: None,
+            last_turn: None,
         };
         session.tools = crate::agent::tools::builtin_tools();
         session
@@ -2322,6 +2331,7 @@ done
             json: false,
             unattended_allow: false,
             persist_error: None,
+            last_turn: None,
         };
         let history = vec![
             Msg::user("write the docs"),
@@ -2398,6 +2408,7 @@ done
             json: false,
             unattended_allow: false,
             persist_error: None,
+            last_turn: None,
         };
         // a store whose directory vanishes after opening: append_turn cannot
         // create the thread file (ENOENT), which is exactly the shape of a

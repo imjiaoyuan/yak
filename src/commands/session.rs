@@ -278,6 +278,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         last_usage: None,
         json: matches!(mode, Mode::Json | Mode::Rpc),
         persist_error: None,
+        last_turn: None,
     };
 
     // a continued thread may already exceed its window: project it down

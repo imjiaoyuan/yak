@@ -78,6 +78,7 @@ def check(binary):
                 dest = extensions / name
                 dest.mkdir()
                 shutil.copy2(ROOT / "examples/extensions" / name, dest / "main.py")
+            shutil.copytree(ROOT / "examples/extensions/_learning", extensions / "_learning")
             shutil.copytree(ROOT / "examples/extensions/evolve", extensions / "evolve", ignore=shutil.ignore_patterns("__pycache__"))
             (user / "config.json").write_text(json.dumps({
                 "providers":{"mock":{"kind":"openai-compat", "base_url":"http://127.0.0.1:%d/v1" % server.server_port,
@@ -88,6 +89,9 @@ def check(binary):
             env.pop("YAK_EVOLVE_REVIEW", None)
             env.pop("YAK_SUBAGENT_DEPTH", None)
             env.pop("YAK_MODEL", None)
+            # the mock task makes a single tool call; the default gate would
+            # skip it, so the e2e pins the override the docs describe
+            env["YAK_EVOLVE_MIN_TOOL_CALLS"] = "0"
             proc = subprocess.Popen([binary, "--rpc"], cwd=project, env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, encoding="utf-8")

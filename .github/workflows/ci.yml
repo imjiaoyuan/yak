@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           failed=()
-          for test in retrieval_extensions mcp_resource bioinformatics learning_tools evolve; do
+          for test in retrieval_extensions mcp_resource bioinformatics learning_storage learning_tools skills_lifecycle evolve; do
             if ! python .github/${test}_test.py; then failed+=("${test}"); fi
           done
           if (( ${#failed[@]} )); then echo "failed: ${failed[*]}"; exit 1; fi

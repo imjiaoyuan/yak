@@ -7,7 +7,9 @@ See [Automatic learning](../../../docs/usage.md#automatic-learning) for installa
 Run the hermetic tests from the repository root:
 
 ```bash
+python .github/learning_storage_test.py
 python .github/learning_tools_test.py
+python .github/skills_lifecycle_test.py
 python .github/evolve_test.py
 cargo build
 python .github/evolve_e2e.py target/debug/yak
