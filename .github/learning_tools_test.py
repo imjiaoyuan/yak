@@ -45,12 +45,13 @@ class TempProject(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
-        clean_env = patch.dict(os.environ, {"YAK_EVOLVE_REVIEW": ""})
-        clean_env.start()
-        self.addCleanup(clean_env.stop)
         self.root = Path(self.scratch.name)
         self.user = self.root / "user"
         self.user.mkdir()
+        clean_env = patch.dict(os.environ, {"YAK_EVOLVE_REVIEW": "", "YAK_USER_PATH": str(self.user),
+                                            "YAK_EVOLVE_SOURCE_THREAD": "", "YAK_EVOLVE_SOURCE_TURN": ""})
+        clean_env.start()
+        self.addCleanup(clean_env.stop)
         self.project = self.root / "project"
         self.project.mkdir()
         (self.project / ".yak").mkdir()
