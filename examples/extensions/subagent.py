@@ -53,8 +53,15 @@ extension writes to stderr while a call is in flight reaches the parent's
 live tool log (`docs/extensions.md`). None of it enters either model's
 context — the tool result is exactly the string we return.
 *Budget.* A subagent takes minutes, so the initialize reply asks the host
-for a matching `tool_timeout`; each child is also killed on its own deadline
-below rather than leaving a runaway process behind.
+for a matching `tool_timeout`. The deadline is enforced here, and the host's
+kill is only the backstop: one call (a child, a batch or a chain) is bounded
+by `YAK_SUBAGENT_CALL_TIMEOUT`, each child by `YAK_SUBAGENT_TIMEOUT`. A kill
+reaches the child's own process group, because a child yak's bash tool leaves
+`cargo`/`pytest` holding the stdout pipe this file reads.
+*Env.* `YAK_SUBAGENT_TIMEOUT` (per child, 1500s), `YAK_SUBAGENT_CALL_TIMEOUT`
+(per call, 3300s), `YAK_SUBAGENT_PARALLEL` (batch width, 4),
+`YAK_SUBAGENT_WORKTREES=0` (no isolation), `YAK_SUBAGENT_MODEL` (default
+child model), `YAK_SUBAGENT_APPROVAL=allow` (children run without approvals).
 *Depth.* A child cannot spawn a child: we pass YAK_SUBAGENT_DEPTH down and
 refuse when it is at the limit. The child's `--tools` whitelist excludes this
 extension anyway, so the guard only has to catch a hand-run child.
@@ -97,6 +104,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -114,11 +122,20 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 # Children allowed to run at once for a `tasks` batch.
-MAX_PARALLEL = 4
+MAX_PARALLEL = int(os.environ.get("YAK_SUBAGENT_PARALLEL") or 4)
 # Nesting limit: a child may not delegate further.
 MAX_DEPTH = 1
-# Wall-clock deadline per child (the host's own cap is asked for below).
+# Wall-clock deadline per child.
 CHILD_TIMEOUT = int(os.environ.get("YAK_SUBAGENT_TIMEOUT") or 1500)
+# Wall-clock deadline for one CALL. A chain or a batch runs several children
+# and the host kills the call at its own `tool_timeout`, so the children share
+# this bound instead of discovering it as a SIGKILL mid-write.
+CALL_TIMEOUT = int(os.environ.get("YAK_SUBAGENT_CALL_TIMEOUT") or 3300)
+# The host clamps an extension's `tool_timeout` to an hour (agent/ext/mod.rs).
+HOST_MAX_TIMEOUT = 3600
+# How long the stdout drain keeps waiting after the child itself exited: a
+# process the child left behind used to hold that pipe for the whole run.
+EOF_GRACE = 2.0
 # The answer we hand back is a conclusion, not a transcript.
 MAX_RESULT = 20000
 # Writers (agents with a mutating tool) run in git worktrees unless this
@@ -300,6 +317,63 @@ _children = set()
 _children_lock = threading.Lock()
 _abandoned = threading.Event()
 
+# One call's wall clock, set by handle() and read by every child it spawns: a
+# chain or a batch shares it, so the last step of a long call gets only what is
+# left instead of outliving the host's cap.
+_CALL_DEADLINE = [0.0]
+
+
+def child_budget():
+    """Seconds this child may run: its own deadline, or what the call has left
+    when that is smaller. The small floor keeps a drained call from spawning a
+    child it kills on sight."""
+    own = float(CHILD_TIMEOUT)
+    if not _CALL_DEADLINE[0]:
+        return own
+    return min(own, max(5.0, _CALL_DEADLINE[0] - time.time()))
+
+
+def timeout_reason(budget):
+    if budget + 0.5 < CHILD_TIMEOUT:
+        return ("timed out after %ds — this call ran out of budget, not the child "
+                "its own deadline (YAK_SUBAGENT_CALL_TIMEOUT)" % budget)
+    return "timed out after %ds" % budget
+
+
+# Children lead their own process group so a kill reaches what they spawned:
+# a child yak's bash tool leaves `cargo`/`pytest` holding its stdout pipe, and
+# a kill of the yak alone leaves the reader below blocked on a pipe nobody
+# closes — the host then SIGKILLs the whole call and every cleanup is lost.
+_CHILD_GROUP = (
+    {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    if os.name == "nt"
+    else {"start_new_session": True}
+)
+
+
+def kill_child(child):
+    """Kill one child and everything it spawned; never raises. `taskkill /T`
+    walks the spawn chain on windows, killpg needs the child's own group."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(child.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass  # no group left to signal: fall back to the process itself
+    try:
+        child.kill()
+    except OSError:
+        pass
+
 
 def note(line):
     line = line.rstrip("\n")
@@ -319,10 +393,7 @@ def stop_children():
     if running:
         note("[subagent] interrupted: stopping %d child agent(s)" % len(running))
     for child in running:
-        try:
-            child.kill()
-        except OSError:
-            pass
+        kill_child(child)
 
 
 def reply(obj):
@@ -750,6 +821,7 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
             encoding="utf-8", errors="replace",
             env=env,
             cwd=cwd,
+            **_CHILD_GROUP,
         )
     except OSError as e:
         return False, "cannot start the subagent (%s); set YAK_BIN to the yak binary" % e
@@ -774,32 +846,52 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
         _children.add(child)
         abandoned = _abandoned.is_set()
     if abandoned:  # the interrupt landed between spawn and registration
-        child.kill()
+        kill_child(child)
 
     started = time.time()
+    budget = child_budget()
+    deadline = started + budget
     final, error, calls, usage = None, None, 0, None
 
-    # the deadline covers the stream loop too, not just the final wait:
-    # `for line in child.stdout` blocks on readline with no bound, so a
-    # child that stalls (never exits, never closes stdout) would hang the
-    # call past every timeout. The timer kills on schedule; the loop then
-    # drains to EOF and the wait below reports the kill.
-    def deadline_kill():
-        time.sleep(CHILD_TIMEOUT)
-        with _children_lock:
-            gone = child not in _children
-        if not gone and child.poll() is None:
-            note("[%s] timed out after %ds: killing the child" % (label, CHILD_TIMEOUT))
-            try:
-                child.kill()
-            except OSError:
-                pass
+    # The deadline has to cover the stream, and the stream has to be
+    # abandonable: `for line in child.stdout` blocks on readline with no bound,
+    # so a child that stalls — or one whose killed grandchild still holds the
+    # pipe — would hang this call until the host SIGKILLs the extension, and
+    # the worktree verdict, the answer and the cleanup all die with it.
+    events = queue.Queue()
 
-    watchdog = threading.Timer(CHILD_TIMEOUT, deadline_kill)
-    watchdog.daemon = True
-    watchdog.start()
+    def pump_stdout():
+        try:
+            for line in child.stdout:
+                events.put(line)
+        except (OSError, ValueError):
+            pass
+        events.put(None)
+
+    threading.Thread(target=pump_stdout, daemon=True).start()
+    exited_at = None
     try:
-        for line in child.stdout:
+        while True:
+            if time.time() >= deadline:
+                note("[%s] timed out after %ds: killing the child and what it spawned"
+                     % (label, budget))
+                kill_child(child)
+                error = timeout_reason(budget)
+                break
+            try:
+                line = events.get(timeout=0.5)
+            except queue.Empty:
+                now = time.time()
+                if exited_at is None and child.poll() is not None:
+                    exited_at = now
+                elif exited_at is not None and now - exited_at > EOF_GRACE:
+                    # the child is gone, so no protocol line can follow: its
+                    # pipe is held open by something it spawned, take that down
+                    kill_child(child)
+                    break
+                continue
+            if line is None:
+                break
             line = line.strip()
             if not line:
                 continue
@@ -827,14 +919,13 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
             elif kind == "error":
                 error = event.get("message") or "the subagent failed"
         try:
-            status = child.wait(timeout=max(1, CHILD_TIMEOUT - int(time.time() - started)))
+            status = child.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            child.kill()
+            kill_child(child)
             status = -9
-            error = "timed out after %ds" % CHILD_TIMEOUT
+            error = error or "the child did not exit when it was killed"
         pump.join(timeout=1)
     finally:
-        watchdog.cancel()
         with _children_lock:
             _children.discard(child)
 
@@ -866,16 +957,14 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
             detail = why or "no changes"
             if why:
                 lane(label, "worktree not committed: %s (kept for inspection)" % first_line(why))
-        if verdict == "merged":
+        if verdict == "merged" or (verdict == "none" and not why):
+            # only a truly clean tree (no diff at all) may be dropped, and a
+            # merged or empty branch may go with it: a commit that failed
+            # keeps both, so nothing the child wrote is ever lost
             drop_worktree(root, path)
             # only after the worktree is gone can the branch be deleted
             # (git refuses while a worktree holds it checked out)
             git(root, "branch", "-D", branch)
-        elif verdict == "none" and not why:
-            # only a truly clean tree (no diff at all) may be dropped: a
-            # commit that failed keeps the worktree and its branch, so
-            # nothing the child wrote is ever lost to a cleanup
-            drop_worktree(root, path)
         lane(label, "worktree %s: %s" % (verdict, first_line(detail)))
     if _abandoned.is_set():
         lane(label, "interrupted", state="fail")
@@ -1096,6 +1185,7 @@ def team_spawn(args, agents, depth, session_thread):
             encoding="utf-8",
             errors="replace",
             env=env,
+            **_CHILD_GROUP,
         )
     except OSError as e:
         return "error: cannot start the teammate (%s); set YAK_BIN" % e
@@ -1260,6 +1350,7 @@ def unknown(agents, name):
 
 def handle(args, session_thread=None, tool_name="subagent"):
     _abandoned.clear()
+    _CALL_DEADLINE[0] = time.time() + CALL_TIMEOUT
     depth = int(os.environ.get("YAK_SUBAGENT_DEPTH") or 0)
     if depth >= MAX_DEPTH:
         return (
@@ -1450,9 +1541,11 @@ def main():
                         "tools": [TOOL] + TEAM_TOOLS,
                         "commands": ["agents"],
                         "events": [],
-                        # a subagent runs for minutes; the host otherwise
-                        # applies extensions.tool_timeout (120s by default)
-                        "tool_timeout": CHILD_TIMEOUT + 60,
+                        # a call runs a child, a batch or a chain and the
+                        # host applies extensions.tool_timeout (120s) to the
+                        # whole call, so ask for the call's budget plus slack
+                        # (the host clamps it to an hour)
+                        "tool_timeout": min(CALL_TIMEOUT + 120, HOST_MAX_TIMEOUT),
                     },
                 }
             )
