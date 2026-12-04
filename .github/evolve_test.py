@@ -248,15 +248,19 @@ class ResidentTests(Fixture):
         self.send(message)
         return self.output.get(timeout=5)
 
-    def event(self, name, context=None, **params):
-        return self.request({"type":"event", "name":name, "params":params, "context":context or self.context()})
+    def event(self, name, context="auto", **params):
+        # "auto" fills the current full context; {} or None pass through so
+        # old-core frames (which carry no context at all) can be simulated
+        if context == "auto":
+            context = self.context()
+        return self.request({"type":"event", "name":name, "params":params, "context":context})
 
     def begin(self, tools=3):
         self.event("agent_start", task="fix parser", model="provider/model")
         for _ in range(tools):
             self.event("tool_result", tool="read")
 
-    def end(self, context=None, interrupted=False):
+    def end(self, context="auto", interrupted=False):
         return self.event("agent_end", context, final_text="tests passed", interrupted=interrupted)
 
     def entry(self, status="ok"):
@@ -352,6 +356,23 @@ class ResidentTests(Fixture):
         self.end()
         time.sleep(0.1)
         self.assertEqual(self.calls(), [])
+
+    def test_old_core_skips_quietly_and_refine_still_works(self):
+        self.start()
+        self.begin(tools=0)
+        self.event("agent_end", context={}, final_text="done", interrupted=False)
+        self.event("agent_end", context={}, final_text="done again", interrupted=False)
+        wait_for(lambda: "automatic reviews are skipped" in "".join(self.errors))
+        text = "".join(self.errors)
+        self.assertEqual(text.count("automatic reviews are skipped"), 1, text)
+        self.assertEqual(self.calls(), [])
+        refreshed = {"thread": "parent-thread", "cwd": str(self.project),
+                     "plugins": [{"name": "memory", "tools": 1, "error": None},
+                                 {"name": "skills", "tools": 1, "error": None}]}
+        response = self.request({"type":"run_command", "name":"refine", "args":"lesson", "context":refreshed})
+        self.assertIn("Nothing to save.", response["result"])
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "read,memory,skill_manage")
 
     def test_interrupted_task_does_not_run(self):
         self.start()
