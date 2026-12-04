@@ -825,6 +825,11 @@ impl Session {
                 if created && self.conversation_id.is_some() {
                     on_session(self.conversation_id.as_deref());
                 }
+                // a first task's thread only exists now, and `agent_end`
+                // fires inside the run right after this callback: publish the
+                // id to the shared context here, not at task end
+                self.extensions
+                    .set_context_thread(self.conversation_id.as_deref());
                 round_reasoning.borrow_mut().clear();
                 round_started.set(std::time::Instant::now());
             };
@@ -848,12 +853,10 @@ impl Session {
         crate::core::http::clear_interrupt();
         self.usage.add(total);
         self.last_usage = last_usage;
-        // the task's rounds (and the fresh thread id a first task created)
-        // reach the residents' next `call_tool` frames from here
-        self.refresh_extension_context();
         match result {
             Ok(mut outcome) => {
                 self.seed = std::mem::take(&mut outcome.history);
+                self.refresh_extension_context();
                 Ok(outcome)
             }
             Err(failure) => {
@@ -869,6 +872,9 @@ impl Session {
                     round_started.get(),
                 );
                 self.seed = failure.history;
+                // the restored history makes this context the accurate one
+                // for the next `call_tool` frame (a fresh thread id included)
+                self.refresh_extension_context();
                 Err(TaskFailure {
                     message: failure.message,
                     text: failure.final_text,
@@ -1883,6 +1889,139 @@ mod tests {
         // the rebuilt history is the exact wire conversation the seed now holds
         let rebuilt = rebuild_turns(&turns).expect("the chain holds");
         assert_eq!(rebuilt.messages, session.seed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A first task's thread id exists only once its first round persists,
+    /// and `agent_end` fires inside the run right after that round: the
+    /// round boundary publishes the id to the shared context, so the event
+    /// frame a subscriber records carries it instead of the `null` the task
+    /// started with.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_persisted_round_publishes_the_thread_before_agent_end() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::Write as _;
+            let Ok((mut c, _)) = listener.accept() else {
+                return;
+            };
+            read_request(&mut c);
+            let done = serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "all done"},
+                    "finish_reason": "stop"
+                }]
+            });
+            let sse = format!("data: {done}\n\ndata: [DONE]\n\n");
+            let _ = c.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{sse}",
+                    sse.len()
+                )
+                .as_bytes(),
+            );
+        });
+        let dir = crate::core::testutil::scratch_dir("round-context");
+        let frame_path = dir.join("agent-end.json");
+        let body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '{{"id":%s,"result":{{"events":["agent_end"]}}}}\n' "$id"
+      ;;
+    *agent_end*)
+      printf '%s\n' "$line" > "{}"
+      ;;
+    *)
+      printf '{{"id":%s,"result":null}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            frame_path.display()
+        );
+        let context = crate::agent::ext::test_host_context();
+        let extensions = crate::agent::ext::Extensions {
+            context: std::sync::Arc::clone(&context),
+            exts: vec![crate::agent::ext::tests::connect_stub_ctx(
+                &crate::agent::ext::tests::write_stub_extension("ctx_watch", &body),
+                context,
+            )],
+            script_tools: Vec::new(),
+        };
+        let mut session = Session {
+            max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+            compact: CompactConfig::default(),
+            cache_ttl: None,
+            model: Some(crate::providers::ResolvedModel {
+                provider_name: "mock".into(),
+                kind: "openai-compat".into(),
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                api_key: None,
+                model_id: "m".into(),
+                context_window: Some(40_000),
+                options: vec![],
+            }),
+            tools: vec![],
+            system: None,
+            cwd: dir.clone(),
+            stream: true,
+            store: Some(threads::Store::open_path(&dir).unwrap()),
+            approval: crate::agent::approval::ApprovalConfig::default(),
+            conversation_id: None,
+            cache_key: "round-context".to_string(),
+            seed: Vec::new(),
+            branch_parent: None,
+            thinking: None,
+            extensions,
+            usage: crate::core::http::Usage::default(),
+            last_usage: None,
+            json: true,
+            unattended_allow: false,
+            persist_error: None,
+        };
+        session
+            .run_task("hello", vec![])
+            .expect("the task completes");
+        server.join().unwrap();
+        let cid = session.conversation_id.clone().expect("thread created");
+        // `agent_end` is an observational emit: the writer thread reaches the
+        // stub after the run returns, so poll for the frame it records
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut recorded = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&frame_path)
+                && let Ok(frame) = serde_json::from_str::<serde_json::Value>(text.trim())
+            {
+                recorded = Some(frame);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let frame = recorded.expect("the agent_end frame reaches the subscriber");
+        assert_eq!(frame["name"], "agent_end", "{frame}");
+        assert_eq!(
+            frame["context"]["thread"],
+            serde_json::json!(cid),
+            "the first round's id is live before the event: {frame}"
+        );
+        assert_eq!(
+            session
+                .store
+                .as_ref()
+                .unwrap()
+                .read_thread(&cid)
+                .unwrap()
+                .len(),
+            1,
+            "the id the event carries is the persisted thread"
+        );
+        drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
