@@ -58,6 +58,7 @@ class Evolve:
         self.final_text = ""
         self.task_id = uuid.uuid4().hex
         self.tool_calls = 0
+        self.notified_old_core = False
         self.review_enabled = not child_marker()
         self.state = worker.ReviewState(os.path.join(self.user_dir, "extensions", "evolve", "state.json"))
         self.workers = worker.WorkerManager(self._review_finished)
@@ -88,14 +89,33 @@ class Evolve:
             self.task, self.final_text, self.tool_calls = "", "", 0
         elif name == "agent_end" and not params.get("interrupted"):
             self.final_text = params.get("final_text") or ""
+            if not context:
+                # a core without event context cannot name the thread to
+                # fork; say so once, then stay quiet on every later task
+                if not self.notified_old_core:
+                    self.notified_old_core = True
+                    note("this yak build sends no event context; automatic "
+                         "reviews are skipped — /refine works, and rebuilding "
+                         "the rust-yak package enables automatic learning")
+                return
             self.background_review(context)
 
     def capabilities(self, context):
         names = context.get("tool_names")
-        if not isinstance(names, list):
-            raise ValueError("event context has no tool_names; rebuild yak before using evolve")
-        return {"memory": "yes" if "memory" in names else "no",
-                "skills": "yes" if "skill_manage" in names else "no"}
+        if isinstance(names, list):
+            return {"memory": "yes" if "memory" in names else "no",
+                    "skills": "yes" if "skill_manage" in names else "no"}
+        # an older core reports mounted plugins instead of tool names: a
+        # healthy resident row means its tools are callable
+        rows = context.get("plugins")
+        if isinstance(rows, list):
+            def mounted(name):
+                return any(isinstance(row, dict) and row.get("name") == name
+                           and not row.get("error") for row in rows)
+            return {"memory": "yes" if mounted("memory") else "no",
+                    "skills": "yes" if mounted("skills") else "no"}
+        raise ValueError("the event context carries neither tool_names nor "
+                         "plugins; capabilities cannot be detected")
 
     def _turn(self, context):
         """The persisted turn id: stable across context refreshes, unique per
