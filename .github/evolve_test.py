@@ -314,6 +314,20 @@ class ResidentTests(Fixture):
         self.end()
         wait_for(self.entry)
 
+    def test_a_small_task_after_a_reviewed_one_is_still_skipped(self):
+        # consecutive prompts in one session: the counter must reset per task
+        self.start()
+        self.begin(tools=3)
+        self.end()
+        wait_for(self.entry)
+        self.begin(tools=0)
+        self.end(self.context(turn="turn-002"))
+        time.sleep(0.5)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(json.loads(
+            (self.user / "extensions/evolve/state.json").read_text(encoding="utf-8")
+        )["threads"].get("parent-thread", {}).get("last_key"), "turn-001")
+
     def test_only_available_maintenance_tools_are_selected(self):
         self.start()
         self.begin()
