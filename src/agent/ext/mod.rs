@@ -8,7 +8,7 @@
 //! ← {"id":1,"result":{"tools":[{"name","description","parameters"}],..}}
 //! → {"id":2,"type":"call_tool","name":..,"args":{..}}   ← {"id":2,"result":..}
 //! → {"id":3,"type":"run_command","name":..,"args":"..","context":{..}} ← {"id":3,"result":".."}
-//! → {"id":4,"type":"event","name":"tool_call","params":{..}} ← {"id":4,"result":{..}}
+//! → {"id":4,"type":"event","name":"tool_call","params":{..},"context":{..}} ← {"id":4,"result":{..}}
 //! → {"type":"shutdown"}                                  (then stdin closes)
 //! ```
 //!
@@ -414,7 +414,7 @@ impl Ext {
         // the live session context (thread id, cwd, model, usage): the same
         // shape `run_command` frames carry. `thread` is null until the first
         // round persists — a tool that needs the thread says so, never guesses.
-        frame["context"] = crate::core::sync::lock(&self.context).clone();
+        frame["context"] = self.context_value();
         let result = self.request(&frame, timeout, Some(log))?;
         Ok(match result.get("result") {
             Some(Value::String(s)) => s.clone(),
@@ -475,11 +475,10 @@ impl Ext {
         if !subscribed {
             return Ok(None);
         }
-        let result = self.request(
-            &json!({"id": next_id(), "type": "event", "v": 1, "name": name, "params": params}),
-            EVENT_TIMEOUT,
-            None,
-        )?;
+        let mut frame =
+            json!({"id": next_id(), "type": "event", "v": 1, "name": name, "params": params});
+        frame["context"] = self.context_value();
+        let result = self.request(&frame, EVENT_TIMEOUT, None)?;
         Ok(result.get("result").cloned())
     }
 
@@ -497,13 +496,22 @@ impl Ext {
         if !subscribed {
             return Ok(());
         }
-        self.send(&json!({
+        let mut frame = json!({
             "id": next_id(),
             "type": "event",
             "v": 1,
             "name": name,
             "params": params
-        }))
+        });
+        frame["context"] = self.context_value();
+        self.send(&frame)
+    }
+
+    /// The live session context every frame carries (a top-level `context`
+    /// beside `params`). A recovered lock keeps one panicked publisher from
+    /// silencing every later event delivery.
+    fn context_value(&self) -> Value {
+        crate::core::sync::lock(&self.context).clone()
     }
 
     /// Write one frame and register no waiter: the transport half of
@@ -785,6 +793,17 @@ impl Extensions {
     /// `/resume`. One write, all residents see it.
     pub fn set_context(&self, context: Value) {
         *crate::core::sync::lock(&self.context) = context;
+    }
+
+    /// Publish the thread id the moment a round persists it. The context a
+    /// task starts with cannot carry a first task's thread (`null` until the
+    /// thread file exists), and `agent_end` fires inside the run, before the
+    /// task-level refresh — so the round boundary patches it here instead.
+    pub fn set_context_thread(&self, thread: Option<&str>) {
+        let mut context = crate::core::sync::lock(&self.context);
+        if let Some(obj) = context.as_object_mut() {
+            obj.insert("thread".to_string(), json!(thread));
+        }
     }
 
     /// Shared body of connect/reload: discovery has run, the handshakes of

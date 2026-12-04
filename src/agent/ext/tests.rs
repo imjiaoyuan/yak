@@ -683,7 +683,7 @@ done
 /// test non-hermetic). Plain `sh` like the respawn test above — a python
 /// stub would start far heavier under a fully parallel test run.
 #[cfg(unix)]
-fn write_stub_extension(name: &str, body: &str) -> std::path::PathBuf {
+pub(crate) fn write_stub_extension(name: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = crate::core::testutil::scratch_dir("ext-test");
     let path = dir.join(name);
@@ -1170,6 +1170,75 @@ done
     let out = tool.execute(&json!({}), Path::new("."), &mut |_| {});
     assert!(out.content.contains("thread="), "{}", out.content);
     assert!(!out.content.contains("thread=0"), "{}", out.content);
+}
+
+/// Both event paths carry the session context at the top level: `fire` (the
+/// interpreted hooks, which wait for a reply) and `emit` (observational,
+/// fire-and-forget — `agent_end` rides it). A resident reads the same
+/// context its `call_tool` frames carry.
+#[cfg(unix)]
+#[test]
+fn event_frames_carry_the_session_context() {
+    let dir = crate::core::testutil::scratch_dir("ext-event-context");
+    let seen = dir.join("frames");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '{{"id":%s,"result":{{"events":["agent_end","tool_call"]}}}}\n' "$id"
+      ;;
+    *tool_call*)
+      printf '%s\n' "$line" >> "{}"
+      printf '{{"id":%s,"result":null}}\n' "$id"
+      ;;
+    *agent_end*)
+      printf '%s\n' "$line" >> "{}"
+      ;;
+    *)
+      printf '{{"id":%s,"result":null}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        seen.display(),
+        seen.display()
+    );
+    let context = test_host_context();
+    *crate::core::sync::lock(&context) = json!({"thread": "01ABC", "cwd": "/tmp/proj"});
+    let ext = connect_stub_ctx(
+        &write_stub_extension("ctx_events", &body),
+        std::sync::Arc::clone(&context),
+    );
+    let host = Extensions {
+        context,
+        exts: vec![ext],
+        script_tools: Vec::new(),
+    };
+    host.fire("agent_end", &json!({"final_text": "done"}));
+    // the gate's reply proves the stub consumed the emitted event before it:
+    // both frames share one ordered stdin
+    let reply = host.exts[0]
+        .fire("tool_call", &json!({"name": "ping", "args": {}}))
+        .unwrap();
+    assert!(reply.is_some(), "the subscriber answered the gate");
+    let frames = std::fs::read_to_string(&seen).expect("the stub records both frames");
+    let frames: Vec<Value> = frames
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one frame per line"))
+        .collect();
+    assert_eq!(frames.len(), 2, "one frame per event: {frames:?}");
+    for frame in &frames {
+        assert_eq!(frame["type"], "event", "{frame}");
+        assert_eq!(
+            frame["context"]["thread"], "01ABC",
+            "the context is top-level, beside params: {frame}"
+        );
+        assert_eq!(frame["context"]["cwd"], "/tmp/proj", "{frame}");
+        assert!(frame.get("params").is_some(), "{frame}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The model's tool_call_id rides the `call_tool` frame: a stateful
