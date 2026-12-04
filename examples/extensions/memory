@@ -1,121 +1,82 @@
 #!/usr/bin/env python3
-"""memory — a resident yak extension: one tool, one file (the former remember).
+"""memory — a resident yak extension: durable facts, audited and budgeted.
 
-Copy to ~/.yak/extensions/memory, chmod +x, /reload. It mounts:
+Copy this file to ~/.yak/extensions/memory/main.py (with the shared
+extensions/_learning package beside it), chmod +x, /reload. It mounts one
+tool:
 
-  memory {text}               one dated line into the user's global memory
-  memory {text} project=true   the same line into the project's memory
+  memory {text}                        append one dated fact (global)
+  memory {text, project=true}          append one dated fact (project)
+  memory {action="list"}               read the file, its sha256 and facts
+  memory {action="patch", old_text, text, expected_hash}
+  memory {action="remove", old_text, expected_hash}
+  memory {action="compact", content, expected_hash}
 
 Global memory is <user_dir>/YAK.md (YAK_USER_PATH overrides the whole user
 dir, else ~/.yak); project memory is <project>/.yak/YAK.md — the nearest
-.yak walking up from cwd, bounded by the git root (a project write creates
-.yak there if missing), the same walk the project's config and blacklist follow. Both files are injected into the
-system prompt (the <user_memory> and <project_memory> blocks), so a line
-added here rides every future session — global ones everywhere, project
-ones inside that project. This is the built-in memory tool on the
-extension surface (renamed from remember), keeping its schema and append
-format. Write-tier: it mutates one file and runs nothing. Writes are
-target-locked and atomic (0700 dirs, 0600 files) and keep the previous file
-as YAK.md.bak. Automatic reviews use this same tool. Protocol:
-newline-delimited JSON on stdio, one reply per request id (docs/extensions.md
-has the reference).
+.yak walking up from cwd, bounded by the git root, or a newly created .yak
+at the git root when none exists. Both are injected into the system prompt
+(the <user_memory> and <project_memory> blocks).
+
+Appends are exact-fact deduplicated and refused once the file would exceed
+the 16 KiB injection budget; the refusal names the compact action instead of
+writing a fact that could never load. patch/remove match old_text exactly
+once and require the current sha256; compact takes the complete rewritten
+content and refuses to drop an existing dated fact (remove it explicitly).
+Every manual change is an audited change record under
+<user_dir>/extensions/evolve/changes/; the previous file is also kept as
+YAK.md.bak. YAK_EVOLVE_REVIEW=1 may only add facts: patch, remove and compact
+are explicit maintenance and are refused there.
+
+Writes are target-locked and atomic (0700 dirs, 0600 files) through
+_learning.storage. Protocol: newline-delimited JSON on stdio, one reply per
+request id (docs/extensions.md has the reference).
 """
 
 import json
 import os
 import re
 import sys
-import tempfile
 import time
-
-from contextlib import contextmanager
 
 SECTION_CAP = 16 * 1024
 LOCK_TIMEOUT = 10.0
-LOCK_POLL = 0.05
+ACTIONS = ("list", "add", "patch", "remove", "compact")
 
 
-def memory_section(path, tag):
+def _load_storage():
+    """Import _learning.storage from the two supported layouts only.
+
+    Source: examples/extensions/memory (a file) -> examples/extensions.
+    Installed: extensions/memory/main.py -> extensions.
+    """
     try:
-        with open(path, encoding="utf-8") as f:
-            body = f.read()
-    except FileNotFoundError:
-        body = ""
-    except (OSError, UnicodeDecodeError) as e:
-        body = f"(unreadable: {type(e).__name__}: {e})"
-    if not body.strip():
-        body = f"(empty — durable {tag} notes belong here, one line each)"
-    encoded = body.encode("utf-8")
-    if len(encoded) > SECTION_CAP:
-        body = encoded[:SECTION_CAP].decode("utf-8", "ignore") + "\n[truncated]"
-    return (
-        "Memory: durable, reusable facts about the user (preferences, "
-        "environment, ways of working) live in the file below. Append with "
-        "the `memory` tool only when the user asks or the fact is clearly "
-        "durable — never secrets or one-off task details.\n"
-        f'<{tag} path="{path}">\n{body}\n</{tag}>'
+        here = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        raise RuntimeError("memory: __file__ is unavailable; cannot locate _learning") from None
+    candidates = [here]
+    if os.path.basename(here) == "memory":
+        candidates.append(os.path.dirname(here))
+    for base in candidates:
+        if os.path.isdir(os.path.join(base, "_learning")):
+            if base not in sys.path:
+                sys.path.insert(0, base)
+            from _learning import storage
+
+            return storage
+    raise RuntimeError(
+        "memory: the _learning package is missing; install extensions/_learning "
+        f"next to {here}"
     )
 
 
-def project_memory_path(cwd):
-    path = os.path.abspath(cwd)
-    while True:
-        yak = os.path.join(path, ".yak")
-        if os.path.isdir(yak):
-            return os.path.join(yak, "YAK.md")
-        if os.path.exists(os.path.join(path, ".git")):
-            return None
-        parent = os.path.dirname(path)
-        if parent == path:
-            return None
-        path = parent
+storage = _load_storage()
 
 
-def system_section(params):
-    user_path = os.path.join(params.get("user_dir") or user_dir(), "YAK.md")
-    parts = [memory_section(user_path, "user_memory")]
-    project_path = project_memory_path(params.get("cwd") or os.getcwd())
-    if project_path and os.path.isfile(project_path):
-        parts.append(memory_section(project_path, "project_memory"))
-    return "\n\n".join(parts)
-
-
-DESCRIPTION = (
-    "Save one durable fact to memory, injected into every future session. "
-    "Global by default (the user's YAK.md, all projects); pass project=true "
-    "for a fact only this project's sessions need (its .yak/YAK.md). Only "
-    "when the user explicitly asks to remember/note something, or a fact is "
-    "clearly durable (a preference, an environment constant, a way of "
-    "working that future sessions must obey). Test before writing: will the "
-    "next session in a different project still need this? One-off task "
-    "facts (what was done, verified or fixed just now) fail that test — "
-    "never record them."
-)
-
-TOOLS = [
-    {
-        "name": "memory",
-        "description": DESCRIPTION,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {
-                    "type": "string",
-                    "description": "The fact to record, one line",
-                },
-                "project": {
-                    "type": "boolean",
-                    "description": (
-                        "Write to this project's .yak/YAK.md instead of the "
-                        "global memory (default false)"
-                    ),
-                },
-            },
-            "required": ["text"],
-        },
-        "tier": "write",
-    },
-]
+class MemoryFailure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 def reply(obj):
@@ -136,21 +97,34 @@ def user_dir():
     return os.path.join(home, ".yak") if home else os.path.join(".yak")
 
 
+def _walk_project(cwd=None):
+    """Return (yak_dir, exists): the nearest .yak walking up from cwd, bounded
+    by the git root. When no .yak exists, yak_dir is the git root's .yak (to
+    be created), or None outside any project."""
+    path = os.path.abspath(cwd or os.getcwd())
+    while True:
+        yak = os.path.join(path, ".yak")
+        if os.path.isdir(yak):
+            return yak, True
+        if os.path.exists(os.path.join(path, ".git")):
+            return yak, False
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None, False
+        path = parent
+
+
 def project_yak_dir():
-    """paths::nearest_dir_up(cwd, ".yak", stop_at_git_root): the nearest
-    .yak walking up from the process cwd (the host spawns extensions in the
-    agent's working directory), never past a .git root."""
-    cwd = os.getcwd()
-    parts = cwd.split(os.sep)
-    for i in range(len(parts), 0, -1):
-        d = os.sep.join(parts[:i]) or os.sep
-        if os.path.isdir(os.path.join(d, ".yak")):
-            return os.path.join(d, ".yak")
-        if os.path.exists(os.path.join(d, ".git")):
-            return os.path.join(d, ".yak")
-        if d == os.sep:
-            break
-    return None
+    """The nearest existing .yak, bounded by the git root (legacy surface)."""
+    yak, exists = _walk_project()
+    return yak if exists else None
+
+
+def project_memory_path(cwd=None):
+    """The project memory file, either the nearest .yak/YAK.md or the one a
+    write may create at the git root. None outside any project."""
+    yak, _ = _walk_project(cwd)
+    return os.path.join(yak, "YAK.md") if yak else None
 
 
 def rust_trim(s, chars=('"', ".")):
@@ -185,148 +159,445 @@ def same_fact(existing, candidate):
     return rust_trim(body.strip()).lower() == candidate.lower()
 
 
-class MemoryFailure(Exception):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
+def review_mode():
+    return os.environ.get("YAK_EVOLVE_REVIEW") == "1"
 
 
-def ensure_private_dir(path):
-    """Create missing components 0700 and tighten the leaf. A sibling
-    process winning the mkdir race is fine as long as it made a directory."""
+def source_metadata(action, scope):
+    """The source recorded on every change: the tool/action/scope plus a
+    review run's thread, turn and review marker when the harness sets them."""
+    source = {"tool": "memory", "action": action, "scope": scope}
+    for key, names in (
+        ("thread", ("YAK_EVOLVE_SOURCE_THREAD",)),
+        ("turn", ("YAK_EVOLVE_SOURCE_TURN",)),
+        ("review", ("YAK_EVOLVE_SOURCE_REVIEW", "YAK_EVOLVE_REVIEW")),
+    ):
+        for name in names:
+            value = os.environ.get(name)
+            if value:
+                source[key] = value
+                break
+    return source
+
+
+def _map_code(error):
+    code = getattr(error, "code", "") or ""
+    if code.startswith("LEARNING_"):
+        return "MEMORY_" + code[len("LEARNING_") :]
+    return "MEMORY_ERROR"
+
+
+def load_memory(path):
+    """Return (text, sha256 or None when absent); corrupt files raise."""
     path = os.path.abspath(path)
-    missing = []
-    current = path
-    while not os.path.exists(current):
-        missing.append(current)
-        parent = os.path.dirname(current)
-        if parent == current:
-            break
-        current = parent
-    for directory in reversed(missing):
-        try:
-            os.mkdir(directory, 0o700)
-        except FileExistsError:
-            if not os.path.isdir(directory):
-                raise
-        if os.name != "nt":
-            os.chmod(directory, 0o700)
-    if os.path.exists(path) and not os.path.isdir(path):
-        raise NotADirectoryError(f"not a directory: {path}")
-    if os.path.isdir(path) and os.name != "nt":
-        os.chmod(path, 0o700)
+    if os.path.islink(path):
+        raise MemoryFailure("MEMORY_SYMLINK", f"refusing symlinked memory file: {path}")
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read()
+    except FileNotFoundError:
+        return "", None
+    except OSError as error:
+        raise MemoryFailure("MEMORY_READ", f"cannot read {path}: {error}") from None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise MemoryFailure("MEMORY_DECODE", f"cannot read {path}: {error}") from None
+    return text, storage.digest(data)
 
 
-def atomic_write(target, data):
-    target = os.path.abspath(target)
-    directory = os.path.dirname(target) or "."
-    ensure_private_dir(directory)
-    fd, tmp = tempfile.mkstemp(
-        prefix="." + os.path.basename(target) + ".", suffix=".tmp", dir=directory
+def memory_section(path, tag):
+    try:
+        text, _ = load_memory(path)
+    except MemoryFailure as error:
+        body = f"(unreadable: {error.code}: {error})"
+    else:
+        if not text.strip():
+            body = f"(empty — durable {tag} notes belong here, one line each)"
+        else:
+            encoded = text.encode("utf-8")
+            if len(encoded) > SECTION_CAP:
+                shown = encoded[:SECTION_CAP].decode("utf-8", "ignore")
+                body = (
+                    f"{shown}\n[memory is over its injection budget: "
+                    f"{len(encoded)} bytes > {SECTION_CAP}; only the first "
+                    f"{SECTION_CAP} bytes are shown — run the memory tool with "
+                    "action=compact to rewrite it]"
+                )
+            else:
+                body = text
+    return (
+        "Memory: durable, reusable facts about the user (preferences, "
+        "environment, ways of working) live in the file below. Append with "
+        "the `memory` tool only when the user asks or the fact is clearly "
+        "durable — never secrets or one-off task details.\n"
+        f'<{tag} path="{path}">\n{body}\n</{tag}>'
     )
-    try:
-        if os.name != "nt":
-            os.chmod(tmp, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            fd = -1
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, target)
-        if os.name != "nt":
-            os.chmod(target, 0o600)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        if os.path.exists(tmp):
+
+
+def system_section(params):
+    root = params.get("user_dir") or user_dir()
+    parts = [memory_section(os.path.join(root, "YAK.md"), "user_memory")]
+    project_path = project_memory_path(params.get("cwd") or os.getcwd())
+    if project_path and os.path.exists(project_path):
+        parts.append(memory_section(project_path, "project_memory"))
+    return "\n\n".join(parts)
+
+
+DESCRIPTION = (
+    "Maintain durable memory, injected into every future session. "
+    "action=add (default) appends one fact: global by default (the user's "
+    "YAK.md, all projects); project=true for a fact only this project's "
+    "sessions need (its .yak/YAK.md). action=list returns the content, its "
+    "sha256 and the recorded facts. patch replaces one exact old_text with "
+    "text, remove deletes one exact old_text, and compact rewrites the whole "
+    "file from content; those three require expected_hash (the sha256 list "
+    "returned) and refuse to drop an existing logical fact. Use them only "
+    "when the user asks to correct, remove or tidy memory — not to record "
+    "one-off task details. Automatic review sessions may only add."
+)
+
+TOOLS = [
+    {
+        "name": "memory",
+        "description": DESCRIPTION,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ACTIONS),
+                    "description": "add (default), list, patch, remove or compact",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The fact to add, or the replacement text for patch",
+                },
+                "project": {
+                    "type": "boolean",
+                    "description": (
+                        "Write to this project's .yak/YAK.md instead of the "
+                        "global memory (default false)"
+                    ),
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": (
+                        "patch/remove: exact text to replace or delete; it "
+                        "must occur exactly once in the file"
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": "compact: the complete rewritten file",
+                },
+                "expected_hash": {
+                    "type": "string",
+                    "description": (
+                        "patch/remove/compact: current file sha256 from "
+                        "action=list"
+                    ),
+                },
+            },
+            "required": [],
+        },
+        "tier": "write",
+    },
+]
+
+
+def _assert_budget(text, path):
+    size = len(text.encode("utf-8"))
+    if size > SECTION_CAP:
+        raise MemoryFailure(
+            "MEMORY_BUDGET",
+            f"{path} would be {size} bytes, over the {SECTION_CAP}-byte "
+            "injection budget; nothing was written — run the memory tool with "
+            "action=compact and a complete rewritten `content` to trim it",
+        )
+
+
+def memory_facts(text):
+    facts = []
+    for line in rust_lines(text):
+        match = DATED_LINE.match(line)
+        if match:
+            facts.append(match.group(1))
+    return facts
+
+
+def list_memory(path):
+    path = os.path.abspath(path)
+    text, sha = load_memory(path)
+    return {
+        "path": path,
+        "sha256": sha,
+        "bytes": len(text.encode("utf-8")),
+        "budget": SECTION_CAP,
+        "facts": memory_facts(text),
+        "content": text,
+    }
+
+
+def append_fact(path, fact, *, scope, source=None, expected_hash=None):
+    """Append one dated fact under the target lock. Returns the change
+    receipt, or None when the fact is already recorded."""
+    fact = rust_trim(fact.strip()) if isinstance(fact, str) else ""
+    if not fact:
+        raise MemoryFailure("MEMORY_EMPTY", "nothing to record")
+    if expected_hash == "":
+        expected_hash = None
+    if expected_hash is not None and not isinstance(expected_hash, str):
+        raise MemoryFailure(
+            "MEMORY_EXPECTED_HASH", "expected_hash must be a sha256 string"
+        )
+    path = os.path.abspath(path)
+    scope = scope or "memory"
+    source = source or source_metadata("add", scope)
+    storage.private_dir(os.path.dirname(path) or ".")
+    with storage.locked(path, timeout=LOCK_TIMEOUT):
+        text, before = load_memory(path)
+        if expected_hash is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash):
+                raise MemoryFailure(
+                    "MEMORY_EXPECTED_HASH",
+                    "expected_hash must be a 64-character sha256 hex string",
+                )
+            if before is None:
+                raise MemoryFailure(
+                    "MEMORY_CONFLICT", f"expected_hash given but {path} does not exist"
+                )
+            if before != expected_hash.lower():
+                raise MemoryFailure(
+                    "MEMORY_CONFLICT",
+                    f"expected_hash does not match {path} (current {before})",
+                )
+        for existing in rust_lines(text):
+            if same_fact(existing, fact):
+                return None
+        if text and not text.endswith("\n"):
+            text += "\n"
+        today = time.strftime("%Y-%m-%d", time.gmtime(time.time()))
+        updated = text + f"- [{today}] {fact}\n"
+        _assert_budget(updated, path)
+        try:
+            storage.scan_content(updated)
+        except storage.LearningError as error:
+            raise MemoryFailure(_map_code(error), str(error)) from None
+        if before is not None:
+            snapshot = path + ".bak"
+            if os.path.islink(snapshot):
+                raise MemoryFailure(
+                    "MEMORY_SYMLINK", f"refusing symlinked snapshot: {snapshot}"
+                )
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                storage.atomic_write(snapshot, text.encode("utf-8"))
+            except storage.LearningError as error:
+                raise MemoryFailure(_map_code(error), str(error)) from None
+        try:
+            receipt = storage.commit_text(
+                user_dir(),
+                path,
+                updated,
+                source=source,
+                operation="memory.add",
+                expected_hash=before,
+                scope=scope,
+            )
+        except storage.LearningError as error:
+            raise MemoryFailure(_map_code(error), str(error)) from None
+        return receipt
 
 
-@contextmanager
-def target_lock(target):
-    lock = target + ".lock"
-    deadline = time.monotonic() + LOCK_TIMEOUT
-    while True:
+def _replace(old_text, new_text, action):
+    if not isinstance(old_text, str) or not old_text:
+        raise MemoryFailure(
+            "MEMORY_OLD_TEXT", f"{action} requires a non-empty old_text"
+        )
+    if not isinstance(new_text, str):
+        raise MemoryFailure("MEMORY_ARGS", f"{action} text must be a string")
+
+    def mutate(text):
+        count = text.count(old_text)
+        if count != 1:
+            raise MemoryFailure(
+                "MEMORY_MATCH",
+                f"old_text occurs {count} times in {action}; expected exactly once",
+            )
+        return text.replace(old_text, new_text, 1)
+
+    return mutate
+
+
+def _missing_facts(text, updated):
+    candidates = rust_lines(updated)
+    missing = []
+    for fact in memory_facts(text):
+        if not any(same_fact(line, fact) for line in candidates):
+            missing.append(fact)
+    return list(dict.fromkeys(missing))
+
+
+def _compact_content(old, content):
+    if not isinstance(content, str) or not content.strip():
+        raise MemoryFailure(
+            "MEMORY_EMPTY", "compact needs the complete rewritten content"
+        )
+    missing = _missing_facts(old, content)
+    if missing:
+        shown = "; ".join(missing[:3])
+        more = "" if len(missing) <= 3 else f" (+{len(missing) - 3} more)"
+        raise MemoryFailure(
+            "MEMORY_DROP",
+            f"compact would drop existing facts: {shown}{more}; remove a fact "
+            "explicitly with action=remove if it should go",
+        )
+    return content
+
+
+def _maintain(path, action, *, expected_hash, scope, source, mutate):
+    if review_mode():
+        raise MemoryFailure(
+            "MEMORY_REVIEW_READ_ONLY",
+            "review mode (YAK_EVOLVE_REVIEW=1) may only add facts; "
+            "patch/remove/compact are explicit maintenance and require an "
+            "interactive session with review mode off",
+        )
+    path = os.path.abspath(path)
+    if not isinstance(expected_hash, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{64}", expected_hash
+    ):
+        raise MemoryFailure(
+            "MEMORY_EXPECTED_HASH",
+            f"action={action} requires the current file sha256 in expected_hash "
+            "(action=list returns it)",
+        )
+    storage.private_dir(os.path.dirname(path) or ".")
+    with storage.locked(path, timeout=LOCK_TIMEOUT):
+        text, before = load_memory(path)
+        if before is None:
+            raise MemoryFailure("MEMORY_NOT_FOUND", f"no memory file at {path}")
+        if before != expected_hash.lower():
+            raise MemoryFailure(
+                "MEMORY_CONFLICT",
+                f"expected_hash does not match {path} (current {before})",
+            )
+        updated = mutate(text)
+        if updated == text:
+            raise MemoryFailure("MEMORY_NOOP", f"{action} would not change {path}")
+        _assert_budget(updated, path)
         try:
-            os.mkdir(lock, 0o700)
-            break
-        except FileExistsError:
-            if not os.path.isdir(lock):
-                raise MemoryFailure(
-                    "MEMORY_LOCKED",
-                    f"lock path {lock} exists and is not a directory",
-                ) from None
-            if time.monotonic() >= deadline:
-                raise MemoryFailure(
-                    "MEMORY_LOCKED", f"lock {lock} is held; remove it if stale"
-                ) from None
-            time.sleep(LOCK_POLL)
-        except OSError as e:
-            raise MemoryFailure("MEMORY_LOCK", f"cannot create lock {lock}: {e}") from None
-    try:
-        yield
-    finally:
-        try:
-            os.rmdir(lock)
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            sys.stderr.write(f"memory: cannot remove lock {lock}: {e}\n")
+            receipt = storage.commit_text(
+                user_dir(),
+                path,
+                updated,
+                source=source or source_metadata(action, scope),
+                operation="memory." + action,
+                expected_hash=before,
+                scope=scope,
+            )
+        except storage.LearningError as error:
+            raise MemoryFailure(_map_code(error), str(error)) from None
+        return receipt
+
+
+def run_tool(args):
+    action = args.get("action") or "add"
+    if action not in ACTIONS:
+        raise MemoryFailure(
+            "MEMORY_ACTION",
+            f"unknown action {action!r}; expected one of {', '.join(ACTIONS)}",
+        )
+    project = bool(args.get("project"))
+    if project:
+        path = project_memory_path()
+        if not path:
+            raise MemoryFailure(
+                "MEMORY_NO_PROJECT",
+                "no .yak directory up from cwd and no git root to create one "
+                "at; create .yak first: mkdir .yak",
+            )
+        scope = "project"
+        label = f"project memory ({path})"
+    else:
+        path = os.path.join(user_dir(), "YAK.md")
+        scope = "memory"
+        label = "memory"
+    expected_hash = args.get("expected_hash")
+    if expected_hash == "":
+        expected_hash = None
+    source = source_metadata(action, scope)
+    if action == "list":
+        return json.dumps(list_memory(path), ensure_ascii=False)
+    if action == "add":
+        receipt = append_fact(
+            path,
+            args.get("text"),
+            scope=scope,
+            source=source,
+            expected_hash=expected_hash,
+        )
+        if receipt is None:
+            return "already in memory"
+        return (
+            f"noted in {label} — it will apply from the next session on "
+            f"(change {receipt['id']})"
+        )
+    if action == "patch":
+        receipt = _maintain(
+            path,
+            action,
+            expected_hash=expected_hash,
+            scope=scope,
+            source=source,
+            mutate=_replace(args.get("old_text"), args.get("text") or "", action),
+        )
+    elif action == "remove":
+        receipt = _maintain(
+            path,
+            action,
+            expected_hash=expected_hash,
+            scope=scope,
+            source=source,
+            mutate=_replace(args.get("old_text"), "", action),
+        )
+    else:
+        receipt = _maintain(
+            path,
+            action,
+            expected_hash=expected_hash,
+            scope=scope,
+            source=source,
+            mutate=lambda text: _compact_content(text, args.get("content")),
+        )
+    return (
+        f"{action} applied to {label} (change {receipt['id']}, "
+        f"sha256 {receipt['after_hash']})"
+    )
 
 
 def remember_at(path, line):
-    """One dated deduped line into a memory file under a target lock. Returns
-    (wrote, error): wrote is False when the line dedups or trims away, error
-    carries the failure (a read that is more than FileNotFoundError is not
-    silently treated as an empty file)."""
-    line = rust_trim(line.strip())
+    """One dated deduped line into a memory file. Returns (wrote, error):
+    wrote is False when the line dedups or trims away, error carries the
+    failure (a read that is more than FileNotFoundError is not silently
+    treated as an empty file)."""
+    line = rust_trim(line.strip()) if isinstance(line, str) else ""
     if not line:
         return False, None
+    if review_mode():
+        return None, (
+            "MEMORY_REVIEW_READ_ONLY: review mode (YAK_EVOLVE_REVIEW=1) "
+            "cannot write memory"
+        )
     path = os.path.abspath(path)
+    scope = "project" if os.path.abspath(project_memory_path() or "") == path else "memory"
     try:
-        if os.path.islink(os.path.dirname(path)):
-            raise MemoryFailure("MEMORY_SYMLINK", "refusing symlinked memory directory")
-        ensure_private_dir(os.path.dirname(path) or ".")
-        with target_lock(path):
-            if os.path.islink(path):
-                raise MemoryFailure(
-                    "MEMORY_SYMLINK", f"refusing symlinked memory file: {path}"
-                )
-            try:
-                with open(path, "rb") as f:
-                    original = f.read()
-            except FileNotFoundError:
-                original = b""
-            except OSError as e:
-                raise MemoryFailure("MEMORY_READ", f"cannot read {path}: {e}") from None
-            try:
-                text = original.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise MemoryFailure("MEMORY_DECODE", f"cannot read {path}: {e}") from None
-            for existing in rust_lines(text):
-                if same_fact(existing, line):
-                    return False, None
-            # a hand-edited file may lack the trailing newline; never glue lines
-            if text and not text.endswith("\n"):
-                text += "\n"
-            today = time.strftime("%Y-%m-%d", time.gmtime(time.time()))
-            text += f"- [{today}] {line}\n"
-            if original:
-                snapshot = path + ".bak"
-                if os.path.islink(snapshot):
-                    raise MemoryFailure(
-                        "MEMORY_SYMLINK", f"refusing symlinked snapshot: {snapshot}"
-                    )
-                atomic_write(snapshot, original)
-            atomic_write(path, text.encode("utf-8"))
-            return True, None
-    except MemoryFailure as e:
-        return None, f"{e.code}: {e}"
-    except OSError as e:
-        return None, f"{type(e).__name__}: {e}"
+        receipt = append_fact(path, line, scope=scope, source=source_metadata("add", scope))
+    except MemoryFailure as error:
+        return None, f"{error.code}: {error}"
+    except OSError as error:
+        return None, f"{type(error).__name__}: {error}"
+    return (False, None) if receipt is None else (True, None)
 
 
 def main():
@@ -352,62 +623,14 @@ def main():
             if msg.get("name") != "memory":
                 reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
                 continue
-            args = msg.get("args") or {}
-            # validation already ran host-side; a non-string still takes the
-            # built-in's None → "" path
-            text = args.get("text")
-            text = text if isinstance(text, str) else ""
-            if not text.strip():
-                reply({"id": mid, "error": "nothing to record"})
-                continue
-            if args.get("project"):
-                yak_dir = project_yak_dir()
-                if not yak_dir:
-                    reply(
-                        {
-                            "id": mid,
-                            "error": (
-                                "no .yak directory up from cwd (bounded by "
-                                "the git root) — create one first: mkdir .yak"
-                            ),
-                        }
-                    )
-                    continue
-                if os.path.islink(yak_dir):
-                    reply(
-                        {
-                            "id": mid,
-                            "error": (
-                                f"cannot write project memory: MEMORY_SYMLINK: "
-                                f"refusing symlinked project directory: {yak_dir}"
-                            ),
-                        }
-                    )
-                    continue
-                path = os.path.join(yak_dir, "YAK.md")
-                scope = f"project memory ({path})"
-            else:
-                path = os.path.join(user_dir(), "YAK.md")
-                scope = "memory"
             try:
-                wrote, err = remember_at(path, text)
-            except Exception as e:  # parity with the Rust error path
-                reply({"id": mid, "error": f"cannot write {scope}: {e}"})
-                continue
-            if err is not None:
-                reply({"id": mid, "error": f"cannot write {scope}: {err}"})
-            elif wrote:
-                reply(
-                    {
-                        "id": mid,
-                        "result": (
-                            f"noted in {scope} — it will apply from the "
-                            "next session on"
-                        ),
-                    }
-                )
+                result = run_tool(msg.get("args") or {})
+            except MemoryFailure as error:
+                reply({"id": mid, "error": f"{error.code}: {error}"})
+            except Exception as error:  # parity with the Rust error path
+                reply({"id": mid, "error": f"{type(error).__name__}: {error}"})
             else:
-                reply({"id": mid, "result": "already in memory"})
+                reply({"id": mid, "result": result})
         elif kind == "shutdown":
             return
 
