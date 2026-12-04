@@ -510,6 +510,10 @@ class MemoryAddTests(MemoryCase):
     def test_a_project_outside_any_git_root_is_refused(self):
         outside = self.root / "outside"
         outside.mkdir()
+        if MEMORY["_walk_project"](str(outside))[0] is not None:
+            # the host really runs inside a git work tree: the refusal this
+            # test guards is a layout fact, not a host-independent one
+            self.skipTest("temp dir sits inside a git work tree on this host")
         with chdir(outside):
             with self.assertRaises(MEMORY["MemoryFailure"]) as caught:
                 self.add("fact", project=True)

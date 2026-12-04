@@ -192,7 +192,16 @@ def atomic_write(path, data):
             stream.write(bytes(data))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        for attempt in range(10):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                # Windows: a concurrent reader holding the old file open
+                # blocks the swap for milliseconds; retry briefly, then fail
+                if attempt == 9:
+                    raise
+                time.sleep(0.02)
         if os.name != "nt":
             os.chmod(path, 0o600)
     except OSError as error:

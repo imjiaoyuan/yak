@@ -265,6 +265,8 @@ class SkillManageTests(TempProject):
     def test_project_scope_requires_a_root_or_creates_yak_at_the_git_root(self):
         outside = self.root / "outside"
         outside.mkdir()
+        if SKILLS["project_root"](str(outside)) is not None:
+            self.skipTest("temp dir sits inside a git work tree on this host")
         lonely = SKILLS["Skills"](str(self.user), str(outside))
         self.assertCode("SKILL_NO_PROJECT_ROOT", lonely.manage_list, "project")
 
