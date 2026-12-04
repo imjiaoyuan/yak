@@ -1172,6 +1172,17 @@ done
     assert!(!out.content.contains("thread=0"), "{}", out.content);
 }
 
+#[test]
+fn round_persistence_errors_reach_the_shared_context() {
+    let extensions = Extensions::empty();
+    extensions.set_context(json!({"thread": "existing", "tools": 0}));
+    extensions.set_context_thread(Some("existing"), Some("disk full"));
+    let context = crate::core::sync::lock(&extensions.context);
+    assert_eq!(context["thread"], "existing");
+    assert_eq!(context["persist_error"], "disk full");
+    assert_eq!(context["tools"], 0);
+}
+
 /// Both event paths carry the session context at the top level: `fire` (the
 /// interpreted hooks, which wait for a reply) and `emit` (observational,
 /// fire-and-forget — `agent_end` rides it). A resident reads the same

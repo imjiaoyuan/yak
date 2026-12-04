@@ -29,8 +29,8 @@ The `skill_manage` tool is the write side: list/view/write one skill under
 local/` (project, the default). A write must view the current file in this
 resident session and pass its SHA256 as `expected_hash` (empty for a new
 skill). A successful update snapshots the previous SKILL.md to SKILL.md.bak
-in the same skill directory. Third-party `repos/` are read-only, and
-YAK_EVOLVE_REVIEW=1 limits the tool to list/view (write is refused).
+in the same skill directory. Third-party `repos/` are read-only. Review
+children use this same guarded tool rather than unrestricted filesystem writes.
 
 Protocol: newline-delimited JSON on stdio (docs/extensions.md).
 """
@@ -50,7 +50,8 @@ FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.S)
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
-MAX_SKILL_BYTES = 256 * 1024
+MAX_SKILL_BYTES = 32 * 1024
+MAX_SKILL_LINES = 1800
 PROMPT_DESCRIPTION_MAX = 300
 LOCK_TIMEOUT = 10.0
 LOCK_POLL = 0.05
@@ -337,10 +338,6 @@ class ManageError(Exception):
         self.code = code
 
 
-def review_mode():
-    return os.environ.get("YAK_EVOLVE_REVIEW") == "1"
-
-
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -397,6 +394,8 @@ def reject_symlinks(root, target):
             raise ManageError("SKILL_PATH_ESCAPE", f"{target} escapes {root}")
     except ValueError:
         raise ManageError("SKILL_PATH_ESCAPE", f"{target} escapes {root}") from None
+    if os.path.islink(root):
+        raise ManageError("SKILL_SYMLINK", f"refusing symlink root: {root}")
     current = root
     for part in os.path.relpath(target, root).split(os.sep):
         current = os.path.join(current, part)
@@ -436,6 +435,8 @@ def validate_content(name, content):
         raise ManageError(
             "SKILL_CONTENT_TOO_LARGE", f"content exceeds {MAX_SKILL_BYTES} bytes"
         )
+    if len(data.splitlines()) > MAX_SKILL_LINES:
+        raise ManageError("SKILL_CONTENT_TOO_LARGE", "skill has too many lines for a complete tool read")
     meta = parse_frontmatter(content)
     if meta is None:
         raise ManageError("SKILL_FRONTMATTER", "content has no frontmatter")
@@ -595,10 +596,7 @@ class Skills:
     def manage_list(self, scope="project"):
         root = managed_root(self.user_dir, self.cwd, scope)
         base = managed_base(root, scope)
-        if os.path.islink(base):
-            raise ManageError(
-                "SKILL_SYMLINK", f"refusing symlink in managed path: {base}"
-            )
+        reject_symlinks(root, base)
         if not os.path.exists(base):
             return {"scope": scope, "skills": []}
         if not base.is_dir():
@@ -640,6 +638,8 @@ class Skills:
             raise ManageError("SKILL_NOT_FOUND", f"no managed skill at {target}") from None
         except OSError as e:
             raise ManageError("SKILL_READ", f"cannot read {target}: {e}") from None
+        if len(data) > MAX_SKILL_BYTES or len(data.splitlines()) > MAX_SKILL_LINES:
+            raise ManageError("SKILL_CONTENT_TOO_LARGE", "skill exceeds the safe read/write limit")
         try:
             content = data.decode("utf-8")
         except UnicodeDecodeError as e:
@@ -656,11 +656,6 @@ class Skills:
         }
 
     def manage_write(self, scope, name, content, expected_hash):
-        if review_mode():
-            raise ManageError(
-                "SKILL_REVIEW_READ_ONLY",
-                "review mode (YAK_EVOLVE_REVIEW=1) cannot write skills",
-            )
         root, target = self._target(scope, name)
         data = validate_content(name, content)
         if expected_hash is None:

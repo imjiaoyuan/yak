@@ -186,6 +186,14 @@ class SkillManageTests(TempProject):
             None,
         )
 
+    def test_overlong_line_counts_cannot_be_viewed_or_written_partially(self):
+        content = skill_md("many-lines", "x\n" * SKILLS["MAX_SKILL_LINES"])
+        self.assertCode("SKILL_CONTENT_TOO_LARGE", self.skills.manage_write,
+                        "global", "many-lines", content, None)
+        self.seed("global", "many-lines", content)
+        self.assertCode("SKILL_CONTENT_TOO_LARGE", self.skills.manage_view,
+                        "global", "many-lines")
+
     def test_name_content_and_frontmatter_validation(self):
         for name in ("../escape", "a/b", "..", "Upper", "-lead", "trail-", "a--b", "x" * 65):
             with self.subTest(name=name):
@@ -358,7 +366,7 @@ class SkillManageTests(TempProject):
             None,
         )
 
-    def test_review_mode_mounts_list_and_view_but_refuses_write(self):
+    def test_review_child_can_write_through_guarded_skill_tool(self):
         messages = [
             {
                 "id": 1,
@@ -388,9 +396,9 @@ class SkillManageTests(TempProject):
         replies = run_protocol(SKILLS, messages, {"YAK_EVOLVE_REVIEW": "1"})
         tools = [tool["name"] for tool in replies[0]["result"]["tools"]]
         self.assertIn("skill_manage", tools)
-        self.assertIn("SKILL_REVIEW_READ_ONLY", replies[1]["error"])
-        self.assertEqual(json.loads(replies[2]["result"])["skills"], [])
-        self.assertFalse(self.target("global", "blocked").exists())
+        self.assertTrue(json.loads(replies[1]["result"])["created"])
+        self.assertEqual(json.loads(replies[2]["result"])["skills"][0]["name"], "blocked")
+        self.assertTrue(self.target("global", "blocked").exists())
 
     def test_protocol_view_returns_content_and_sha256(self):
         content = skill_md("alpha", "protocol body")
@@ -472,13 +480,24 @@ class MemoryTests(TempProject):
         self.assertIn("MEMORY_SYMLINK", error)
         self.assertEqual(real.read_text(encoding="utf-8"), "keep me")
 
-    def test_review_mode_blocks_writes(self):
+    def test_project_memory_can_create_yak_at_the_git_root(self):
+        project = self.root / "git-project"
+        project.mkdir()
+        (project / ".git").mkdir()
+        with patch.object(os, "getcwd", return_value=str(project)):
+            path = MEMORY["project_yak_dir"]()
+        self.assertEqual(Path(path), project / ".yak")
+        wrote, error = MEMORY["remember_at"](str(Path(path) / "YAK.md"), "project fact")
+        self.assertTrue(wrote)
+        self.assertIsNone(error)
+
+    def test_review_child_can_record_durable_memory(self):
         path = self.user / "YAK.md"
         with patch.dict(os.environ, {"YAK_EVOLVE_REVIEW": "1"}):
-            wrote, error = MEMORY["remember_at"](str(path), "not written")
-        self.assertIsNone(wrote)
-        self.assertIn("MEMORY_REVIEW_READ_ONLY", error)
-        self.assertFalse(path.exists())
+            wrote, error = MEMORY["remember_at"](str(path), "durable fact")
+        self.assertTrue(wrote)
+        self.assertIsNone(error)
+        self.assertIn("durable fact", path.read_text(encoding="utf-8"))
 
     def test_concurrent_processes_preserve_every_line(self):
         script = (

@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           failed=()
-          for test in retrieval_extensions mcp_resource bioinformatics; do
+          for test in retrieval_extensions mcp_resource bioinformatics learning_tools evolve; do
             if ! python .github/${test}_test.py; then failed+=("${test}"); fi
           done
           if (( ${#failed[@]} )); then echo "failed: ${failed[*]}"; exit 1; fi
@@ -46,6 +46,8 @@ jobs:
         run: python .github/ci_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Bioinformatics host smoke
         run: python .github/bioinformatics_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+      - name: Automatic learning smoke
+        run: python .github/evolve_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Interactive REPL smoke
         run: python .github/ci_repl.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Native provider smoke

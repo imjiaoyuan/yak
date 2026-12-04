@@ -160,8 +160,10 @@ impl Session {
         );
         serde_json::json!({
             "thread": self.conversation_id.as_deref(),
+            "persist_error": self.persist_error.as_deref(),
             "cwd": self.cwd,
             "model": self.model.as_ref().map(|model| model.model_id.clone()),
+            "qualified_model": self.model.as_ref().map(|model| model.qualified_id()),
             "context_tokens": used,
             "messages": self.seed.len(),
             "usage": {
@@ -177,6 +179,7 @@ impl Session {
                 "cached_write": usage.cached_write,
             })),
             "tools": self.tools.len(),
+            "tool_names": self.tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
             "thinking": self.thinking.as_deref(),
             "plugins": self.extensions.rows().into_iter().map(|(name, target, tools, commands, reason)| {
                 serde_json::json!({
@@ -828,8 +831,10 @@ impl Session {
                 // a first task's thread only exists now, and `agent_end`
                 // fires inside the run right after this callback: publish the
                 // id to the shared context here, not at task end
-                self.extensions
-                    .set_context_thread(self.conversation_id.as_deref());
+                self.extensions.set_context_thread(
+                    self.conversation_id.as_deref(),
+                    self.persist_error.as_deref(),
+                );
                 round_reasoning.borrow_mut().clear();
                 round_started.set(std::time::Instant::now());
             };
@@ -1985,6 +1990,7 @@ done
             unattended_allow: false,
             persist_error: None,
         };
+        session.tools = crate::agent::tools::builtin_tools();
         session
             .run_task("hello", vec![])
             .expect("the task completes");
@@ -2005,6 +2011,12 @@ done
         }
         let frame = recorded.expect("the agent_end frame reaches the subscriber");
         assert_eq!(frame["name"], "agent_end", "{frame}");
+        assert_eq!(frame["context"]["tools"], 4);
+        assert_eq!(frame["context"]["qualified_model"], "mock/m");
+        assert_eq!(
+            frame["context"]["tool_names"],
+            serde_json::json!(["read", "write", "edit", "bash"])
+        );
         assert_eq!(
             frame["context"]["thread"],
             serde_json::json!(cid),
