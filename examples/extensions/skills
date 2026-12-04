@@ -24,21 +24,77 @@ task against. `disable-model-invocation: true` hides it from the system
 prompt (`/skill:<name>` still works). Config `[agent] disabled_skills` drops
 entries by name.
 
+The `skill_manage` tool is the write side: list/view/write one skill under
+`extensions/skills/local/` (global) or `<project>/.yak/extensions/skills/
+local/` (project, the default). A write must view the current file in this
+resident session and pass its SHA256 as `expected_hash` (empty for a new
+skill). A successful update snapshots the previous SKILL.md to SKILL.md.bak
+in the same skill directory. Third-party `repos/` are read-only, and
+YAK_EVOLVE_REVIEW=1 limits the tool to list/view (write is refused).
+
 Protocol: newline-delimited JSON on stdio (docs/extensions.md).
 """
 
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
+import time
 
+from contextlib import contextmanager
 from pathlib import Path
 
 FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.S)
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
+MAX_SKILL_BYTES = 256 * 1024
 PROMPT_DESCRIPTION_MAX = 300
+LOCK_TIMEOUT = 10.0
+LOCK_POLL = 0.05
+MANAGE_ACTIONS = ("list", "view", "write")
+
+SKILL_MANAGE_TOOL = {
+    "name": "skill_manage",
+    "description": (
+        "List, view or write one managed SKILL.md under the project's "
+        ".yak/extensions/skills/local/ (default) or the user's "
+        "extensions/skills/local/. view returns the content and its SHA256; "
+        "writing an existing skill requires a view in this resident session "
+        "and an expected_hash matching the current bytes; a new skill passes "
+        "an empty expected_hash and an absent target."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": list(MANAGE_ACTIONS)},
+            "scope": {
+                "type": "string",
+                "enum": ["project", "global"],
+                "description": "managed home (project is the default)",
+            },
+            "name": {
+                "type": "string",
+                "description": "skill name: lowercase a-z, 0-9, hyphens",
+            },
+            "content": {
+                "type": "string",
+                "description": "full SKILL.md text for write",
+            },
+            "expected_hash": {
+                "type": "string",
+                "description": (
+                    "SHA256 returned by view; omit or empty only when "
+                    "creating a new skill"
+                ),
+            },
+        },
+        "required": ["action"],
+    },
+    "tier": "write",
+}
 
 SYSTEM_HEAD = (
     "The following skills provide specialized instructions for specific tasks.\n"
@@ -275,19 +331,409 @@ def disabled_names(config_path):
     return names
 
 
+class ManageError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def review_mode():
+    return os.environ.get("YAK_EVOLVE_REVIEW") == "1"
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def ensure_private_dir(path):
+    """Create missing components 0700 and tighten the leaf. A sibling
+    process winning the mkdir race is fine as long as it made a directory."""
+    path = os.path.abspath(path)
+    missing = []
+    current = path
+    while not os.path.exists(current):
+        missing.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            if not os.path.isdir(directory):
+                raise
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise NotADirectoryError(f"not a directory: {path}")
+    if os.path.isdir(path) and os.name != "nt":
+        os.chmod(path, 0o700)
+
+
+def ensure_private_tree(root, target):
+    """Tighten every managed directory from the target's parent up to (but
+    not including) the project/user root."""
+    current = os.path.abspath(target)
+    root = os.path.abspath(root)
+    while current != root:
+        try:
+            if os.path.commonpath([root, current]) != root:
+                break
+        except ValueError:
+            break
+        ensure_private_dir(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+
+def reject_symlinks(root, target):
+    root = os.path.abspath(root)
+    target = os.path.abspath(target)
+    try:
+        if os.path.commonpath([root, target]) != root:
+            raise ManageError("SKILL_PATH_ESCAPE", f"{target} escapes {root}")
+    except ValueError:
+        raise ManageError("SKILL_PATH_ESCAPE", f"{target} escapes {root}") from None
+    current = root
+    for part in os.path.relpath(target, root).split(os.sep):
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise ManageError(
+                "SKILL_SYMLINK", f"refusing symlink in managed path: {current}"
+            )
+
+
+def validate_name(name):
+    if not isinstance(name, str) or not name:
+        raise ManageError("SKILL_NAME_INVALID", "name is required")
+    if len(name) > MAX_NAME_LENGTH:
+        raise ManageError(
+            "SKILL_NAME_INVALID", f"name exceeds {MAX_NAME_LENGTH} characters"
+        )
+    if not re.fullmatch(r"[a-z0-9-]+", name):
+        raise ManageError(
+            "SKILL_NAME_INVALID", "name must be lowercase a-z, 0-9, hyphens only"
+        )
+    if name.startswith("-") or name.endswith("-") or "--" in name:
+        raise ManageError(
+            "SKILL_NAME_INVALID",
+            "name must not start/end with a hyphen or contain --",
+        )
+    return name
+
+
+def validate_content(name, content):
+    if not isinstance(content, str):
+        raise ManageError("SKILL_CONTENT", "content must be a string")
+    try:
+        data = content.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ManageError("SKILL_CONTENT", f"content is not valid UTF-8: {e}") from None
+    if len(data) > MAX_SKILL_BYTES:
+        raise ManageError(
+            "SKILL_CONTENT_TOO_LARGE", f"content exceeds {MAX_SKILL_BYTES} bytes"
+        )
+    meta = parse_frontmatter(content)
+    if meta is None:
+        raise ManageError("SKILL_FRONTMATTER", "content has no frontmatter")
+    front_name = (meta.get("name") or "").strip()
+    if front_name != name:
+        raise ManageError("SKILL_FRONTMATTER", f"frontmatter name must be {name!r}")
+    description = (meta.get("description") or "").strip()
+    if not description:
+        raise ManageError("SKILL_FRONTMATTER", "frontmatter description is required")
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        raise ManageError(
+            "SKILL_FRONTMATTER",
+            f"description exceeds {MAX_DESCRIPTION_LENGTH} characters",
+        )
+    return data
+
+
+def project_root(cwd):
+    """The nearest .yak, else the nearest git root (where a write creates
+    .yak), walking up. None when the directory belongs to no project."""
+    current = Path(cwd).resolve()
+    while True:
+        if (current / ".yak").is_dir():
+            return current
+        if (current / ".git").exists():
+            return current
+        if current.parent == current:
+            return None
+        current = current.parent
+
+
+def managed_root(user_dir, cwd, scope):
+    if scope == "global":
+        return Path(os.path.abspath(user_dir))
+    if scope == "project":
+        root = project_root(cwd)
+        if root is None:
+            raise ManageError(
+                "SKILL_NO_PROJECT_ROOT",
+                "no .yak or .git directory up from cwd; project skills need a "
+                "project root",
+            )
+        return root
+    raise ManageError("SKILL_SCOPE_INVALID", "scope must be project or global")
+
+
+def managed_base(root, scope):
+    if scope == "global":
+        return root / "extensions" / "skills" / "local"
+    return root / ".yak" / "extensions" / "skills" / "local"
+
+
+def atomic_write(target, data):
+    target = Path(target)
+    ensure_private_dir(str(target.parent))
+    fd, tmp = tempfile.mkstemp(
+        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, str(target))
+        if os.name != "nt":
+            os.chmod(target, 0o600)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+@contextmanager
+def target_lock(target):
+    lock = str(target) + ".lock"
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            os.mkdir(lock, 0o700)
+            break
+        except FileExistsError:
+            if not os.path.isdir(lock):
+                raise ManageError(
+                    "SKILL_LOCKED",
+                    f"lock path {lock} exists and is not a directory",
+                ) from None
+            if time.monotonic() >= deadline:
+                raise ManageError(
+                    "SKILL_LOCKED",
+                    f"lock {lock} is held; remove it if stale",
+                ) from None
+            time.sleep(LOCK_POLL)
+        except OSError as e:
+            raise ManageError("SKILL_LOCK", f"cannot create lock {lock}: {e}") from None
+    try:
+        yield
+    finally:
+        try:
+            os.rmdir(lock)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            warn(f"cannot remove lock {lock}: {e}")
+
+
+def handle_manage(skills, args):
+    action = args.get("action")
+    if action not in MANAGE_ACTIONS:
+        raise ManageError(
+            "SKILL_ACTION_INVALID",
+            f"action must be one of {', '.join(MANAGE_ACTIONS)}",
+        )
+    scope = args.get("scope") or "project"
+    if action == "list":
+        return skills.manage_list(scope)
+    name = args.get("name")
+    if action == "view":
+        return skills.manage_view(scope, name)
+    return skills.manage_write(
+        scope, name, args.get("content"), args.get("expected_hash")
+    )
+
+
 class Skills:
     """Discovered at initialize (and on respawn after a crash): skills are
     read-once metadata, and /reload respawns the process, which is the
     documented refresh path."""
 
     def __init__(self, user_dir, cwd):
-        disabled = disabled_names(Path(user_dir) / "config.json")
+        user_dir = Path(user_dir)
+        cwd = Path(cwd)
+        disabled = disabled_names(user_dir / "config.json")
         # the project config can tighten further; a missing table is empty
         proj_cfg = nearest_dir_up(cwd, ".yak/config.json", stop_at_git_root=False)
         if proj_cfg:
             disabled += disabled_names(proj_cfg)
         self.skills = discover(user_dir, cwd, set(disabled))
         self.by_command = {f"skill:{s['name']}": s for s in self.skills}
+        self.user_dir = str(user_dir)
+        self.cwd = str(cwd)
+        self.viewed = {}
+
+    def _target(self, scope, name):
+        validate_name(name)
+        root = managed_root(self.user_dir, self.cwd, scope)
+        target = managed_base(root, scope) / name / "SKILL.md"
+        reject_symlinks(root, target)
+        return root, target
+
+    def manage_list(self, scope="project"):
+        root = managed_root(self.user_dir, self.cwd, scope)
+        base = managed_base(root, scope)
+        if os.path.islink(base):
+            raise ManageError(
+                "SKILL_SYMLINK", f"refusing symlink in managed path: {base}"
+            )
+        if not os.path.exists(base):
+            return {"scope": scope, "skills": []}
+        if not base.is_dir():
+            raise ManageError("SKILL_PATH", f"managed skills home is not a directory: {base}")
+        rows = []
+        try:
+            entries = sorted(base.iterdir())
+        except OSError as e:
+            raise ManageError("SKILL_READ", f"cannot list {base}: {e}") from None
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                validate_name(entry.name)
+            except ManageError:
+                continue
+            target = entry / "SKILL.md"
+            if target.is_symlink() or not target.is_file():
+                continue
+            try:
+                data = target.read_bytes()
+            except OSError as e:
+                raise ManageError("SKILL_READ", f"cannot read {target}: {e}") from None
+            rows.append(
+                {
+                    "name": entry.name,
+                    "path": str(target),
+                    "bytes": len(data),
+                    "sha256": sha256_bytes(data),
+                }
+            )
+        return {"scope": scope, "skills": rows}
+
+    def manage_view(self, scope, name):
+        _, target = self._target(scope, name)
+        try:
+            data = target.read_bytes()
+        except FileNotFoundError:
+            raise ManageError("SKILL_NOT_FOUND", f"no managed skill at {target}") from None
+        except OSError as e:
+            raise ManageError("SKILL_READ", f"cannot read {target}: {e}") from None
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ManageError("SKILL_DECODE", f"{target} is not UTF-8: {e}") from None
+        digest = sha256_bytes(data)
+        self.viewed[str(target)] = digest
+        return {
+            "scope": scope,
+            "name": name,
+            "path": str(target),
+            "bytes": len(data),
+            "sha256": digest,
+            "content": content,
+        }
+
+    def manage_write(self, scope, name, content, expected_hash):
+        if review_mode():
+            raise ManageError(
+                "SKILL_REVIEW_READ_ONLY",
+                "review mode (YAK_EVOLVE_REVIEW=1) cannot write skills",
+            )
+        root, target = self._target(scope, name)
+        data = validate_content(name, content)
+        if expected_hash is None:
+            expected_hash = ""
+        if not isinstance(expected_hash, str):
+            raise ManageError("SKILL_EXPECTED_HASH", "expected_hash must be a string")
+        if scope == "global":
+            ensure_private_dir(str(root))
+        ensure_private_tree(root, str(target.parent))
+        with target_lock(target):
+            reject_symlinks(root, target)
+            snapshot = Path(str(target) + ".bak")
+            if os.path.islink(snapshot):
+                raise ManageError(
+                    "SKILL_SYMLINK", f"refusing symlink snapshot path: {snapshot}"
+                )
+            if target.exists() or os.path.islink(target):
+                if os.path.islink(target):
+                    raise ManageError(
+                        "SKILL_SYMLINK", f"refusing symlink skill file: {target}"
+                    )
+                if not target.is_file():
+                    raise ManageError("SKILL_PATH", f"skill target is not a file: {target}")
+                if not expected_hash:
+                    raise ManageError(
+                        "SKILL_EXPECTED_HASH",
+                        "updating an existing skill needs expected_hash from view",
+                    )
+                viewed_hash = self.viewed.get(str(target))
+                if viewed_hash is None:
+                    raise ManageError(
+                        "SKILL_VIEW_REQUIRED",
+                        "view this skill before writing it in this resident session",
+                    )
+                try:
+                    current = target.read_bytes()
+                except OSError as e:
+                    raise ManageError("SKILL_READ", f"cannot read {target}: {e}") from None
+                current_hash = sha256_bytes(current)
+                if expected_hash != viewed_hash:
+                    raise ManageError(
+                        "SKILL_CONFLICT",
+                        f"expected_hash does not match the viewed version "
+                        f"(current {current_hash})",
+                    )
+                if current_hash != viewed_hash:
+                    raise ManageError(
+                        "SKILL_CONFLICT",
+                        f"{target} changed since view (current {current_hash})",
+                    )
+                atomic_write(snapshot, current)
+                atomic_write(target, data)
+                created = False
+                snapshot_path = str(snapshot)
+            else:
+                if expected_hash:
+                    raise ManageError(
+                        "SKILL_NEW_EXPECTED_HASH",
+                        "a new skill needs an omitted or empty expected_hash",
+                    )
+                atomic_write(target, data)
+                created = True
+                snapshot_path = None
+            self.viewed.pop(str(target), None)
+            return {
+                "scope": scope,
+                "name": name,
+                "path": str(target),
+                "bytes": len(data),
+                "sha256": sha256_bytes(data),
+                "created": created,
+                "snapshot": snapshot_path,
+            }
 
 
 def reply(obj):
@@ -309,10 +755,38 @@ def main():
                             Path(params.get("cwd") or os.getcwd()))
             section = system_section(skills.skills)
             reply({"id": mid, "result": {
+                "tools": [SKILL_MANAGE_TOOL],
                 "commands": list(skills.by_command),
                 "skills": skills.skills,
                 **({"system": section} if section else {}),
             }})
+        elif kind == "call_tool":
+            if skills is None:
+                reply({"id": mid, "error": "not initialized"})
+                continue
+            if msg.get("name") != "skill_manage":
+                reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
+                continue
+            args = msg.get("args") or {}
+            try:
+                result = handle_manage(skills, args)
+            except ManageError as e:
+                reply({"id": mid, "error": f"{e.code}: {e}"})
+                continue
+            except Exception as e:
+                reply({"id": mid, "error": f"SKILL_ERROR: {type(e).__name__}: {e}"})
+                continue
+            if args.get("action") == "view":
+                reply({"id": mid, "result": (
+                    f"scope: {result['scope']}\n"
+                    f"name: {result['name']}\n"
+                    f"path: {result['path']}\n"
+                    f"sha256: {result['sha256']}\n"
+                    f"bytes: {result['bytes']}\n"
+                    f"---\n{result['content']}"
+                )})
+            else:
+                reply({"id": mid, "result": json.dumps(result, ensure_ascii=False)})
         elif kind == "run_command":
             if skills is None:
                 reply({"id": mid, "error": "not initialized"})
