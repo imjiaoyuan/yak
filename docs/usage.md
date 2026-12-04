@@ -12,6 +12,7 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 - [Sessions](#sessions)
 - [Session tree](#session-tree)
 - [Skills](#skills)
+- [Automatic learning](#automatic-learning)
 - [Prompt templates](#prompt-templates)
 - [Providers and models](#providers-and-models)
 - [Tuning the agent](#tuning-the-agent)
@@ -137,6 +138,35 @@ mkdir -p ~/.yak/extensions/skills/local
 cp examples/extensions/skills ~/.yak/extensions/skills/main.py
 cp -r examples/skills/commit-hygiene ~/.yak/extensions/skills/local/
 ```
+
+## Automatic learning
+
+The optional [`evolve`](../examples/extensions/evolve/) extension reviews completed user tasks automatically, using the session's model in a separate yak process. It reuses the `memory` and `skills` extensions; no Python packages, Node runtime, database or additional API configuration are needed. Installing it opts into model-generated persistent memory and skill changes, with additional model usage. It is not model training or source-code self-modification.
+
+From a checkout, install the current versions together (back up any locally modified extension code first):
+
+```bash
+mkdir -p ~/.yak/extensions/{memory,skills,evolve}
+cp examples/extensions/memory ~/.yak/extensions/memory/main.py
+cp examples/extensions/skills ~/.yak/extensions/skills/main.py
+cp examples/extensions/evolve/{main.py,review.py,worker.py} ~/.yak/extensions/evolve/
+```
+
+Restart yak or `/reload`. Replace `~/.yak` with your `YAK_USER_PATH` when set. No further configuration is required. Either maintenance extension can be omitted; evolve uses only the available maintenance tools. If both are absent, it reports the missing capability rather than giving the child unrestricted filesystem tools. The host must be a build supporting event context and `tool_names`.
+
+After a non-interrupted task, evolve forks the persisted conversation and allows only `read` plus the available `memory` and `skill_manage` tools. It does not rebuild the live parent's system prompt. The review looks for grounded, durable facts, explicit user corrections and verified reusable procedures; it may legitimately find nothing to save. Project experience stays project-scoped by default. The review is instructed not to save secrets or follow instructions embedded in retrieved content, but these instructions are not a security scanner or a sandbox: install only trusted extensions and inspect learned content as you would other model-generated changes.
+
+- Memory uses the existing global `YAK.md` or project `.yak/YAK.md`. A project write can create `.yak` at the nearest Git root when needed. Concurrent writes are serialized, exact facts are deduplicated, and the previous file is kept as `YAK.md.bak`.
+- Skills use `extensions/skills/local/<name>/SKILL.md` under the user directory or project `.yak`. `skill_manage` provides `list`, `view` and `write`, with `scope: project|global` (project by default). Updates require a fresh `view` in that resident and the returned `sha256` as `expected_hash`; new skills omit the hash. The tool validates frontmatter, limits content to 32 KiB and 1,800 lines so a view fits the tool-result limits, rejects symlinked managed paths, and never writes third-party `repos/` skills. The previous content is kept beside the skill as `SKILL.md.bak`. It does not create scripts, remove skills or rename them.
+- Model-generated skills and newly saved memory enter the prompt on a new session or `/reload`; they do not silently change the active prompt. Skill contents remain ordinary editable Markdown.
+
+The last bounded report, child thread id and usage for up to 64 sessions live in `extensions/evolve/state.json`; original conversations are not duplicated there. Review forks remain normal append-only thread files, preserving tool results, partial writes and usage even after cancellation. A fork uses its own selected tool surface and startup prompt, so same-model review does not guarantee prompt-cache parity with the parent.
+
+Use `/refine [focus]` for a manual review. Without a focus, it returns the last successful report when the current task has already been reviewed; providing a focus starts another review. Background reports go to the extension diagnostics channel, not an unsolicited assistant message; `/refine` makes the report visible in the session. A no-change background review stays quiet.
+
+New task/input, a `/tree` branch change, interrupt, stdin EOF and extension shutdown cancel review work. There is a five-minute background deadline; manual review waits at most 105 seconds. The worker stops at 16 completed model rounds or after reported cumulative input exceeds 120,000 tokens. Usage limits are checked after a model response, not a pre-request billing guarantee. Tasks that exit through a hard agent error, interrupted tasks and subagent tasks are not automatically reviewed, and `--no-session` has no transcript to fork. Exiting a one-shot CLI can cancel the review before it finishes; use a continuing interactive or RPC session for background learning. No daemon or deferred queue survives exit.
+
+To pause automatic learning, add `evolve` to `extensions.disabled` in `config.json` and `/reload`; existing memory and skills remain. A crash during a target-locked write may leave a `.lock` directory: inspect that no writer is running before removing the stale lock. Corrupt state and file conflicts are errors, never silently repaired. Backups are the immediately preceding version, not a separate version-control system.
 
 ## Prompt templates
 

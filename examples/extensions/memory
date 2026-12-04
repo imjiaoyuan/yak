@@ -8,15 +8,15 @@ Copy to ~/.yak/extensions/memory, chmod +x, /reload. It mounts:
 
 Global memory is <user_dir>/YAK.md (YAK_USER_PATH overrides the whole user
 dir, else ~/.yak); project memory is <project>/.yak/YAK.md — the nearest
-.yak walking up from cwd, bounded by the git root, the same walk the
-project's config and blacklist follow. Both files are injected into the
+.yak walking up from cwd, bounded by the git root (a project write creates
+.yak there if missing), the same walk the project's config and blacklist follow. Both files are injected into the
 system prompt (the <user_memory> and <project_memory> blocks), so a line
 added here rides every future session — global ones everywhere, project
 ones inside that project. This is the built-in memory tool on the
 extension surface (renamed from remember), keeping its schema and append
 format. Write-tier: it mutates one file and runs nothing. Writes are
 target-locked and atomic (0700 dirs, 0600 files) and keep the previous file
-as YAK.md.bak; YAK_EVOLVE_REVIEW=1 makes the tool read-only. Protocol:
+as YAK.md.bak. Automatic reviews use this same tool. Protocol:
 newline-delimited JSON on stdio, one reply per request id (docs/extensions.md
 has the reference).
 """
@@ -147,7 +147,7 @@ def project_yak_dir():
         if os.path.isdir(os.path.join(d, ".yak")):
             return os.path.join(d, ".yak")
         if os.path.exists(os.path.join(d, ".git")):
-            return None
+            return os.path.join(d, ".yak")
         if d == os.sep:
             break
     return None
@@ -181,7 +181,7 @@ def same_fact(existing, candidate):
     """A recorded line is `- [date] fact`; compare the fact itself,
     case-insensitively, so a short fact does not shadow a longer one."""
     match = DATED_LINE.match(existing)
-    body = match.group(1) if match else existing
+    body = match.group(1) if match else existing.removeprefix("- ")
     return rust_trim(body.strip()).lower() == candidate.lower()
 
 
@@ -189,10 +189,6 @@ class MemoryFailure(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
-
-
-def review_mode():
-    return os.environ.get("YAK_EVOLVE_REVIEW") == "1"
 
 
 def ensure_private_dir(path):
@@ -289,13 +285,10 @@ def remember_at(path, line):
     line = rust_trim(line.strip())
     if not line:
         return False, None
-    if review_mode():
-        return None, (
-            "MEMORY_REVIEW_READ_ONLY: review mode (YAK_EVOLVE_REVIEW=1) "
-            "cannot write memory"
-        )
     path = os.path.abspath(path)
     try:
+        if os.path.islink(os.path.dirname(path)):
+            raise MemoryFailure("MEMORY_SYMLINK", "refusing symlinked memory directory")
         ensure_private_dir(os.path.dirname(path) or ".")
         with target_lock(path):
             if os.path.islink(path):
