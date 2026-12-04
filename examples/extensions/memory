@@ -13,26 +13,36 @@ project's config and blacklist follow. Both files are injected into the
 system prompt (the <user_memory> and <project_memory> blocks), so a line
 added here rides every future session — global ones everywhere, project
 ones inside that project. This is the built-in memory tool on the
-extension surface (renamed from remember); otherwise byte-compatible with its
-former self. Write-tier: it
-mutates one file and runs nothing. Protocol: newline-delimited JSON on
-stdio, one reply per request id (docs/extensions.md has the reference).
+extension surface (renamed from remember), keeping its schema and append
+format. Write-tier: it mutates one file and runs nothing. Writes are
+target-locked and atomic (0700 dirs, 0600 files) and keep the previous file
+as YAK.md.bak; YAK_EVOLVE_REVIEW=1 makes the tool read-only. Protocol:
+newline-delimited JSON on stdio, one reply per request id (docs/extensions.md
+has the reference).
 """
 
 import json
 import os
+import re
 import sys
+import tempfile
 import time
 
+from contextlib import contextmanager
+
 SECTION_CAP = 16 * 1024
+LOCK_TIMEOUT = 10.0
+LOCK_POLL = 0.05
 
 
 def memory_section(path, tag):
     try:
         with open(path, encoding="utf-8") as f:
             body = f.read()
-    except OSError:
+    except FileNotFoundError:
         body = ""
+    except (OSError, UnicodeDecodeError) as e:
+        body = f"(unreadable: {type(e).__name__}: {e})"
     if not body.strip():
         body = f"(empty — durable {tag} notes belong here, one line each)"
     encoded = body.encode("utf-8")
@@ -164,34 +174,166 @@ def rust_lines(text):
     return lines
 
 
+DATED_LINE = re.compile(r"^- \[\d{4}-\d{2}-\d{2}\] (.*)$")
+
+
+def same_fact(existing, candidate):
+    """A recorded line is `- [date] fact`; compare the fact itself,
+    case-insensitively, so a short fact does not shadow a longer one."""
+    match = DATED_LINE.match(existing)
+    body = match.group(1) if match else existing
+    return rust_trim(body.strip()).lower() == candidate.lower()
+
+
+class MemoryFailure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def review_mode():
+    return os.environ.get("YAK_EVOLVE_REVIEW") == "1"
+
+
+def ensure_private_dir(path):
+    """Create missing components 0700 and tighten the leaf. A sibling
+    process winning the mkdir race is fine as long as it made a directory."""
+    path = os.path.abspath(path)
+    missing = []
+    current = path
+    while not os.path.exists(current):
+        missing.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            if not os.path.isdir(directory):
+                raise
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise NotADirectoryError(f"not a directory: {path}")
+    if os.path.isdir(path) and os.name != "nt":
+        os.chmod(path, 0o700)
+
+
+def atomic_write(target, data):
+    target = os.path.abspath(target)
+    directory = os.path.dirname(target) or "."
+    ensure_private_dir(directory)
+    fd, tmp = tempfile.mkstemp(
+        prefix="." + os.path.basename(target) + ".", suffix=".tmp", dir=directory
+    )
+    try:
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, target)
+        if os.name != "nt":
+            os.chmod(target, 0o600)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+@contextmanager
+def target_lock(target):
+    lock = target + ".lock"
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            os.mkdir(lock, 0o700)
+            break
+        except FileExistsError:
+            if not os.path.isdir(lock):
+                raise MemoryFailure(
+                    "MEMORY_LOCKED",
+                    f"lock path {lock} exists and is not a directory",
+                ) from None
+            if time.monotonic() >= deadline:
+                raise MemoryFailure(
+                    "MEMORY_LOCKED", f"lock {lock} is held; remove it if stale"
+                ) from None
+            time.sleep(LOCK_POLL)
+        except OSError as e:
+            raise MemoryFailure("MEMORY_LOCK", f"cannot create lock {lock}: {e}") from None
+    try:
+        yield
+    finally:
+        try:
+            os.rmdir(lock)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            sys.stderr.write(f"memory: cannot remove lock {lock}: {e}\n")
+
+
 def remember_at(path, line):
-    """One dated deduped line into a memory file. Returns (wrote, error): wrote is False when the
-    line dedups or trims away, error carries the io failure."""
+    """One dated deduped line into a memory file under a target lock. Returns
+    (wrote, error): wrote is False when the line dedups or trims away, error
+    carries the failure (a read that is more than FileNotFoundError is not
+    silently treated as an empty file)."""
     line = rust_trim(line.strip())
     if not line:
         return False, None
+    if review_mode():
+        return None, (
+            "MEMORY_REVIEW_READ_ONLY: review mode (YAK_EVOLVE_REVIEW=1) "
+            "cannot write memory"
+        )
+    path = os.path.abspath(path)
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        text = ""
-    lower = line.lower()
-    for l in rust_lines(text):
-        ll = l.lower()
-        if lower in ll or ll in lower:
-            return False, None
-    # a hand-edited file may lack the trailing newline; never glue lines
-    if text and not text.endswith("\n"):
-        text += "\n"
-    today = time.strftime("%Y-%m-%d", time.gmtime(time.time()))
-    text += f"- [{today}] {line}\n"
-    try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        ensure_private_dir(os.path.dirname(path) or ".")
+        with target_lock(path):
+            if os.path.islink(path):
+                raise MemoryFailure(
+                    "MEMORY_SYMLINK", f"refusing symlinked memory file: {path}"
+                )
+            try:
+                with open(path, "rb") as f:
+                    original = f.read()
+            except FileNotFoundError:
+                original = b""
+            except OSError as e:
+                raise MemoryFailure("MEMORY_READ", f"cannot read {path}: {e}") from None
+            try:
+                text = original.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise MemoryFailure("MEMORY_DECODE", f"cannot read {path}: {e}") from None
+            for existing in rust_lines(text):
+                if same_fact(existing, line):
+                    return False, None
+            # a hand-edited file may lack the trailing newline; never glue lines
+            if text and not text.endswith("\n"):
+                text += "\n"
+            today = time.strftime("%Y-%m-%d", time.gmtime(time.time()))
+            text += f"- [{today}] {line}\n"
+            if original:
+                snapshot = path + ".bak"
+                if os.path.islink(snapshot):
+                    raise MemoryFailure(
+                        "MEMORY_SYMLINK", f"refusing symlinked snapshot: {snapshot}"
+                    )
+                atomic_write(snapshot, original)
+            atomic_write(path, text.encode("utf-8"))
+            return True, None
+    except MemoryFailure as e:
+        return None, f"{e.code}: {e}"
     except OSError as e:
         return None, f"{type(e).__name__}: {e}"
-    return True, None
 
 
 def main():
@@ -234,6 +376,17 @@ def main():
                             "error": (
                                 "no .yak directory up from cwd (bounded by "
                                 "the git root) — create one first: mkdir .yak"
+                            ),
+                        }
+                    )
+                    continue
+                if os.path.islink(yak_dir):
+                    reply(
+                        {
+                            "id": mid,
+                            "error": (
+                                f"cannot write project memory: MEMORY_SYMLINK: "
+                                f"refusing symlinked project directory: {yak_dir}"
                             ),
                         }
                     )
