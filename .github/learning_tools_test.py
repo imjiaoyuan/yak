@@ -8,6 +8,7 @@ import runpy
 import stat
 import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,6 +19,7 @@ SKILLS_PATH = ROOT / "examples" / "extensions" / "skills"
 MEMORY_PATH = ROOT / "examples" / "extensions" / "memory"
 
 SKILLS = runpy.run_path(str(SKILLS_PATH))
+STORAGE = SKILLS["storage"]
 MEMORY = runpy.run_path(str(MEMORY_PATH))
 
 
@@ -351,12 +353,34 @@ class SkillManageTests(TempProject):
             self.target("global", "race").read_text(encoding="utf-8"), content
         )
 
-    def test_a_non_directory_lock_path_fails_loudly(self):
+    def test_a_lock_held_by_another_process_fails_loudly(self):
         target = self.target("global", "busy")
         target.parent.mkdir(parents=True)
-        lock = Path(str(target) + ".lock")
-        lock.write_text("stale", encoding="utf-8")
-        self.addCleanup(lock.unlink)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time\n"
+                "sys.path.insert(0, %r)\n" % str(ROOT / "examples" / "extensions")
+                + "from _learning import storage\n"
+                "with storage.locked(%r):\n" % str(target)
+                + "    time.sleep(5)\n",
+            ],
+        )
+        self.addCleanup(holder.kill)
+        self.addCleanup(holder.wait)
+        time.sleep(0.5)
+        original_locked = STORAGE.locked
+
+        def short_locked(path, timeout=0.2):
+            return original_locked(path, timeout=timeout)
+
+        STORAGE.locked = short_locked
+
+        def restore():
+            STORAGE.locked = original_locked
+
+        self.addCleanup(restore)
         self.assertCode(
             "SKILL_LOCKED",
             self.skills.manage_write,
@@ -485,9 +509,9 @@ class MemoryTests(TempProject):
         project.mkdir()
         (project / ".git").mkdir()
         with patch.object(os, "getcwd", return_value=str(project)):
-            path = MEMORY["project_yak_dir"]()
-        self.assertEqual(Path(path), project / ".yak")
-        wrote, error = MEMORY["remember_at"](str(Path(path) / "YAK.md"), "project fact")
+            path = MEMORY["project_memory_path"]()
+        self.assertEqual(Path(path), project / ".yak" / "YAK.md")
+        wrote, error = MEMORY["remember_at"](str(path), "project fact")
         self.assertTrue(wrote)
         self.assertIsNone(error)
 

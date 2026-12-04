@@ -33,8 +33,8 @@ skill). `file_path` selects a text helper under the skill's `references/` or
 `templates/` directory instead of SKILL.md; scripts, absolute paths, `..`
 segments and symlinks are refused. A successful SKILL.md update snapshots
 the previous file to SKILL.md.bak in the same skill directory. Third-party
-`repos/` are read-only, and YAK_EVOLVE_REVIEW=1 limits the tool to list/view
-(write is refused).
+`repos/` are read-only. Automatic review children write through this same
+guarded tool; their views do not count as skill usage.
 
 Lifecycle metadata lives in `extensions/skills/state.json` (global) and
 `<project>/.yak/extensions/skills/state.json` (project): usage, provenance,
@@ -85,7 +85,8 @@ LINK_DEF = re.compile(r"^\s*\[[^\]]+\]:\s*<?([^\s>]+)>?", re.M)
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
-MAX_SKILL_BYTES = 256 * 1024
+MAX_SKILL_BYTES = 32 * 1024
+MAX_SKILL_LINES = 1800
 MAX_AUX_BYTES = 32 * 1024
 MAX_AUX_LINES = 1800
 PROMPT_DESCRIPTION_MAX = 300
@@ -513,6 +514,11 @@ def validate_content(name, content):
     if len(data) > MAX_SKILL_BYTES:
         raise ManageError(
             "SKILL_CONTENT_TOO_LARGE", f"content exceeds {MAX_SKILL_BYTES} bytes"
+        )
+    if len(data.splitlines()) > MAX_SKILL_LINES:
+        raise ManageError(
+            "SKILL_CONTENT_TOO_LARGE",
+            "content exceeds the line limit a tool result can carry in full",
         )
     meta = parse_frontmatter(content)
     if meta is None:
@@ -1069,6 +1075,9 @@ class Skills:
                 raise ManageError("SKILL_CONTENT_TOO_LARGE", f"helper file exceeds {MAX_AUX_BYTES} bytes")
             if len(content.splitlines()) > MAX_AUX_LINES:
                 raise ManageError("SKILL_CONTENT_TOO_LARGE", f"helper file exceeds {MAX_AUX_LINES} lines")
+        else:
+            if len(data) > MAX_SKILL_BYTES or len(content.splitlines()) > MAX_SKILL_LINES:
+                raise ManageError("SKILL_CONTENT_TOO_LARGE", "skill exceeds the safe read/write limit")
         digest = sha256_bytes(data)
         self.viewed[str(target)] = digest
         result = {
@@ -1115,11 +1124,6 @@ class Skills:
         store.update(mutate)
 
     def manage_write(self, scope, name, content, expected_hash, file_path=None):
-        if review_mode():
-            raise ManageError(
-                "SKILL_REVIEW_READ_ONLY",
-                "review mode (YAK_EVOLVE_REVIEW=1) cannot write skills",
-            )
         if file_path is not None:
             return self._write_aux(scope, name, file_path, content, expected_hash)
         root, target = self._target(scope, name)

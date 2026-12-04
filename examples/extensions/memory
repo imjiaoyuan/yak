@@ -584,11 +584,6 @@ def remember_at(path, line):
     line = rust_trim(line.strip()) if isinstance(line, str) else ""
     if not line:
         return False, None
-    if review_mode():
-        return None, (
-            "MEMORY_REVIEW_READ_ONLY: review mode (YAK_EVOLVE_REVIEW=1) "
-            "cannot write memory"
-        )
     path = os.path.abspath(path)
     scope = "project" if os.path.abspath(project_memory_path() or "") == path else "memory"
     try:
