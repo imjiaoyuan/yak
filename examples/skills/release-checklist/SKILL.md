@@ -11,8 +11,9 @@ Walk every gate in order. A release that skips one is a release rolled back.
 
 - `cargo fmt` clean, `cargo clippy --all-targets` at zero warnings, `cargo test` green.
 - The version in the manifest matches the tag about to be cut.
-- If this project keeps a changelog or generates release notes from commits,
-  every commit subject since the previous tag reads as a user-facing sentence.
+- If this project keeps handwritten release notes, they cover every
+  user-visible change since the previous tag and are published with
+  `gh release edit <tag>` after the tag is cut.
 
 ## 2. The artifact builds
 
@@ -23,8 +24,11 @@ Walk every gate in order. A release that skips one is a release rolled back.
 ## 3. The tag and the notes
 
 - Tag `v<version>` on the commit that carries the version bump.
-- Release notes list every subject since the previous `v*` tag; filter out
-  version-bump commits themselves.
+- Release notes are handwritten in the established voice (`## Bug Fixes` /
+  `## Improvements`, then the standard `## Install` stanza, one user-facing
+  sentence per change, never commit subjects) and published directly with
+  `gh release edit <tag> --notes-file <file>`; the pipeline never derives
+  them from commits.
 
 ## 4. The publish
 
