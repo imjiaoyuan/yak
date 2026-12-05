@@ -71,7 +71,9 @@ Honest limits, by design:
     call validates against the filtered listing and forwards exactly like
     a mounted tool; the search runs off the warm cache and starts no
     child. The tool list still refreshes on drift whenever a call does
-    start the server.
+    start the server. A cold deferred server — no cache yet — costs no
+    handshake at mount either: the child starts on its first search or
+    call, which fills the cache.
   - `tool_timeout` is not per tool: the bridge asks for none, so the
     config `extensions.tool_timeout` (120s default) bounds every call.
 
@@ -740,6 +742,13 @@ def main():
             # entry: the mounted tool set is then the same cold or warm
             srv.has_resources = entry.get("resources") is True
         if listing is None:
+            if spec.get("defer") is True:
+                # a cold deferred server starts on its first search or call:
+                # mounting costs no handshake and no child, and fills the
+                # cache then
+                servers[name] = srv
+                tools.extend(deferred_tools(name))
+                continue
             try:
                 listing = srv.start()
             except RuntimeError as e:
@@ -793,6 +802,29 @@ def main():
         entry = cache.get(sname)
         cached = entry.get("tools") if isinstance(entry, dict) else None
         return [t for t in (live or cached or []) if admit(t.get("name"))]
+
+    def is_listed(sname):
+        """Whether the server's tool list is known (cache or live): a cold
+        deferred server is not, and its first search or call lists it."""
+        entry = cache.get(sname)
+        if isinstance(entry, dict) and "tools" in entry:
+            return True
+        srv = servers.get(sname)
+        return srv is not None and srv.listing is not None
+
+    def first_listing(sname):
+        """The handshake a cold deferred mount skipped, on first use: start,
+        tools/list, persist — exactly what a warm entry would have held."""
+        srv = servers.get(sname)
+        if not srv or not srv.ensure():
+            return None
+        listing = srv.listing or []
+        admit = cfg_admits.get(sname, lambda _: True)
+        cache[sname] = {"key": spec_key(srv.spec), "tools": listing,
+                        "resources": srv.has_resources}
+        save_cache(cache)
+        srv.listing = None
+        return [t for t in listing if admit(t.get("name"))]
 
     def reply(obj):
         sys.stdout.write(json.dumps(obj) + "\n")
@@ -876,6 +908,8 @@ def main():
                 limit = args.get("limit") if isinstance(args.get("limit"), (int, float)) else 8
                 limit = max(1, min(int(limit), 25))
                 listing = listed_tools(sname)
+                if not listing and not is_listed(sname):
+                    listing = first_listing(sname) or []
                 if query:
                     ranked = sorted(
                         (t for t in listing if search_rank(t, query) > 0),
@@ -891,7 +925,7 @@ def main():
                         "or an empty query lists everything" if query else
                         f"the {sname} server exposes no tools")})
                     continue
-                lines = [f"{t.get('name')} — {(t.get('description') or '').splitlines()[0][:160]}"
+                lines = [f"{t.get('name')} — {(t.get('description') or f'{sname} tool {t.get('name')}').splitlines()[0][:160]}"
                          for t in shown]
                 more = len(ranked) - len(shown)
                 reply({"id": mid, "result": "\n".join(lines) + (
@@ -907,6 +941,8 @@ def main():
                 if tname.startswith(prefix):
                     tname = tname[len(prefix):]
                 known = {t.get("name") for t in listed_tools(sname)}
+                if not known and not is_listed(sname):
+                    known = {t.get("name") for t in (first_listing(sname) or [])}
                 if tname not in known:
                     reply({"id": mid, "error": (
                         f"unknown {sname} tool {tname!r} — run {prefix}search first; "
