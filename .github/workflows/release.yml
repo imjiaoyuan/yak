@@ -8,34 +8,10 @@ jobs:
   create-release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Build release notes from the commits on this tag
-        run: |
-          PREV=$(git describe --tags --abbrev=0 '${{ github.ref_name }}^' 2>/dev/null || true)
-          if [ -n "$PREV" ]; then
-            RANGE="$PREV..${{ github.ref_name }}"
-          else
-            RANGE="${{ github.ref_name }}"
-          fi
-          {
-            git log --format='- %s' "$RANGE" | grep -vEi '^- (bump( the)? version( to)?|release) v?[0-9]' || true
-            echo
-            echo '**Install / update:**'
-            echo
-            echo '```bash'
-            echo 'curl -fsSL https://jiaoyuan.org/yak/install.sh | sh'
-            echo '```'
-          } > body.md
-      # the taiki-e action's `changelog` input expects a parse-changelog
-      # file (versioned sections), which free-form notes are not: create the
-      # release bare and write the generated notes with gh instead
+      # the body is handwritten and published afterwards with `gh release
+      # edit` (AGENTS.md): the release is created bare so the matrix can
+      # upload its assets, never with notes derived from the commits
       - uses: taiki-e/create-gh-release-action@v1
-      - name: Publish the generated release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit '${{ github.ref_name }}' --notes-file body.md
 
   build:
     needs: create-release
