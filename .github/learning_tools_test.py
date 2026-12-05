@@ -61,9 +61,9 @@ class TempProject(unittest.TestCase):
 
     def target(self, scope, name):
         if scope == "global":
-            base = self.user / "extensions" / "skills" / "local"
+            base = self.user / "extensions" / "skills"
         else:
-            base = self.project / ".yak" / "extensions" / "skills" / "local"
+            base = self.project / ".yak" / "extensions" / "skills"
         return base / name / "SKILL.md"
 
     def seed(self, scope, name, content=None):
@@ -104,7 +104,7 @@ class SkillManageTests(TempProject):
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
             self.assertEqual(
-                stat.S_IMODE((self.user / "extensions" / "skills" / "local").stat().st_mode),
+                stat.S_IMODE((self.user / "extensions" / "skills").stat().st_mode),
                 0o700,
             )
             self.assertEqual(stat.S_IMODE(self.user.stat().st_mode), 0o700)
@@ -250,7 +250,7 @@ class SkillManageTests(TempProject):
         repo = self.user / "extensions" / "skills" / "repos" / "pack" / "gamma"
         repo.mkdir(parents=True)
         (repo / "SKILL.md").write_text(skill_md("gamma"), encoding="utf-8")
-        invalid = self.user / "extensions" / "skills" / "local" / "Bad"
+        invalid = self.user / "extensions" / "skills" / "Bad"
         invalid.mkdir(parents=True)
         (invalid / "SKILL.md").write_text(skill_md("Bad"), encoding="utf-8")
 
@@ -277,7 +277,7 @@ class SkillManageTests(TempProject):
         rooted = SKILLS["Skills"](str(self.user), str(nested))
         rooted.manage_write("project", "delta", skill_md("delta"), None)
         self.assertTrue(
-            (repo / ".yak" / "extensions" / "skills" / "local" / "delta" / "SKILL.md").is_file()
+            (repo / ".yak" / "extensions" / "skills" / "delta" / "SKILL.md").is_file()
         )
 
     def test_symlinked_targets_and_containers_are_refused(self):
@@ -299,7 +299,7 @@ class SkillManageTests(TempProject):
         outside_dir = self.root / "outside-skill"
         outside_dir.mkdir()
         (outside_dir / "SKILL.md").write_text(skill_md("container"), encoding="utf-8")
-        container = self.user / "extensions" / "skills" / "local" / "container"
+        container = self.user / "extensions" / "skills" / "container"
         container.parent.mkdir(parents=True, exist_ok=True)
         self.make_symlink(outside_dir, container)
         self.assertCode("SKILL_SYMLINK", self.skills.manage_view, "global", "container")
@@ -477,11 +477,37 @@ class MemoryTests(TempProject):
         path = self.user / "YAK.md"
         self.assertEqual(MEMORY["remember_at"](str(path), "first fact"), (True, None))
         self.assertEqual(MEMORY["remember_at"](str(path), "second fact"), (True, None))
-        snapshot = Path(str(path) + ".bak")
+        # the snapshot lives in the extension's own directory, not beside the
+        # global memory file: the user root keeps only YAK.md itself
+        snapshot = self.user / "extensions" / "memory" / "YAK.md.bak"
+        self.assertFalse(Path(str(path) + ".bak").exists())
         self.assertIn("first fact", snapshot.read_text(encoding="utf-8"))
         self.assertNotIn("second fact", snapshot.read_text(encoding="utf-8"))
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(snapshot.stat().st_mode), 0o600)
+
+    def test_a_legacy_sidecar_migrates_into_the_extension_directory(self):
+        path = self.user / "YAK.md"
+        path.write_text("- [2026-01-01] older fact\n", encoding="utf-8")
+        legacy_snapshot = Path(str(path) + ".bak")
+        legacy_snapshot.write_text("- [2025-12-01] before that\n", encoding="utf-8")
+        self.assertEqual(MEMORY["remember_at"](str(path), "new fact"), (True, None))
+        snapshot = self.user / "extensions" / "memory" / "YAK.md.bak"
+        self.assertFalse(legacy_snapshot.exists())
+        # the snapshot is one write deep: the migrated file was superseded by
+        # the pre-write content of this very write
+        self.assertIn("older fact", snapshot.read_text(encoding="utf-8"))
+        self.assertNotIn("new fact", snapshot.read_text(encoding="utf-8"))
+
+    def test_a_project_memory_keeps_its_sidecars_beside_it(self):
+        project = self.project
+        (project / ".yak").mkdir(parents=True, exist_ok=True)
+        path = project / ".yak" / "YAK.md"
+        for fact in ("p fact", "p fact two"):
+            receipt = MEMORY["append_fact"](str(path), fact, scope="project")
+            self.assertTrue(receipt)
+        self.assertTrue(Path(str(path) + ".bak").is_file())
+        self.assertFalse((self.user / "extensions" / "memory" / "YAK.md.bak").exists())
 
     def test_system_section_surfaces_an_unreadable_memory_file(self):
         path = self.user / "YAK.md"

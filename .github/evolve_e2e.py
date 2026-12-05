@@ -134,7 +134,7 @@ def check(binary):
                 assert entry and entry["status"] == "ok", (entry, "".join(errors))
                 assert not failures, failures
                 assert "Prefer concise project summaries" in (project / ".yak/YAK.md").read_text(encoding="utf-8")
-                assert (project / ".yak/extensions/skills/local/project-summaries/SKILL.md").read_text(encoding="utf-8") == SKILL
+                assert (project / ".yak/extensions/skills/project-summaries/SKILL.md").read_text(encoding="utf-8") == SKILL
                 parent_path = user / "threads" / (parent + ".jsonl")
                 assert len(parent_path.read_text(encoding="utf-8").splitlines()) == 1
                 # bounded reviews run --no-session: no child thread, and the

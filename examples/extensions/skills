@@ -19,15 +19,23 @@ Discovery, lowest priority first so later entries shadow earlier by name:
   <project>/.yak/skills/       our own project dir (nearest walking up)
 
 A skill is <dir>/<name>/SKILL.md (the standard layout) or a flat
-<dir>/<name>.md; a cloned skill repo may also carry one whole-repo SKILL.md
-at its root. The `description` is required — it is what the model matches a
-task against. `disable-model-invocation: true` hides it from the system
-prompt (`/skill:<name>` still works). Config `[agent] disabled_skills` drops
-entries by name.
+<dir>/<name>.md. The `description` is required — it is what the model
+matches a task against. `disable-model-invocation: true` hides it from the
+system prompt (`/skill:<name>` still works). The skills home's own
+settings.json `{"disabled": [...]}` drops entries by name; the legacy
+config `[agent] disabled_skills` key still reads.
+
+The namespace is the skills home itself: real directories are your own or
+model-written skills; collection skills are installed there as symlinks
+into `repos/` — the clone store beside the namespace, never scanned
+wholesale. `registry.json` records provenance for every skill: `user`
+(hand-written), `evolve` (written by an automatic review child), or
+`collection:<repo>` (installed from a clone); /curator status shows it.
 
 The `skill_manage` tool is the write side: list/view/write one skill under
-`extensions/skills/local/` (global) or `<project>/.yak/extensions/skills/
-local/` (project, the default). A write must view the current file in this
+`extensions/skills/` (global) or `<project>/.yak/extensions/skills/`
+(project, the default); it refuses symlinked skills and everything under
+`repos/`. A write must view the current file in this
 resident session and pass its SHA256 as `expected_hash` (empty for a new
 skill). `file_path` selects a text helper under the skill's `references/` or
 `templates/` directory instead of SKILL.md; scripts, absolute paths, `..`
@@ -108,8 +116,8 @@ SKILL_MANAGE_TOOL = {
     "name": "skill_manage",
     "description": (
         "List, view or write one managed skill under the project's "
-        ".yak/extensions/skills/local/ (default) or the user's "
-        "extensions/skills/local/. view returns the content and its SHA256; "
+        ".yak/extensions/skills/ (default) or the user's "
+        "extensions/skills/. view returns the content and its SHA256; "
         "writing an existing skill requires a view in this resident session "
         "and an expected_hash matching the current bytes; a new skill passes "
         "an empty expected_hash and an absent target. file_path selects a "
@@ -165,11 +173,13 @@ SYSTEM_TAIL = "</available_skills>"
 
 CURATOR_HELP = (
     "usage:\n"
-    "  /curator status [scope] [name]    description, usage, provenance, pin/lock, stale/archive state, overlap candidates\n"
-    "  /curator run [scope] [--dry-run]  index local skills, dedupe complete copies, archive managed skills unused for 90d (first pass only indexes)\n"
+    "  /curator status [scope] [name]    description, usage, origin (user|evolve|collection:<repo>), pin/lock, stale/archive state, overlap candidates\n"
+    "  /curator run [scope] [--dry-run]  index skills, dedupe complete copies, archive managed skills unused for 90d (first pass only indexes)\n"
+    "  /curator install [scope] <repo>/<skill>  symlink a collection skill into the namespace (default scope global)\n"
+    "  /curator uninstall [scope] <name> remove an installed collection symlink (default scope global)\n"
     "  /curator pin|unpin [scope] <name> pin: keep a skill out of automatic archiving\n"
     "  /curator lock|unlock [scope] <name> lock: refuse every model write to the skill\n"
-    "  /curator archive|restore [scope] <name> move a local skill to .archive/ or back\n"
+    "  /curator archive|restore [scope] <name> move a real skill to .archive/ or back\n"
     "scope is project (default) or global; status without a scope shows both.\n"
     "Automatic: a lightweight local pass at task end and at most once every 24h; managed = created by the model, 30d unused = stale, 90d = archived."
 )
@@ -257,12 +267,15 @@ def parse_skill_md(path, fallback):
 
 def load_dir(d, out):
     """Every skill in one directory: <dir>/<name>/SKILL.md plus flat
-    <dir>/<name>.md files."""
+    <dir>/<name>.md files. Symlinked skill directories are followed: an
+    installed collection skill is a symlink into repos/."""
     try:
         entries = sorted(Path(d).iterdir())
     except OSError:
         return
     for p in entries:
+        if p.name in RESERVED_NAMES:
+            continue
         if p.is_dir():
             f = p / "SKILL.md"
             if f.is_file():
@@ -273,17 +286,6 @@ def load_dir(d, out):
             defn = parse_skill_md(p, p.stem)
             if defn:
                 out.append(defn)
-
-
-def load_skill_repo(repo, out):
-    """One cloned skill repo: a whole-repo SKILL.md at the root plus its
-    skills/ entries."""
-    root = repo / "SKILL.md"
-    if root.is_file():
-        defn = parse_skill_md(root, repo.name)
-        if defn:
-            out.append(defn)
-    load_dir(repo / "skills", out)
 
 
 def nearest_dir_up(cwd, rel, stop_at_git_root=True):
@@ -304,18 +306,18 @@ def nearest_dir_up(cwd, rel, stop_at_git_root=True):
 
 def discover(user_dir, cwd, disabled):
     """The merged, shadowed, disabled-filtered list — lowest priority
-    loaded first so later entries replace earlier by name."""
+    loaded first so later entries replace earlier by name. The user
+    namespace is the skills home itself: real directories are user or
+    evolve skills, symlinks are installed collection skills. The repos/
+    store beside it is never scanned wholesale."""
     defs = []
     home = Path.home()
     load_dir(home / ".agents" / "skills", defs)
-    load_dir(Path(user_dir) / "extensions" / "skills" / "local", defs)
-    repos = Path(user_dir) / "extensions" / "skills" / "repos"
-    if repos.exists():
-        for repo in sorted(repos.iterdir()):
-            if repo.is_dir():
-                load_dir(repo, defs)
-                load_skill_repo(repo, defs)
-    for rel in (".agents/skills", ".yak/skills", ".llm/skills", ".yak/extensions/skills/local"):
+    skills_home = Path(user_dir) / "extensions" / "skills"
+    load_dir(skills_home / "local", defs)  # legacy window: pre-registry installs
+    load_dir(skills_home, defs)
+    for rel in (".agents/skills", ".yak/skills", ".llm/skills",
+                ".yak/extensions/skills/local", ".yak/extensions/skills"):
         d = nearest_dir_up(cwd, rel)
         if d:
             load_dir(d, defs)
@@ -396,6 +398,97 @@ def disabled_names(config_path):
     if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
         raise ValueError(f"{config_path}: agent.disabled_skills must be an array of strings")
     return names
+
+
+def settings_disabled(base):
+    """The skills extension's own disable list, from settings.json in the
+    skills home ({"disabled": [names]}). This is where skill toggles live
+    now; the config.json agent.disabled_skills key stays readable as a
+    legacy input so an old config keeps working untouched."""
+    path = Path(base) / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    names = data.get("disabled") if isinstance(data, dict) else None
+    if names is None:
+        return []
+    if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
+        raise ValueError(f"{path}: settings.disabled must be an array of strings")
+    return names
+
+
+def registry_path(root, scope):
+    return plugin_base(root, scope) / "registry.json"
+
+
+def load_registry(root, scope):
+    """The provenance registry: skill name -> {origin, since, ...}. A
+    missing or unreadable file is an empty registry; every writer goes
+    through save_registry's atomic replace."""
+    try:
+        data = json.loads(registry_path(root, scope).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data.get("skills", {}) if isinstance(data, dict) else {}
+
+
+def save_registry(root, scope, registry):
+    storage.atomic_write(
+        str(registry_path(root, scope)),
+        json.dumps(
+            {"version": 1, "skills": registry}, ensure_ascii=False, indent=1
+        ).encode("utf-8"),
+    )
+
+
+def migrate_layout(user_dir, cwd):
+    """One-time, idempotent move from the two-layer layout (skills under
+    local/, repos/ scanned wholesale) to the single namespace: every local/
+    entry that is a skill — its own directory with a SKILL.md, a symlink to
+    one, or a flat <name>.md — moves to the namespace root; non-skill
+    helper directories stay behind and are reported. A collision never
+    overwrites. Runs before discovery so an old install needs no manual
+    step, and reports once to stderr when it moved anything."""
+    bases = [plugin_base(user_dir, "global")]
+    project_root = nearest_dir_up(cwd, ".yak", stop_at_git_root=False)
+    if project_root:
+        bases.append(Path(project_root) / "extensions" / "skills")
+    for base in bases:
+        local = base / "local"
+        if not local.is_dir():
+            continue
+        moved, kept = [], []
+        for entry in sorted(local.iterdir()):
+            target = base / entry.name
+            if target.exists() or target.is_symlink():
+                kept.append(entry.name)
+                continue
+            is_skill = (
+                entry.suffix == ".md"
+                or (entry.is_dir() and (entry / "SKILL.md").is_file())
+            )  # is_file() follows symlinks: an installed collection skill is a
+               # symlink whose target has a SKILL.md; a helper symlink is not a skill
+            if not is_skill:
+                kept.append(entry.name)
+                continue
+            try:
+                os.replace(entry, target)
+                moved.append(entry.name)
+            except OSError:
+                kept.append(entry.name)
+        if not moved:
+            continue
+        try:
+            next(local.iterdir())
+        except StopIteration:
+            try:
+                local.rmdir()
+            except OSError:
+                pass
+        tail = "; kept in local/: %s" % ", ".join(kept) if kept else ""
+        print("skills: migrated %s into %s%s" % (", ".join(moved), base, tail),
+              file=sys.stderr, flush=True)
 
 
 class ManageError(Exception):
@@ -719,7 +812,15 @@ def plugin_base(root, scope):
 
 
 def managed_base(root, scope):
-    return plugin_base(root, scope) / "local"
+    """The writable skill namespace: the skills home itself. Collection
+    clones live beside it under repos/ and are never scanned wholesale — a
+    collection skill enters the namespace only by being installed there as
+    a symlink (/curator install), which keeps model writes away from git
+    working trees and keeps the prompt to what was deliberately picked."""
+    return plugin_base(root, scope)
+
+
+RESERVED_NAMES = {"repos", ".archive"}
 
 
 def state_path(root, scope):
@@ -909,11 +1010,16 @@ class Skills:
     def __init__(self, user_dir, cwd):
         user_dir = Path(user_dir)
         cwd = Path(cwd)
+        migrate_layout(user_dir, cwd)
         disabled = disabled_names(user_dir / "config.json")
         # the project config can tighten further; a missing table is empty
         proj_cfg = nearest_dir_up(cwd, ".yak/config.json", stop_at_git_root=False)
         if proj_cfg:
             disabled += disabled_names(proj_cfg)
+        disabled += settings_disabled(plugin_base(user_dir, "global"))
+        proj_home = nearest_dir_up(cwd, ".yak/extensions/skills", stop_at_git_root=False)
+        if proj_home:
+            disabled += settings_disabled(proj_home)
         self.skills = discover(user_dir, cwd, set(disabled))
         self.by_command = {f"skill:{s['name']}": s for s in self.skills}
         self.user_dir = str(user_dir)
@@ -947,6 +1053,10 @@ class Skills:
 
     def _target(self, scope, name):
         validate_name(name)
+        if name in RESERVED_NAMES:
+            raise ManageError(
+                "SKILL_NAME_RESERVED", f"{name!r} is reserved for the skills home layout"
+            )
         root = self._root(scope)
         target = managed_base(root, scope) / name / "SKILL.md"
         reject_symlinks(root, target)
@@ -1217,6 +1327,16 @@ class Skills:
             self.viewed.pop(str(target), None)
             created = current is None
             self._remember_skill(store, scope, name, content, created, source)
+            if created:
+                try:
+                    registry = load_registry(root, scope)
+                    registry[name] = {
+                        "origin": "evolve" if review_mode() else "user",
+                        "since": now_epoch(),
+                    }
+                    save_registry(root, scope, registry)
+                except OSError as error:
+                    warn(f"cannot record {name!r} provenance: {error}")
             return {
                 "scope": scope,
                 "name": name,
@@ -1324,6 +1444,22 @@ class Skills:
             rel = os.path.relpath(absolute, base)
             part = rel.split(os.sep)[0]
             if not part or part in (".", ".."):
+                continue
+            if part == "repos":
+                # a direct read of a collection skill counts too:
+                # repos/<repo>[/skills]/<name>/SKILL.md (or a flat <name>.md)
+                parts = rel.split(os.sep)
+                if len(parts) >= 4:
+                    index = 3 if parts[2] == "skills" else 2
+                    candidate = parts[index]
+                    if candidate.endswith(".md") and len(parts) == index + 1:
+                        return scope, candidate[:-3]
+                    if len(parts) == index + 2 and parts[-1] == "SKILL.md":
+                        try:
+                            validate_name(candidate)
+                        except ManageError:
+                            return None, None
+                        return scope, candidate
                 continue
             if part.endswith(".md"):
                 target = os.path.join(base, part)
@@ -1853,6 +1989,67 @@ class Skills:
                     })
         return candidates
 
+    def curator_install(self, scope, spec):
+        """Symlink one collection skill into the namespace and register its
+        provenance: the prompt only ever carries what was deliberately
+        picked; the repos/ store itself stays unscanned."""
+        root = self._root(scope)
+        base = managed_base(root, scope)
+        repo, _, skill = (spec or "").strip().partition("/")
+        if not repo or not skill or ".." in repo or ".." in skill or repo.startswith("/") or skill.startswith("/"):
+            raise ManageError("SKILL_INSTALL", f"install takes <collection>/<skill>, got {spec!r}")
+        try:
+            validate_name(skill)
+        except ManageError as error:
+            raise ManageError("SKILL_INSTALL", str(error)) from None
+        repos_dir = base / "repos"
+        for candidate in (repos_dir / repo / skill, repos_dir / repo / "skills" / skill):
+            if (candidate / "SKILL.md").is_file():
+                source = candidate
+                break
+        else:
+            raise ManageError("SKILL_NOT_FOUND", f"no collection skill {spec!r} under {repos_dir}")
+        target = base / skill
+        if not (target.is_symlink() and os.path.realpath(target) == os.path.realpath(source)):
+            if target.exists() or target.is_symlink():
+                raise ManageError("SKILL_EXISTS", f"{skill!r} already exists in {base}")
+            os.symlink(os.path.relpath(source, base), target)
+        defn = parse_skill_md(target / "SKILL.md", skill)
+        registry = load_registry(root, scope)
+        registry[skill] = {"origin": "collection:" + repo, "source": str(source), "since": now_epoch()}
+        try:
+            save_registry(root, scope, registry)
+        except OSError as error:
+            warn(f"cannot record {skill!r} provenance: {error}")
+        return {
+            "installed": skill,
+            "name": defn["name"] if defn else skill,
+            "origin": "collection:" + repo,
+            "path": str(target),
+            "source": str(source),
+        }
+
+    def curator_uninstall(self, scope, name):
+        """Remove an installed collection symlink (never a real directory:
+        skills you own go through /curator archive) and its registry entry;
+        usage history in state.json is kept."""
+        root = self._root(scope)
+        base = managed_base(root, scope)
+        validate_name(name)
+        target = base / name
+        if not target.is_symlink():
+            raise ManageError(
+                "SKILL_UNINSTALL", f"{name!r} is not an installed collection skill; /curator archive owns real skills"
+            )
+        target.unlink()
+        registry = load_registry(root, scope)
+        registry.pop(name, None)
+        try:
+            save_registry(root, scope, registry)
+        except OSError as error:
+            warn(f"cannot record {name!r} uninstall: {error}")
+        return {"uninstalled": name, "path": str(target)}
+
     def curator_status(self, scope=None, name=None):
         scopes = [scope] if scope in ("project", "global") else ["project", "global"]
         result = []
@@ -1865,6 +2062,7 @@ class Skills:
                 continue
             rows = {row["name"]: row for row in self._scan_scope(item)}
             entries = state["skills"]
+            registry = load_registry(self._root(item), item)
             try:
                 overlaps_for_scope = self._overlap_candidates(item)
             except ManageError:
@@ -1883,6 +2081,11 @@ class Skills:
                     })
                 detail = self._detail_row(item, entry, now_epoch())
                 detail["present"] = skill_name in rows
+                detail["origin"] = registry.get(skill_name, {}).get("origin") or (
+                    "collection"
+                    if os.path.islink(os.path.dirname(str(entry.get("path") or "")))
+                    else "user"
+                )
                 detail["overlap_candidates"] = [
                     candidate["a"] if candidate["b"] == skill_name else candidate["b"]
                     for candidate in overlaps_for_scope
@@ -2019,6 +2222,22 @@ def curator_command(skills, args):
                 if action == "archive"
                 else skills.curator_restore(scope or "project", name)
             )
+        except ManageError as e:
+            return f"{e.code}: {e}"
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    if action == "install":
+        if not name:
+            return CURATOR_HELP
+        try:
+            result = skills.curator_install(scope or "global", name)
+        except ManageError as e:
+            return f"{e.code}: {e}"
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    if action == "uninstall":
+        if not name:
+            return CURATOR_HELP
+        try:
+            result = skills.curator_uninstall(scope or "global", name)
         except ManageError as e:
             return f"{e.code}: {e}"
         return json.dumps(result, ensure_ascii=False, indent=2)
