@@ -140,6 +140,27 @@ class McpResourceTests(unittest.TestCase):
         self.assertEqual(sorted(t["name"] for t in warm["result"]["tools"]),
                          sorted(t["name"] for t in cold["result"]["tools"]))
 
+    def test_a_cold_deferred_server_defers_even_the_handshake(self):
+        # mounting a deferred server with no cache spawns nothing: the two
+        # schemas ride alone, and the first search does the handshake and
+        # fills the cache
+        self.bridge(fake_server({}, {"tools/list": {"first": {"tools": [
+            {"name": "probe", "inputSchema": {"type": "object", "properties": {}}}]}}}, {}))
+        config = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+        config["lazy"] = {"command": sys.executable, "args": [str(self.root / "fake_mcp.py")], "defer": True}
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        init = self.drive([{"type": "initialize", "id": 1, "v": 1}])[0]
+        self.assertEqual([t["name"] for t in init["result"]["tools"]],
+                         ["fake__probe", "lazy__search", "lazy__call"])
+        cache = json.loads((self.root / "cache.json").read_text(encoding="utf-8"))
+        self.assertNotIn("lazy", cache)  # mounted without a handshake
+        search = self.drive([
+            {"type": "initialize", "id": 2, "v": 1},
+            {"type": "call_tool", "id": 3, "v": 1, "name": "lazy__search", "args": {}}])[1]
+        self.assertIn("probe", search["result"])
+        cache = json.loads((self.root / "cache.json").read_text(encoding="utf-8"))
+        self.assertEqual([tool["name"] for tool in cache["lazy"]["tools"]], ["probe"])
+
     def test_a_vanished_command_is_dropped_and_its_cache_purged(self):
         # config rot: the warm listing used to mount over a vanished binary,
         # burning its tokens every round until a call failed; the precheck
