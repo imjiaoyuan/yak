@@ -116,7 +116,7 @@ All under `user_dir()`, overridable via `YAK_USER_PATH`; `~/.yak` on every platf
 - `YAK.md`: global user memory, hand-edited or appended by the `memory` tool when the user
   asks to note something durable; injected into the agent system prompt by the
   `examples/extensions/memory` extension).
-- `extensions/`: user-side plugins, either single files or directories with `main.py`/`main` entries. Plugin-owned content lives with its plugin: `skills/local/` and `skills/repos/` for skills and collection clones, `commands/templates/` for prompt templates, `subagent/agents/` for agent definitions, and `model_pin/pins.json` for directory pins. The core only knows the extension protocol, except for reading the pin table (legacy root `model-pins.json` remains readable with a migration warning).
+- `extensions/`: user-side plugins, either single files or directories with `main.py`/`main` entries. Plugin-owned content lives with its plugin: `skills/` for installed skills (real dirs are user/evolve skills, symlinks are collection installs; provenance in `skills/registry.json`, toggles in `skills/settings.json`) and `skills/repos/` for collection clones (never auto-scanned), `commands/templates/` for prompt templates, `subagent/agents/` for agent definitions, and `model_pin/pins.json` for directory pins. The core only knows the extension protocol, except for reading the pin table (legacy root `model-pins.json` remains readable with a migration warning).
 - `tmp/`: the editor's scratch dir (pasted clipboard images, ctrl+g buffers) and the rustc compile cache for `.rs` script tools (`tmp/rs-cache/`), swept of anything older than a week at every agent start (`core/tmp.rs`).
 
 ## Workflow

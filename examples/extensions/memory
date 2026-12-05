@@ -25,7 +25,8 @@ once and require the current sha256; compact takes the complete rewritten
 content and refuses to drop an existing dated fact (remove it explicitly).
 Every manual change is an audited change record under
 <user_dir>/extensions/evolve/changes/; the previous file is also kept as
-YAK.md.bak. YAK_EVOLVE_REVIEW=1 may only add facts: patch, remove and compact
+YAK.md.bak (kept in this extension's own directory for the global file,
+beside a project memory file). YAK_EVOLVE_REVIEW=1 may only add facts: patch, remove and compact
 are explicit maintenance and are refused there.
 
 Writes are target-locked and atomic (0700 dirs, 0600 files) through
@@ -339,6 +340,40 @@ def list_memory(path):
     }
 
 
+def _sidecar_dir(path):
+    """Where this memory file's lock and snapshot live: the extension's own
+    directory for the global file (the user root keeps only the memory file
+    itself), beside the file for a project memory (its .yak is that
+    project's home; a scanned extensions dir there would be host noise)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if os.path.abspath(parent) == os.path.abspath(user_dir()):
+        return os.path.join(user_dir(), "extensions", "memory")
+    return parent
+
+
+def sidecar_path(path, suffix):
+    """The relocated .lock/.bak path, with a one-time migration: a sidecar
+    left beside the memory file by an older install moves into the sidecar
+    directory (os.replace keeps it atomic); a failure that cannot move keeps
+    the legacy location, reported once to stderr."""
+    target = os.path.join(_sidecar_dir(path), os.path.basename(path) + suffix)
+    legacy = path + suffix
+    if os.path.isfile(legacy) and not os.path.exists(target):
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.replace(legacy, target)
+        except OSError as error:
+            if not _sidecar_warned:
+                _sidecar_warned.append(True)
+                print("memory: could not relocate %s: %s" % (legacy, error),
+                      file=sys.stderr, flush=True)
+            return legacy
+    return target
+
+
+_sidecar_warned = []
+
+
 def append_fact(path, fact, *, scope, source=None, expected_hash=None):
     """Append one dated fact under the target lock. Returns the change
     receipt, or None when the fact is already recorded."""
@@ -355,7 +390,11 @@ def append_fact(path, fact, *, scope, source=None, expected_hash=None):
     scope = scope or "memory"
     source = source or source_metadata("add", scope)
     storage.private_dir(os.path.dirname(path) or ".")
-    with storage.locked(path, timeout=LOCK_TIMEOUT):
+    # storage.locked() appends ".lock" itself: hand it the sidecar base so
+    # the lock lands as extensions/memory/YAK.md.lock (never .lock.lock)
+    lock_base = os.path.join(_sidecar_dir(path), os.path.basename(path))
+    storage.private_dir(os.path.dirname(lock_base))
+    with storage.locked(lock_base, timeout=LOCK_TIMEOUT):
         text, before = load_memory(path)
         if expected_hash is not None:
             if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash):
@@ -385,7 +424,7 @@ def append_fact(path, fact, *, scope, source=None, expected_hash=None):
         except storage.LearningError as error:
             raise MemoryFailure(_map_code(error), str(error)) from None
         if before is not None:
-            snapshot = path + ".bak"
+            snapshot = sidecar_path(path, ".bak")
             if os.path.islink(snapshot):
                 raise MemoryFailure(
                     "MEMORY_SYMLINK", f"refusing symlinked snapshot: {snapshot}"
@@ -473,7 +512,9 @@ def _maintain(path, action, *, expected_hash, scope, source, mutate):
             "(action=list returns it)",
         )
     storage.private_dir(os.path.dirname(path) or ".")
-    with storage.locked(path, timeout=LOCK_TIMEOUT):
+    lock_base = os.path.join(_sidecar_dir(path), os.path.basename(path))
+    storage.private_dir(os.path.dirname(lock_base))
+    with storage.locked(lock_base, timeout=LOCK_TIMEOUT):
         text, before = load_memory(path)
         if before is None:
             raise MemoryFailure("MEMORY_NOT_FOUND", f"no memory file at {path}")

@@ -9,9 +9,11 @@ conclusion instead of the transcript.
 
 Agent definitions are markdown with frontmatter, one file per agent:
 
-    ~/.yak/agents/scout.md          user-level
-    <project>/.yak/agents/scout.md  project-level, walks up from cwd and
-                                    wins by name (nearest last)
+    ~/.yak/extensions/subagent/agents/scout.md   user-level (the plugin's
+                                                 own home, like its main.py)
+    <project>/.yak/extensions/subagent/agents/   project-level, walks up
+                                 from cwd; the legacy <project>/.yak/agents/
+                                 is still read after it and loses to it
 
     ---
     name: scout
@@ -206,7 +208,7 @@ TOOL = {
             "task": {"type": "string", "description": "the instruction for one subagent"},
             "agent": {
                 "type": "string",
-                "description": "agent definition name (scout, worker, or a *.md in ~/.yak/agents)",
+                "description": "agent definition name (scout, worker, or a *.md in extensions/subagent/agents)",
             },
             "mode": {
                 "type": "string",
@@ -525,12 +527,14 @@ def user_dir():
 
 
 def project_agent_dirs(start):
-    """`.yak/agents` from the filesystem root down to cwd: the nearest one is
-    last, and a later definition replaces an earlier one by name."""
+    """`.yak` agent dirs from the filesystem root down to cwd: the nearest
+    one is last, and a later definition replaces an earlier one by name.
+    The plugin-owned home (extensions/subagent/agents) wins over the legacy
+    bare .yak/agents beside it."""
     dirs, path = [], os.path.abspath(start)
     while True:
-        dirs.append(os.path.join(path, ".yak", "extensions", "subagent", "agents"))
         dirs.append(os.path.join(path, ".yak", "agents"))
+        dirs.append(os.path.join(path, ".yak", "extensions", "subagent", "agents"))
         parent = os.path.dirname(path)
         if parent == path:
             return list(reversed(dirs))

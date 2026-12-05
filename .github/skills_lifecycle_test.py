@@ -53,9 +53,9 @@ class TempProject(unittest.TestCase):
 
     def target(self, scope, name):
         if scope == "global":
-            base = self.user / "extensions" / "skills" / "local"
+            base = self.user / "extensions" / "skills"
         else:
-            base = self.project / ".yak" / "extensions" / "skills" / "local"
+            base = self.project / ".yak" / "extensions" / "skills"
         return base / name / "SKILL.md"
 
     def state_path(self, scope):
@@ -402,8 +402,8 @@ class UsageAndLifecycleTests(TempProject):
         outside = self.root / "outside-skill"
         outside.mkdir()
         (outside / "SKILL.md").write_text(skill_md("outside"), encoding="utf-8")
-        local = self.user / "extensions" / "skills" / "local"
-        local.mkdir(parents=True)
+        local = self.user / "extensions" / "skills"
+        local.mkdir(parents=True, exist_ok=True)
         self.make_symlink(outside, local / "linked")
         self.skills.curator_run("global")
         self.assertNotIn("linked", self.read_state("global")["skills"])

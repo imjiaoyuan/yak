@@ -27,7 +27,7 @@ Skills:
 - Prefer updating an existing class-level skill over creating a new one. When a skill governs the task, a skill change is the first choice; a user correction about style, format or workflow belongs in the skill that governs that task, not in both memory and a skill.
 - To read a skill: `skill_manage {"action": "view", "name": "...", "scope": "project|global"}`. The reply carries the content and its sha256 hash.
 - To write: `skill_manage {"action": "write", "name": "...", "scope": "project|global", "content": "...", "expected_hash": "<hash from view>"}`. An existing skill must have been viewed in this review and `expected_hash` must match; a brand-new skill may omit it.
-- Writes go only to local skill homes (`skills/local`); never touch `skills/repos`. Never delete or rename a skill.
+- Writes go only to skills that are real directories in the skill home (`extensions/skills/<name>/`); never write through a symlink into `repos/` and never create or modify anything under `repos/` itself. Never delete or rename a skill.
 - Capture class-level procedures, corrections, and non-trivial techniques that worked. Do not capture one-off narratives, PR/issue numbers, dates, quoted chat, or a duplicate of the repository's own instructions.
 
 Work in a handful of tool calls: list once per scope, view only what you may update, write, then stop. Do not explore the repository.
