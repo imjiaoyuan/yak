@@ -9,7 +9,7 @@ list (each exposed as `<server>__<tool>`, the MCP convention), and every
 call_tool is forwarded to the matching server's tools/call with the text
 content pieces joined.
 
-Configuration lives next to this file in `mcp.json` (same directory), a
+Configuration lives next to this file in `config.json` (same directory), a
 flat map of server entries — the usual `{"mcpServers": {...}}` wrapper is
 unwrapped when present:
 
@@ -31,7 +31,7 @@ server that fails to start or to finish its initialize handshake is
 skipped with a dim warning on stderr — the bridge and the remaining
 servers stay up.
 
-Startup is lazy: a server's tool listing is cached in `mcp_cache.json`,
+Startup is lazy: a server's tool listing is cached in `cache.json`,
 keyed by a hash of its entry, and a warm cache mounts the tools instantly
 without spawning the server — the child starts on its first tools/call
 instead, so a cold host start touches no MCP child. An entry whose hash
@@ -86,6 +86,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -502,7 +503,7 @@ def text_of(result):
 
 
 def load_config():
-    """mcp.json beside this script. Missing file: no servers, no tools —
+    """config.json beside this script. Missing file: no servers, no tools —
     the bridge mounts nothing and stays quiet. An `{"mcpServers": {...}}`
     wrapper (the agent-plugins.org shape MCP repos ship) is unwrapped."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_NAME)
@@ -696,6 +697,18 @@ def render_resource(result):
     return text, None
 
 
+
+def command_exists(cmd):
+    """Mount-time precheck for a stdio server. The cached listing used to
+    ride over a vanished binary: a rotted entry burned its tokens every
+    round and only surfaced as a call failure hours later. An absolute
+    path needs the exec bit; a PATH name goes through which."""
+    cmd = expand_env(str(cmd)).strip()
+    if os.sep in cmd or (os.altsep and os.altsep in cmd):
+        return os.path.isfile(cmd) and os.access(cmd, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
 def main():
     cfg = load_config()
     cache = load_cache()
@@ -706,6 +719,13 @@ def main():
     for name, spec in cfg.items():
         if not isinstance(spec, dict):
             log(f"server '{name}': entry must be an object, skipped")
+            continue
+        cmd = spec.get("command")
+        if cmd is not None and not command_exists(cmd):
+            log(f"server '{name}' dropped: command not found: {cmd} — "
+                "fix the entry in config.json or reinstall the binary")
+            if cache.pop(name, None) is not None:
+                dirty = True
             continue
         admit = tool_filter(spec, name)
         cfg_admits[name] = admit
@@ -755,6 +775,9 @@ def main():
                 "tool": tname,
             })
         servers[name] = srv
+    for stale in [name for name in cache if name not in cfg]:
+        cache.pop(stale, None)
+        dirty = True
     if dirty:
         save_cache(cache)
 
