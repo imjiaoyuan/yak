@@ -55,7 +55,11 @@ context — the tool result is exactly the string we return.
 *Budget.* A subagent takes minutes, so the initialize reply asks the host
 for a matching `tool_timeout`. The deadline is enforced here, and the host's
 kill is only the backstop: one call (a child, a batch or a chain) is bounded
-by `YAK_SUBAGENT_CALL_TIMEOUT`, each child by `YAK_SUBAGENT_TIMEOUT`. A kill
+by a shape-derived estimate — one child for a single, `MAX_PARALLEL` at a
+time for a batch, all of them sequentially for a chain — capped by the
+host's one-hour clamp (`YAK_SUBAGENT_CALL_TIMEOUT` narrows it further), and
+each child by `YAK_SUBAGENT_TIMEOUT`. An estimate past the host clamp warns
+on stderr before the wall ends the call, naming the split. A kill
 reaches the child's own process group, because a child yak's bash tool leaves
 `cargo`/`pytest` holding the stdout pipe this file reads.
 *Env.* `YAK_SUBAGENT_TIMEOUT` (per child, 1500s), `YAK_SUBAGENT_CALL_TIMEOUT`
@@ -338,6 +342,38 @@ def timeout_reason(budget):
         return ("timed out after %ds — this call ran out of budget, not the child "
                 "its own deadline (YAK_SUBAGENT_CALL_TIMEOUT)" % budget)
     return "timed out after %ds" % budget
+
+
+def shape_budget(mode, count):
+    """The wall clock one call can honestly need: a chain pays every child,
+    a batch pays ceil(count / MAX_PARALLEL) waves, a single pays one. The
+    60s slack covers the merges and the result assembly around the children."""
+    if mode == "chain":
+        need = count * CHILD_TIMEOUT
+    elif mode == "parallel":
+        need = -(-count // MAX_PARALLEL) * CHILD_TIMEOUT
+    else:
+        need = CHILD_TIMEOUT
+    return need + 60
+
+
+def set_call_budget(mode, count):
+    """Derive the call deadline from the call's shape instead of one fixed
+    number: a two-step chain died at the old fixed 3300s wall it never
+    should have shared with a single child. An explicit
+    YAK_SUBAGENT_CALL_TIMEOUT stays the ceiling; an estimate past the host's
+    clamp cannot be honored, so say so (stderr reaches the live tool log,
+    never the context) and run under the backstop."""
+    need = shape_budget(mode, count)
+    if os.environ.get("YAK_SUBAGENT_CALL_TIMEOUT"):
+        need = min(need, CALL_TIMEOUT)
+    cap = HOST_MAX_TIMEOUT - 30
+    if need > cap:
+        note("this %s of %d children needs ~%ds but the host caps one call at "
+             "%ds — split it into several calls or lower YAK_SUBAGENT_TIMEOUT"
+             % (mode, count, need, HOST_MAX_TIMEOUT))
+        need = cap
+    _CALL_DEADLINE[0] = time.time() + need
 
 
 # Children lead their own process group so a kill reaches what they spawned:
@@ -1419,6 +1455,7 @@ def handle(args, session_thread=None, tool_name="subagent"):
     for step in steps:
         if step["agent"] not in agents:
             return unknown(agents, step["agent"])
+    set_call_budget(mode, len(steps))
 
     if mode != "chain":
         return run_batch(binary, agents, steps, mode, depth, isolate,

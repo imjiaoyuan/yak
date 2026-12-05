@@ -137,8 +137,11 @@ def check(binary):
                 assert (project / ".yak/extensions/skills/local/project-summaries/SKILL.md").read_text(encoding="utf-8") == SKILL
                 parent_path = user / "threads" / (parent + ".jsonl")
                 assert len(parent_path.read_text(encoding="utf-8").splitlines()) == 1
-                assert entry["child_thread"] != parent
-                assert (user / "threads" / (entry["child_thread"] + ".jsonl")).is_file()
+                # bounded reviews run --no-session: no child thread, and the
+                # transcript is removed once the review ends
+                assert entry["child_thread"] is None
+                assert [p.name for p in (user / "threads").glob("*.jsonl")] == [parent + ".jsonl"]
+                assert not list((user / "tmp").glob("evolve-*"))
             finally:
                 proc.stdin.close()
                 try:
@@ -160,7 +163,7 @@ def check(binary):
     finally:
         server.shutdown()
         server.server_close()
-    print("evolve e2e passed (automatic review, restricted tools, project memory + skill, retained fork, next-session loading)")
+    print("evolve e2e passed (automatic review, restricted tools, bounded transcript, project memory + skill, next-session loading)")
 
 
 if __name__ == "__main__":

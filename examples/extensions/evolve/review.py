@@ -7,7 +7,11 @@ MAX_TASK_CHARS = 4_000
 MAX_FINAL_CHARS = 6_000
 MAX_REPORT_CHARS = 8_000
 
-PROMPT = """You are the background review pass for a completed yak session. The conversation above is a fork of the real one; the work is already finished. Do not continue the task, do not ask questions, and do not edit repository files.
+PROMPT_HEAD = """You are the background review pass for a completed yak session. The conversation above is a fork of the real one; the work is already finished. Do not continue the task, do not ask questions, and do not edit repository files."""
+
+WINDOW_HEAD = """You are the background review pass for a completed yak task. A transcript of the task's latest round — the user prompt, every tool call with its arguments, each tool result, and the final answer — is saved at:\n%s\nRead it with the read tool before deciding anything. The work is already finished. Do not continue the task, do not ask questions, and do not edit repository files."""
+
+PROMPT_BODY = """
 
 Use only the tools mounted here: `read`, `memory`, `skill_manage`. Decide whether anything from the most recent turn is worth keeping. Evidence is mandatory: save only a fact or procedure that a user message or tool result in this conversation actually demonstrates. Prefer leaving things out over guessing; never turn a one-off request into a standing preference.
 
@@ -26,10 +30,13 @@ Skills:
 - Writes go only to local skill homes (`skills/local`); never touch `skills/repos`. Never delete or rename a skill.
 - Capture class-level procedures, corrections, and non-trivial techniques that worked. Do not capture one-off narratives, PR/issue numbers, dates, quoted chat, or a duplicate of the repository's own instructions.
 
-Work in a handful of tool calls: list once per scope, view only what you may update, write, then stop. Do not explore the repository or re-read the transcript.
+Work in a handful of tool calls: list once per scope, view only what you may update, write, then stop. Do not explore the repository.
 
 If nothing meets this bar, reply exactly `Nothing to save.` and stop. Otherwise finish with a short report of what you saved or changed (one line per change). Do not paste the conversation back.
 """
+
+# The fork-mode prompt: the rules apply to the inherited conversation.
+PROMPT = PROMPT_HEAD + PROMPT_BODY
 
 SKILLS_UNAVAILABLE = (
     "\nThe skills extension is not mounted in this session. Do not write "
@@ -58,6 +65,20 @@ def build_prompt(task, final_text, focus=None, capabilities=None):
     if focus:
         parts.append("\nThe user asked this manual review to focus on:\n" + clip(focus, MAX_TASK_CHARS))
     parts.append("\nReview the most recent turn only; leave older turns alone unless they directly support a fact from it.")
+    return "\n".join(parts)
+
+
+def build_window_prompt(transcript_path, focus=None, capabilities=None):
+    """The whole user turn for a bounded review: the evidence is a transcript
+    file of the latest round, not an inherited conversation, so the child
+    never re-bills the session history it does not need."""
+    parts = [WINDOW_HEAD % transcript_path + PROMPT_BODY]
+    if capabilities and capabilities.get("skills") == "no":
+        parts.append(SKILLS_UNAVAILABLE)
+    if capabilities and capabilities.get("memory") == "no":
+        parts.append("\nThe memory tool is not mounted. Do not write memories; maintain skills only.\n")
+    if focus:
+        parts.append("\nThe user asked this manual review to focus on:\n" + clip(focus, MAX_TASK_CHARS))
     return "\n".join(parts)
 
 
