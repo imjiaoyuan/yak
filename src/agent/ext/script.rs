@@ -52,6 +52,14 @@ impl Tool for ScriptTool {
             }
             ResolvedProgram::Binary(path) => std::process::Command::new(path),
             ResolvedProgram::Source => std::process::Command::new(&self.spec.path),
+            ResolvedProgram::Explicit(tokens) => {
+                // the sidecar's command: program, fixed arguments, script
+                // path — the argv-mode argument lands behind it below
+                match super::manifest::explicit_launch(&tokens, &self.spec.path) {
+                    Ok(c) => c,
+                    Err(e) => return ToolOutput::err(e),
+                }
+            }
         };
         command
             .current_dir(cwd)
@@ -120,16 +128,24 @@ enum ResolvedProgram {
     Binary(PathBuf),
     /// the source file itself (shebang / exec bit / Windows association)
     Source,
+    /// the sidecar's explicit command: the program and its fixed arguments,
+    /// with the script path (and the argv-mode argument) appended at launch
+    /// — no interpreter lookup, no Rust compilation
+    Explicit(Vec<String>),
 }
 
 impl ScriptTool {
-    /// Decide how this script runs. A Rust source has no interpreter to
-    /// hand it to, so it goes through the compile cache instead; anything
-    /// else keeps the interpreter / direct-spawn behavior.
+    /// Decide how this script runs. The sidecar's explicit `command` (when
+    /// the manifest carries one) wins over everything; a Rust source has no
+    /// interpreter to hand it to, so it goes through the compile cache
+    /// instead; anything else keeps the interpreter / direct-spawn behavior.
     fn resolved_program(
         &self,
         log: &mut dyn FnMut(crate::agent::tools::ToolProgress),
     ) -> Result<ResolvedProgram, String> {
+        if let Some(tokens) = self.spec.manifest.as_ref().and_then(|m| m.command.as_ref()) {
+            return Ok(ResolvedProgram::Explicit(tokens.clone()));
+        }
         let is_rust = self.spec.interpreter.as_deref() == Some("rust")
             || self.spec.path.extension().is_some_and(|e| e == "rs");
         if !is_rust {

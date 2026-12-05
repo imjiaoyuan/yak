@@ -288,7 +288,9 @@ import sys
 print(len(sys.argv[1]))
 ```
 
-A tool with one declared argument gets it as a plain command-line argument: no JSON to parse.
+With `arg-mode: argv`, a tool with one declared argument gets it as a plain command-line argument: no JSON to parse.
+
+To use R, try the base-R tool in `examples/extensions/r_stats/`. Copy the whole directory into your extensions home: its `main.yak.json` selects `main.R` and launches it with `Rscript --vanilla`. The same explicit entry configuration works for Node or a pinned Python environment; see [choosing Python, Node or R](extensions.md#choosing-python-node-or-r) for launch rules and examples.
 
 ### A resident extension: a program that stays running
 
