@@ -24,11 +24,11 @@ def fake_server(caps, pages, reads):
         "    if method == 'initialize':\n"
         "        result = {'protocolVersion': '2025-06-18', 'capabilities': caps,\n"
         "                  'serverInfo': {'name': 'fake', 'version': '1'}}\n"
-        "    elif method == 'tools/list':\n"
-        "        result = {'tools': []}\n"
         "    elif method in pages:\n"
         "        cursor = (msg.get('params') or {}).get('cursor')\n"
         "        result = pages[method]['first' if cursor is None else 'next']\n"
+        "    elif method == 'tools/list':\n"
+        "        result = {'tools': []}\n"
         "    elif method == 'resources/read':\n"
         "        key = (msg.get('params') or {}).get('uri')\n"
         "        if key not in reads:\n"
@@ -61,7 +61,8 @@ class McpResourceTests(unittest.TestCase):
     def drive(self, frames):
         proc = subprocess.Popen([sys.executable, str(self.root / "mcp_bridge.py")],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True)
+                                stderr=subprocess.PIPE, text=True)
+        self.bridge_stderr = ""
         replies = []
         try:
             for frame in frames:
@@ -79,6 +80,9 @@ class McpResourceTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if proc.stderr is not None and not proc.stderr.closed:
+                self.bridge_stderr = proc.stderr.read()
+                proc.stderr.close()
         return replies
 
     def test_resources_mount_only_when_the_handshake_declares_them(self):
@@ -135,6 +139,27 @@ class McpResourceTests(unittest.TestCase):
         warm = self.drive([{"type": "initialize", "id": 1, "v": 1}])[0]
         self.assertEqual(sorted(t["name"] for t in warm["result"]["tools"]),
                          sorted(t["name"] for t in cold["result"]["tools"]))
+
+    def test_a_vanished_command_is_dropped_and_its_cache_purged(self):
+        # config rot: the warm listing used to mount over a vanished binary,
+        # burning its tokens every round until a call failed; the precheck
+        # drops the server at mount time and purges its cache entry
+        self.bridge(fake_server({}, {"tools/list": {"first": {"tools": [
+            {"name": "probe", "inputSchema": {"type": "object", "properties": {}}}]}}}, {}))
+        cold = self.drive([{"type": "initialize", "id": 1, "v": 1}])[0]
+        self.assertEqual([t["name"] for t in cold["result"]["tools"]], ["fake__probe"])
+        config = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+        config["dead"] = {"command": "/nonexistent/mcp-binary-xyz", "args": []}
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        cache = json.loads((self.root / "cache.json").read_text(encoding="utf-8"))
+        cache["dead"] = {"key": "stale", "tools": [{"name": "ghost", "inputSchema": {"type": "object"}}], "resources": False}
+        (self.root / "cache.json").write_text(json.dumps(cache), encoding="utf-8")
+        warm = self.drive([{"type": "initialize", "id": 1, "v": 1}])[0]
+        names = [t["name"] for t in warm["result"]["tools"]]
+        self.assertNotIn("dead__ghost", names)
+        self.assertIn("fake__probe", names)
+        cache = json.loads((self.root / "cache.json").read_text(encoding="utf-8"))
+        self.assertNotIn("dead", cache)
 
 
 if __name__ == "__main__":
