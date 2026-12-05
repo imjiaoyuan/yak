@@ -84,6 +84,30 @@ class Fixture(unittest.TestCase):
         self.env.pop("YAK_EVOLVE_REVIEW", None)
         self.env.pop("YAK_SUBAGENT_DEPTH", None)
         self.env.pop("YAK_EVOLVE_MIN_TOOL_CALLS", None)
+        self.env.pop("YAK_EVOLVE_WINDOW", None)
+        self.write_thread("parent-thread", [
+            {"id": "turn-000", "ts": "2026-01-01T00:00:00Z", "prompt": "earlier work",
+             "response": "done earlier", "messages": []},
+            {"id": "turn-001", "ts": "2026-01-01T00:01:00Z", "prompt": "do the thing",
+             "response": "tests passed", "messages": [
+                {"role": "user", "content": "do the thing"},
+                {"role": "assistant", "text": "running", "tool_calls": [
+                    {"id": "c1", "name": "bash", "arguments": {"command": "cargo test"}}]},
+                {"role": "tool_result", "name": "bash", "content": "ok 42"},
+                {"role": "assistant", "text": "tests passed", "tool_calls": []},
+             ]},
+            {"id": "turn-002", "ts": "2026-01-01T00:02:00Z", "prompt": "do it again",
+             "response": "again done", "messages": [
+                {"role": "user", "content": "do it again"},
+                {"role": "assistant", "text": "again done", "tool_calls": []},
+             ]},
+        ])
+
+    def write_thread(self, thread, turns):
+        path = self.user / "threads"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / (thread + ".jsonl")).write_text(
+            "\n".join(json.dumps(turn) for turn in turns) + "\n", encoding="utf-8")
 
     def context(self, thread="parent-thread", names=None, turn="turn-001"):
         return {"thread": thread, "turn": turn, "cwd": str(self.project), "model":"provider/model",
@@ -291,7 +315,12 @@ class ResidentTests(Fixture):
         calls = self.calls()
         argv = calls[0]["argv"]
         self.assertEqual(argv[argv.index("--tools") + 1], "read,memory,skill_manage")
-        self.assertIn("--fork", argv)
+        # bounded window is the default: a fresh child reading a transcript,
+        # not a fork re-billing the whole history
+        self.assertIn("--no-session", argv)
+        self.assertNotIn("--fork", argv)
+        self.assertNotIn("--session", argv)
+        self.assertIn("evolve-turn-001.md", argv[-1])
         self.assertEqual(calls[0]["marker"], "1")
         self.end()
         time.sleep(0.1)
@@ -299,6 +328,53 @@ class ResidentTests(Fixture):
         self.begin()  # a new task means a new review, same text or not
         self.end(self.context(turn="turn-002"))
         wait_for(lambda: len(self.calls()) == 2)
+        wait_for(lambda: self.entry("ok") and self.entry("ok")["last_key"] == "turn-002")
+        # the transcript is evidence for the review only: gone once it ends
+        self.assertFalse((self.user / "tmp" / "evolve-turn-002.md").exists())
+
+    def test_window_zero_restores_the_full_history_fork(self):
+        self.start(env_extra={"YAK_EVOLVE_WINDOW": "0"})
+        self.begin()
+        self.end()
+        wait_for(self.entry)
+        argv = self.calls()[0]["argv"]
+        self.assertIn("--fork", argv)
+        self.assertIn("--session", argv)
+        self.assertNotIn("--no-session", argv)
+
+    def test_a_missing_thread_fails_the_review_loudly(self):
+        (self.user / "threads" / "parent-thread.jsonl").unlink()
+        self.start()
+        self.begin()
+        self.end()
+        wait_for(lambda: self.entry("failed"))
+        self.assertIn("cannot read the persisted thread", self.entry("failed")["error"])
+
+    def test_the_transcript_picks_the_reviewed_round_and_bounds_its_size(self):
+        self.assertEqual(main.window_rounds(), 1)
+        turns = [json.loads(line) for line in
+                 (self.user / "threads" / "parent-thread.jsonl").read_text(encoding="utf-8").splitlines()]
+        transcript = main.render_transcript("do the thing", "tests passed", [turns[-2]], main.DEFAULT_WINDOW_CHARS)
+        self.assertIn("do the thing", transcript)
+        self.assertIn('tool call bash({"command": "cargo test"})', transcript)
+        self.assertIn("turn-001", transcript)
+        self.assertNotIn("turn-000", transcript)  # the reviewed round only
+        self.assertIn("Final answer", transcript)
+        tiny = main.render_transcript("t", "f", [
+            {"id": "cheap", "prompt": "small", "messages": []},
+            {"id": "huge", "prompt": "p" * 5000, "messages": []},
+            {"id": "huge2", "prompt": "q" * 5000, "messages": []},
+        ], 1000)
+        self.assertIn("transcript budget is spent", tiny)
+        self.assertIn("## Round cheap", tiny)
+        self.assertIn("## Round huge\n", tiny)
+        self.assertNotIn("huge2", tiny)
+        pictured = main.render_transcript("t", "f", [
+            {"id": "r", "prompt": "look", "messages": [
+                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "the chart"}]},
+            ]}], 2000)
+        self.assertIn("[image omitted]", pictured)
+        self.assertIn("the chart", pictured)
 
     def test_small_tasks_are_not_reviewed_by_default(self):
         self.start()

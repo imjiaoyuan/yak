@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import traceback
 import threading
 import time
 
@@ -150,7 +151,10 @@ class ChildReview:
             self.outcome = self._execute(started)
         except Exception as error:  # a crashed worker must not read as "never ran"
             self._kill()
-            self.outcome = review.ReviewResult("failed", error="the review worker crashed: %r" % (error,))
+            where = traceback.extract_tb(sys.exc_info()[2]).tolist()
+            origin = " at %s:%d in %s" % (where[-1].filename, where[-1].lineno, where[-1].name) if where else ""
+            self.outcome = review.ReviewResult(
+                "failed", error="the review worker crashed: %r%s" % (error, origin))
         try:
             self.on_done(self, self.outcome)
         finally:
