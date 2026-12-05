@@ -1,4 +1,4 @@
-use super::manifest::{discover_in, parse_tool_manifest};
+use super::manifest::{ExtManifest, discover_in, file_fingerprint_with, parse_tool_manifest};
 use super::*;
 
 #[test]
@@ -196,13 +196,20 @@ fn directory_extensions_use_directory_names_and_entry_sidecars() {
     let manifest = entry.manifest.as_ref().unwrap();
     assert_eq!(manifest.version.as_deref(), Some("2.0"));
     assert_eq!(manifest.env, Some(vec![]));
-    let before = file_fingerprint(&entry.path);
+    let before = file_fingerprint_with(&entry.path, entry.sidecar.as_deref());
+    assert_eq!(
+        entry.sidecar.as_deref(),
+        Some(plugin.join("main.yak.json").as_path())
+    );
     std::fs::write(
         plugin.join("main.yak.json"),
         r#"{"version":"2.0.1","env":[]}"#,
     )
     .unwrap();
-    assert_ne!(before, file_fingerprint(&entry.path));
+    assert_ne!(
+        before,
+        file_fingerprint_with(&entry.path, entry.sidecar.as_deref())
+    );
     assert!(
         discover_in(std::slice::from_ref(&dir), &["helper.v2".into()], 120)
             .unwrap()
@@ -756,6 +763,7 @@ pub(crate) fn connect_stub_ctx(path: &Path, context: Arc<Mutex<Value>>) -> Arc<E
         name: path.file_stem().unwrap().to_str().unwrap().to_string(),
         python: false,
         path: path.to_path_buf(),
+        sidecar: None,
         manifest: None,
     };
     let mut ext = connect_one(&entry, std::sync::Arc::clone(&context));
@@ -1790,4 +1798,491 @@ done
         "the reloaded resident carries the sidecar's version"
     );
     let _ = std::fs::remove_dir_all(&sidecar);
+}
+
+// Explicit sidecar launch configuration: `command` (program + fixed
+// arguments, entry path appended by the host, no shell) and the
+// directory-only `entry` selection. Unix-gated where a real `sh` child
+// runs; the validation and discovery shapes are platform-free.
+
+/// An sh body that records its argv, one per line, into the given file and
+/// then answers every protocol line with an empty tool list — the child
+/// behind the explicit-command resident launches.
+#[cfg(unix)]
+fn argv_recording_stub(argv_out: &Path) -> String {
+    format!(
+        r#"case $- in *e*) printf '%s\n' '-e';; esac > "{0}"
+printf '%s\n' "$0" "$@" >> "{0}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{{"id":%s,"result":{{"tools":[]}}}}\n' "$id"
+done
+"#,
+        argv_out.display()
+    )
+}
+
+#[cfg(unix)]
+fn recorded_argv(argv_out: &Path) -> Vec<String> {
+    std::fs::read_to_string(argv_out)
+        .expect("the stub recorded its argv")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn sidecar_command_and_entry_validate_strictly() {
+    let parse = |text: &str| ExtManifest::parse(text, Path::new("m.yak.json"));
+    let err = |text: &str, want: &str| {
+        let e = parse(text).unwrap_err();
+        assert!(e.contains(want), "{text} -> {e}");
+    };
+    err(r#"{"command": []}"#, "\"command\" must not be empty");
+    err(r#"{"command": ["sh", 3]}"#, "entries must be strings");
+    err(r#"{"command": "sh"}"#, "must be a list of strings");
+    err(r#"{"command": [""]}"#, "program must not be empty");
+    err(
+        r#"{"command": ["${YAK_VAR_DELIBERATELY_UNSET_FOR_TESTS}"]}"#,
+        "program must not be empty",
+    );
+    err(r#"{"entry": ""}"#, "\"entry\" must not be empty");
+    err(r#"{"entry": 7}"#, "\"entry\" must be a string");
+    err(r#"{"entry": "/abs/main.R"}"#, "must be relative");
+    err(r#"{"entry": "../out.R"}"#, "\"..\" components");
+    err(r#"{"entry": "a/../b.R"}"#, "\"..\" components");
+
+    // expansion reads the process environment without mutating it
+    let expanded = parse(r#"{"command": ["sh", "p=${PATH}"]}"#).unwrap();
+    assert_eq!(
+        expanded.command.as_deref(),
+        Some(
+            &[
+                "sh".to_string(),
+                format!("p={}", std::env::var("PATH").unwrap_or_default())
+            ][..]
+        )
+    );
+    let both = parse(r#"{"command": ["sh", "-e"], "entry": "main.R"}"#).unwrap();
+    assert_eq!(
+        both.command.as_deref(),
+        Some(&["sh".to_string(), "-e".to_string()][..])
+    );
+    assert_eq!(both.entry.as_deref(), Some("main.R"));
+}
+
+/// A plain non-executable file becomes a resident when its sidecar carries
+/// a `command`: the host launches it instead of requiring the exec bit.
+#[cfg(unix)]
+#[test]
+fn a_single_file_sidecar_command_launches_a_non_executable_resident() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-resident");
+    let argv = dir.join("argv");
+    std::fs::write(dir.join("greeter"), argv_recording_stub(&argv)).unwrap();
+    std::fs::write(
+        dir.join("greeter.yak.json"),
+        r#"{"command": ["sh"], "version": "1"}"#,
+    )
+    .unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    assert_eq!(found.resident.len(), 1);
+    let entry = &found.resident[0];
+    assert!(!entry.python);
+    assert_eq!(
+        entry.sidecar.as_deref(),
+        Some(dir.join("greeter.yak.json").as_path())
+    );
+    let ext = connect_one(entry, test_host_context());
+    assert!(
+        ext.is_alive(),
+        "{:?}",
+        crate::core::sync::lock(&ext.state).as_ref().err()
+    );
+    assert_eq!(
+        recorded_argv(&argv),
+        vec![dir.join("greeter").display().to_string()]
+    );
+    drop(ext);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The command overrides the `main.py` Python launcher, and its fixed
+/// arguments stay ahead of the appended entry path.
+#[cfg(unix)]
+#[test]
+fn sidecar_command_overrides_the_main_py_python_default() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-mainpy");
+    let plugin = dir.join("helper");
+    std::fs::create_dir(&plugin).unwrap();
+    let argv = dir.join("argv");
+    std::fs::write(plugin.join("main.py"), argv_recording_stub(&argv)).unwrap();
+    std::fs::write(plugin.join("main.yak.json"), r#"{"command": ["sh", "-e"]}"#).unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    let ext = connect_one(&found.resident[0], test_host_context());
+    assert!(
+        ext.is_alive(),
+        "{:?}",
+        crate::core::sync::lock(&ext.state).as_ref().err()
+    );
+    assert_eq!(
+        recorded_argv(&argv),
+        vec![
+            "-e".to_string(),
+            plugin.join("main.py").display().to_string()
+        ]
+    );
+    drop(ext);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The r_stats shape: `entry` selects `main.R`, the command launches it,
+/// and the sidecar stays `main.yak.json`.
+#[cfg(unix)]
+#[test]
+fn a_configured_entry_launches_its_script_via_the_sidecar_command() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-entry");
+    let plugin = dir.join("rstats");
+    std::fs::create_dir(&plugin).unwrap();
+    let argv = dir.join("argv");
+    std::fs::write(plugin.join("main.R"), argv_recording_stub(&argv)).unwrap();
+    std::fs::write(
+        plugin.join("main.yak.json"),
+        r#"{"entry": "main.R", "command": ["sh", "-e"]}"#,
+    )
+    .unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    assert!(found.script_tools.is_empty());
+    let entry = &found.resident[0];
+    assert_eq!(entry.name, "rstats");
+    assert!(!entry.python);
+    assert_eq!(entry.path, plugin.join("main.R"));
+    assert_eq!(
+        entry.sidecar.as_deref(),
+        Some(plugin.join("main.yak.json").as_path()),
+        "the configured entry keeps the directory sidecar"
+    );
+    let ext = connect_one(entry, test_host_context());
+    assert!(
+        ext.is_alive(),
+        "{:?}",
+        crate::core::sync::lock(&ext.state).as_ref().err()
+    );
+    assert_eq!(
+        recorded_argv(&argv),
+        vec![
+            "-e".to_string(),
+            plugin.join("main.R").display().to_string()
+        ]
+    );
+    drop(ext);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An explicitly selected `main.py` without a command keeps the default
+/// Python launcher (no exec bit required).
+#[test]
+fn a_configured_main_py_entry_keeps_the_python_default_without_a_command() {
+    let dir = crate::core::testutil::scratch_dir("ext-entry-mainpy");
+    let plugin = dir.join("helper");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(plugin.join("main.py"), "import sys\n").unwrap();
+    std::fs::write(plugin.join("main.yak.json"), r#"{"entry": "main.py"}"#).unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    let entry = &found.resident[0];
+    assert!(entry.python);
+    assert!(entry.manifest.as_ref().unwrap().command.is_none());
+    assert_eq!(entry.path, plugin.join("main.py"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An explicit `entry` is a contract: missing file, an entry with no
+/// launch (no command, no exec bit, no tool header) and an entry naming
+/// the sidecar itself all fail discovery loudly instead of falling back.
+#[test]
+fn a_configured_entry_that_cannot_launch_fails_discovery() {
+    let dir = crate::core::testutil::scratch_dir("ext-entry-bad");
+    let plugin = dir.join("helper");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(plugin.join("main.yak.json"), r#"{"entry": "main.R"}"#).unwrap();
+    std::fs::write(plugin.join("main.py"), "import sys\n").unwrap();
+    let e = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(
+        e.contains("main.R") && e.contains("missing or not a file"),
+        "{e}"
+    );
+
+    std::fs::write(plugin.join("main.R"), "x <- 1\n").unwrap();
+    let e = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(e.contains("has no launch"), "{e}");
+
+    std::fs::write(
+        plugin.join("main.yak.json"),
+        r#"{"entry": "main.yak.json"}"#,
+    )
+    .unwrap();
+    let e = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(e.contains("sidecar manifest"), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A configured entry carrying a `--- yak-tool:` header is a script tool:
+/// the header counts as a launch, no exec bit or command needed.
+#[test]
+fn a_configured_entry_with_a_tool_manifest_is_a_script_tool() {
+    let dir = crate::core::testutil::scratch_dir("ext-entry-tool");
+    let plugin = dir.join("helper");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("tool.py"),
+        "# --- yak-tool: dirstat\n# description: d\n",
+    )
+    .unwrap();
+    std::fs::write(plugin.join("main.yak.json"), r#"{"entry": "tool.py"}"#).unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    assert!(found.resident.is_empty());
+    assert_eq!(found.script_tools.len(), 1);
+    assert_eq!(found.script_tools[0].name, "dirstat");
+    assert_eq!(found.script_tools[0].path, plugin.join("tool.py"));
+    assert!(
+        found.script_tools[0].interpreter.is_none(),
+        "not main.py, so no implicit python interpreter"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `entry` is directory-only: a single-file sidecar declaring it fails
+/// discovery, executable file or not.
+#[test]
+fn a_single_file_sidecar_entry_is_rejected() {
+    let dir = crate::core::testutil::scratch_dir("ext-single-entry");
+    std::fs::write(dir.join("foo"), "echo hi\n").unwrap();
+    std::fs::write(dir.join("foo.yak.json"), r#"{"entry": "main.R"}"#).unwrap();
+    let e = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(e.contains("only valid for a directory"), "{e}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("foo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+        assert!(
+            e.contains("only valid for a directory"),
+            "executable too: {e}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A directory sidecar with a `command` but no `entry` keeps the default
+/// `main.py` resolution (the command overrides the Python launcher at
+/// spawn), and a sidecar-only directory without any main file stays inert.
+#[cfg(unix)]
+#[test]
+fn directory_sidecar_command_without_entry_keeps_the_default_entry() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-default");
+    let plugin = dir.join("helper");
+    std::fs::create_dir(&plugin).unwrap();
+    let argv = dir.join("argv");
+    std::fs::write(plugin.join("main.py"), argv_recording_stub(&argv)).unwrap();
+    std::fs::write(
+        plugin.join("main.yak.json"),
+        r#"{"command": ["sh"], "version": "1"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.join("sidecar_only")).unwrap();
+    std::fs::write(
+        dir.join("sidecar_only/main.yak.json"),
+        r#"{"command": ["sh"]}"#,
+    )
+    .unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    assert_eq!(
+        found.resident.len(),
+        1,
+        "the sidecar-only directory is not an extension"
+    );
+    let ext = connect_one(&found.resident[0], test_host_context());
+    assert!(
+        ext.is_alive(),
+        "{:?}",
+        crate::core::sync::lock(&ext.state).as_ref().err()
+    );
+    assert_eq!(
+        recorded_argv(&argv),
+        vec![plugin.join("main.py").display().to_string()]
+    );
+    drop(ext);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.rs` script tool launched by its sidecar command runs as that
+/// command — no rustc, no compile cache — with the script path behind the
+/// fixed arguments.
+#[cfg(unix)]
+#[test]
+fn a_command_script_tool_overrides_rust_compilation() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-rs");
+    let argv = dir.join("argv");
+    let src = format!(
+        "# --- yak-tool: rshout\n# description: shout\n# args: word (string) the word\ncase $- in *e*) printf '%s\\n' '-e';; esac > \"{0}\"\nprintf '%s\\n' \"$0\" \"$@\" >> \"{0}\"\necho ran-as-sh\n",
+        argv.display()
+    );
+    std::fs::write(dir.join("rshout.rs"), &src).unwrap();
+    std::fs::write(dir.join("rshout.yak.json"), r#"{"command": ["sh", "-e"]}"#).unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    let mut found = found;
+    let spec = found.script_tools.remove(0);
+    assert_eq!(
+        spec.manifest.as_ref().unwrap().command.as_deref(),
+        Some(&["sh".to_string(), "-e".to_string()][..])
+    );
+    let tool = ScriptTool {
+        spec,
+        description: String::new(),
+        exposed: "rshout".to_string(),
+    };
+    let mut lines = Vec::new();
+    let out = tool.execute(&json!({"word": "hi"}), &dir, &mut |p| {
+        if let crate::agent::tools::ToolProgress::Line(l) = p {
+            lines.push(l);
+        }
+    });
+    assert!(out.content.contains("ran-as-sh"), "{}", out.content);
+    assert!(
+        !lines.iter().any(|l| l.contains("compiling")),
+        "the command bypasses the compile cache: {lines:?}"
+    );
+    assert_eq!(
+        recorded_argv(&argv),
+        vec![
+            "-e".to_string(),
+            dir.join("rshout.rs").display().to_string()
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// argv mode: the declared tool argument lands behind the script path the
+/// command already carries — `printf '%s\n' <script-path> <arg>` prints
+/// exactly that.
+#[cfg(unix)]
+#[test]
+fn a_command_script_tool_appends_the_argv_argument_after_the_entry_path() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-argv");
+    std::fs::write(
+        dir.join("greeter"),
+        "# --- yak-tool: greet\n# description: g\n# args: name (string) who\n# arg-mode: argv\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("greeter.yak.json"),
+        r#"{"command": ["printf", "%s\\n"]}"#,
+    )
+    .unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    let mut found = found;
+    let tool = ScriptTool {
+        spec: found.script_tools.remove(0),
+        description: String::new(),
+        exposed: "greet".to_string(),
+    };
+    let out = tool.execute(&json!({"name": "world"}), &dir, &mut |_| {});
+    assert_eq!(
+        out.content,
+        format!("{}\nworld", dir.join("greeter").display()),
+        "the entry path first, the argv argument last"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/reload` over a configured entry compares against the directory's
+/// `main.yak.json`: unchanged keeps the running resident, a sidecar edit
+/// respawns it and carries the new version.
+#[cfg(unix)]
+#[test]
+fn reload_tracks_the_configured_entry_sidecar() {
+    let dir = crate::core::testutil::scratch_dir("ext-cmd-reload");
+    let plugin = dir.join("helper");
+    std::fs::create_dir(&plugin).unwrap();
+    let argv = dir.join("argv");
+    std::fs::write(plugin.join("main.R"), argv_recording_stub(&argv)).unwrap();
+    let sidecar = plugin.join("main.yak.json");
+    std::fs::write(
+        &sidecar,
+        r#"{"entry": "main.R", "command": ["sh"], "version": "1"}"#,
+    )
+    .unwrap();
+    let found = || discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    let mut host = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_one(&found().resident[0], test_host_context())],
+        script_tools: Vec::new(),
+    };
+    assert!(
+        host.exts[0].is_alive(),
+        "{:?}",
+        crate::core::sync::lock(&host.exts[0].state).as_ref().err()
+    );
+    let before = Arc::clone(&host.exts[0]);
+    host.reload_found(found());
+    assert!(
+        Arc::ptr_eq(&before, &host.exts[0]),
+        "an untouched configured entry keeps running"
+    );
+    std::fs::write(
+        &sidecar,
+        r#"{"entry": "main.R", "command": ["sh"], "version": "2"}"#,
+    )
+    .unwrap();
+    host.reload_found(found());
+    assert!(
+        !Arc::ptr_eq(&before, &host.exts[0]),
+        "a sidecar edit respawns the configured-entry resident"
+    );
+    assert_eq!(host.exts[0].version.as_deref(), Some("2"));
+    assert!(host.exts[0].is_alive());
+    drop(host);
+    drop(before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sidecar half of the fingerprint is content, not timestamps: the
+/// same-length `command` edit pinned to the same mtime (no sleep) must
+/// still count as a change.
+#[test]
+fn a_same_length_sidecar_edit_within_one_timestamp_tick_still_reloads() {
+    let dir = crate::core::testutil::scratch_dir("ext-fp-tick");
+    let plugin = dir.join("helper");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("main.py"), "import sys\n").unwrap();
+    let entry = plugin.join("main.py");
+    let sidecar = plugin.join("main.yak.json");
+    let v1 = r#"{"command": ["sh"], "version": "1"}"#;
+    let v2 = r#"{"command": ["sh"], "version": "2"}"#;
+    assert_eq!(v1.len(), v2.len(), "the edit must not move the length");
+    let pin = |p: &Path, t: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    };
+    std::fs::write(&sidecar, v1).unwrap();
+    let stamp = std::time::SystemTime::now();
+    pin(&entry, stamp);
+    pin(&sidecar, stamp);
+    let before = file_fingerprint_with(&entry, Some(&sidecar));
+    assert_eq!(
+        before,
+        file_fingerprint_with(&entry, Some(&sidecar)),
+        "untouched files keep their fingerprint"
+    );
+    std::fs::write(&sidecar, v2).unwrap();
+    pin(&sidecar, stamp);
+    assert_ne!(
+        before,
+        file_fingerprint_with(&entry, Some(&sidecar)),
+        "same length, same mtime: the content hash must decide"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

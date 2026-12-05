@@ -14,10 +14,12 @@
 //!
 //! Discovery is two homes, project overriding user by name: `~/.yak/extensions/`
 //! and the nearest `.yak/extensions/` walking up from the working directory.
-//! An entry is any executable file (shebang decides the language); config
-//! `extensions.disabled` skips one by name. Extension tools are Exec-tier —
-//! the approval matrix asks by default. stdout carries only the protocol;
-//! stderr is dimmed into a diagnostics tail.
+//! An entry is any executable file (shebang decides the language) or any file
+//! its sidecar's explicit `command` launches (`<stem>.yak.json`; a directory
+//! extension's `main.yak.json`, which may also select the entry file with
+//! `entry`); config `extensions.disabled` skips one by name. Extension tools
+//! are Exec-tier — the approval matrix asks by default. stdout carries only
+//! the protocol; stderr is dimmed into a diagnostics tail.
 //!
 //! This file is the host itself — connection state, request dispatch and the
 //! tool wrappers. `manifest.rs` parses the `# --- yak-tool:` headers (and the
@@ -180,6 +182,10 @@ pub struct Ext {
     /// the discovered file; `None` for a placeholder that never connected
     path: Option<PathBuf>,
     python: bool,
+    /// the sidecar's explicit launch command; `Some` = the extension is
+    /// launched as program + fixed arguments + entry path, overriding the
+    /// Python default and direct spawn
+    command: Option<Vec<String>>,
     /// the sidecar manifest's declared version, shown by the listings
     pub version: Option<String>,
     /// the sidecar's environment whitelist; `Some` narrows every spawn of
@@ -866,7 +872,7 @@ impl Extensions {
         let mut kept: Vec<Arc<Ext>> = Vec::new();
         let mut fresh: Vec<&ResidentFile> = Vec::new();
         for entry in &found.resident {
-            let fp = file_fingerprint(&entry.path);
+            let fp = file_fingerprint_with(&entry.path, entry.sidecar.as_deref());
             match self
                 .exts
                 .iter()
@@ -1220,6 +1226,7 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         target: String::new(),
         path: None,
         python: false,
+        command: None,
         version: None,
         env: None,
         fingerprint: (0, 0, 0, 0),
@@ -1238,9 +1245,10 @@ fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         target: path.display().to_string(),
         path: Some(path.to_path_buf()),
         python: entry.python,
+        command: entry.manifest.as_ref().and_then(|m| m.command.clone()),
         version: entry.manifest.as_ref().and_then(|m| m.version.clone()),
         env: entry.manifest.as_ref().and_then(|m| m.env.clone()),
-        fingerprint: file_fingerprint(path),
+        fingerprint: file_fingerprint_with(path, entry.sidecar.as_deref()),
         state: Mutex::new(Err("connecting".to_string())),
         tail: Arc::new(Mutex::new(VecDeque::new())),
         conn: Mutex::new(None),
@@ -1328,12 +1336,16 @@ impl Ext {
 
     fn spawn_conn(&self, path: &Path) -> Result<Conn, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-        let mut command = if self.python {
-            let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
-            command.arg("-u").arg(path);
-            command
-        } else {
-            Command::new(path)
+        let mut command = match &self.command {
+            // the sidecar's explicit command: program, fixed arguments, then
+            // the entry path (see `explicit_launch`)
+            Some(tokens) => explicit_launch(tokens, path)?,
+            None if self.python => {
+                let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+                command.arg("-u").arg(path);
+                command
+            }
+            None => Command::new(path),
         };
         // the sidecar's environment declaration, before anything else adds
         // its own variables (YAK_BIN below must survive the narrowing)
@@ -1560,7 +1572,7 @@ mod proto;
 mod roots;
 mod script;
 
-use manifest::{Discovered, apply_env_filter, file_fingerprint};
+use manifest::{Discovered, apply_env_filter, explicit_launch, file_fingerprint_with};
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
 pub use roots::discover_dirs;
 

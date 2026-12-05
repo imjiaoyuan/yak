@@ -19,6 +19,7 @@ Every runnable example in [`examples/extensions/`](../examples/extensions/), one
 | `status` | resident | `/status` command rendering the live session context supplied to `run_command` |
 | `webfetch` | resident | the page fetcher; the one way off the machine; exec-tier. On a deepseek-model session a failed or JS-hollow direct GET retries via DeepSeek's Fetch API (server-rendered Markdown, `markdown: true` forces it; key from `DEEPSEEK_API_KEY` or the deepseek provider in config.json) |
 | `template.py` / `template.rs` / `template.js` | templates | starter templates in the three languages; `template.js` runs as-is under node >= 23.6 (native type stripping), bun and deno work too; `template.rs` is compiled by the host with rustc, content-hash cached |
+| `r_stats/` | script tool, R | base-R numeric summary; `main.yak.json` selects `main.R` and launches `Rscript --vanilla`, no R packages required |
 | `bioinformatics/` | resident, Python | native search-and-call access to 74 bioinformatics providers (357 capabilities), paginated discovery and provider constraints; no MCP backend; [installation, dependencies and constraints](../examples/extensions/bioinformatics/README.md) |
 | `mcp_bridge.py` | resident | mounts an MCP server (stdio or streamable HTTP) as one `<server>__<tool>` per MCP tool; config in `mcp_bridge/config.json`; a server declaring the `resources` capability also mounts `<server>__resources` + `<server>__resource`; `defer: true` mounts `<server>__search` + `<server>__call` instead of the server's whole list — the model searches the cached tools/list by name/purpose and calls through the bridge |
 | `subagent.py` | resident | runs another `yak` in its own context window against an agent definition from `~/.yak/extensions/subagent/agents/` or `.yak/agents/`; `fork: true` runs the child on a forked branch of this conversation instead (`--session <id> --fork`, the parent thread id taken from the call frame's `context`) |
@@ -51,7 +52,7 @@ Every runnable example in [`examples/extensions/`](../examples/extensions/), one
 | `.yak/extensions/` (nearest walking up from cwd) | project copy, wins by name |
 | `~/.yak/extensions/` | user-global |
 
-Each home supports single-file extensions and directory extensions. A directory `<name>/` has one entry: `main.py` (run with Python, no executable bit required), executable `main`, or `main.exe` on Windows, in that priority order. Its identity is the complete directory name; directory entries win over same-name files within one home. Discovery never recursively executes helper files. Optional directory manifests live at `<name>/main.yak.json`. Configuration, caches and user content can live alongside the entry without becoming extensions. Project extensions take precedence over user extensions. An absent home is ignored; an unreadable home or invalid manifest fails discovery with its path. A file is either a **script tool** (it carries a manifest header, see below) or a **resident extension** (anything else, but it must be executable: the exec bit on unix, one of `.exe`/`.bat`/`.cmd`/`.ps1` on Windows). Config keys:
+Each home supports single-file extensions and directory extensions. A directory `<name>/` has one entry: `main.yak.json` can select it with `entry`; otherwise discovery uses `main.py` (run with Python, no executable bit required), executable `main`, or `main.exe` on Windows, in that priority order. Its identity is the complete directory name; directory entries win over same-name files within one home. Discovery never recursively executes helper files. Optional directory manifests live at `<name>/main.yak.json`. Configuration, caches and user content can live alongside the entry without becoming extensions. Project extensions take precedence over user extensions. An absent home is ignored; an unreadable home or invalid manifest fails discovery with its path. A file is either a **script tool** (it carries a manifest header, see below) or a **resident extension** (anything else, with either a sidecar `command` or an executable entry: the exec bit on unix, one of `.exe`/`.bat`/`.cmd`/`.ps1` on Windows). Config keys:
 
 ```json
 {
@@ -72,7 +73,7 @@ Updating the yak binary does not rewrite user-installed plugin scripts or move u
 
 ### The sidecar manifest: `<stem>.yak.json`
 
-An extension file may declare its identity and its environment in an optional sidecar, `<stem>.yak.json` beside it (for both residents and script tools):
+An extension file may declare its identity, environment and launch command in an optional sidecar, `<stem>.yak.json` beside it (for both residents and script tools). Directory extensions always use `main.yak.json`, including when `entry` selects a different filename:
 
 ```json
 {
@@ -83,9 +84,36 @@ An extension file may declare its identity and its environment in an optional si
 
 - `version` is informational: `/status` and the banner show the plugin as `stem@version`.
 - `env` narrows every spawn of the extension to a small baseline (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`) plus the variables matching the patterns (`*` wildcard, exact otherwise). Absent — or no sidecar at all — inherits the full environment, as always. Declare only what the extension genuinely reads: a whitelist is a trust statement, and a sidecar without the extension file itself stays inert.
+- `command` is an optional nonempty array of strings: program first, then fixed arguments. The host appends the entry file path, then the tool argument in `arg-mode: argv`. This overrides the script header's `interpreter`, the default Python launcher and automatic Rust compilation. Tokens support `${ENV_VAR}` expansion. No shell parses them: paths with spaces stay one token, and shell operators have no special meaning. A bare program name resolves through the inherited `PATH`; use an absolute program path to pin a runtime. Relative program paths resolve from the agent's working directory, not the plugin directory.
+- `entry` is directory-only: a nonempty relative file path inside the extension directory, without `..` components. The selected file must exist. It can be non-executable when `command` is provided or when it is a manifest script tool; otherwise normal executable requirements apply. For an explicitly selected `main.py`, the existing Python default still applies. Single-file sidecars cannot declare `entry`.
 - Unknown keys are ignored; a malformed sidecar fails discovery loudly (it declares a security boundary — half-applying one is worse than refusing the plugin). The sidecar file is never scanned as an extension and does not claim the stem.
 
 `/reload` re-discovers and respawns everything, incrementally: a resident whose file and sidecar still carry the same fingerprint keeps running untouched (its child process, tool state and live progress survive the reload) — only new, changed and removed files are spawned and shut down. A broken or slow extension degrades alone: it warns dimly and mounts nothing; `/status` shows the failure reason. Extension stderr is kept in a 20-line diagnostics tail: stray stdout that is not valid protocol lands there too.
+
+### Choosing Python, Node or R
+
+For a directory extension, select any language explicitly in `main.yak.json`:
+
+```json
+{
+  "entry": "main.R",
+  "command": ["Rscript", "--vanilla"]
+}
+```
+
+This launches `Rscript --vanilla <entry-path>`. For Node use `"entry": "main.js"` and `"command": ["node"]`; for a specific Python environment use `"entry": "main.py"` and `"command": ["/absolute/path/to/.venv/bin/python", "-u"]`. A single-file `stats.R` can instead have a `stats.yak.json` containing only `"command": ["Rscript", "--vanilla"]`.
+
+Without an explicit command, directory `main.py` uses `python3 -u` on Unix and `python -u` on Windows. Other executable entries run directly (on Unix the shebang chooses their interpreter); script tools can declare `interpreter` as below. yak does not activate `.venv`, inspect `.python-version` or `.nvmrc`, install runtimes, or choose a different interpreter after a launch failure. Activate your environment before starting yak, use a version manager already on `PATH`, or pin an absolute interpreter path in `command`. Missing runtimes surface as extension/tool errors.
+
+To try the base-R example, copy the complete directory (including its manifest), then restart or `/reload`:
+
+```sh
+mkdir -p ~/.yak/extensions
+cp -R examples/extensions/r_stats ~/.yak/extensions/
+Rscript --vanilla ~/.yak/extensions/r_stats/main.R '1,2,3,4'
+```
+
+The script prints count, mean, median, minimum and maximum; it rejects empty or non-finite inputs. As a yak tool it exposes `r_stats` with a `values` string argument. No R packages are needed. An R resident extension uses the same entry configuration, but implements the [resident protocol](#resident-extensions); JSON handling typically uses `jsonlite`, protocol replies must be flushed, and stdout is reserved for protocol messages.
 
 ## Script tools
 
