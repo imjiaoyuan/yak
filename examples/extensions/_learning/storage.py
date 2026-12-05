@@ -293,8 +293,10 @@ def locked(path, timeout=LOCK_TIMEOUT):
             f"cannot open lock {lock_path}: {error}", code="LEARNING_LOCK"
         ) from None
     try:
-        if os.name == "nt" and os.fstat(fd).st_size == 0:
-            os.write(fd, b"\0")
+        # Byte 0 is locked on every platform. The file stays empty: a Windows
+        # lock may cover bytes past EOF, and seeding a placeholder byte raced
+        # another holder's lock on that byte (EACCES), so the first claimant
+        # could crash instead of locking.
         deadline = time.monotonic() + timeout
         while not _try_lock(fd):
             if time.monotonic() >= deadline:
