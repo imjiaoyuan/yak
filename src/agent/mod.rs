@@ -5,6 +5,7 @@
 pub mod approval;
 pub mod blacklist;
 pub mod compact;
+pub mod context;
 pub mod ext;
 pub mod names;
 pub mod repl;
@@ -140,6 +141,8 @@ pub struct AgentOutcome {
     /// final assistant text ("" if the run ended mid-tools)
     pub final_text: String,
     pub usage: Option<Usage>,
+    /// The last valid provider sample and the history prefix it covers.
+    pub context_marker: Option<(usize, Usage)>,
     /// the user interrupted the run (ctrl-c); partial history is kept
     pub interrupted: bool,
 }
@@ -643,6 +646,7 @@ pub fn run_agent(
         history,
         final_text,
         usage: last_usage,
+        context_marker: usage_marker,
         interrupted,
     })
 }

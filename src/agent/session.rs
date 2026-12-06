@@ -91,6 +91,8 @@ pub struct Session {
     /// totals cannot show (a compaction or prefix change makes one round a
     /// full miss while the session average stays high)
     pub last_usage: Option<crate::core::http::Usage>,
+    /// Occupancy calibration, independent of the last round's billing report.
+    pub context_marker: Option<(usize, crate::core::http::Usage)>,
     /// `--json`: write the task as a line-delimited JSON event stream instead
     /// of driving the terminal UI (one-shot mode only)
     pub json: bool,
@@ -127,6 +129,7 @@ impl Session {
         );
         if crate::agent::compact::should_compact(estimate, trigger) {
             crate::agent::compact::prune_tool_results(&mut self.seed);
+            self.context_marker = None;
         }
     }
 
@@ -149,19 +152,34 @@ impl Session {
         self.last_turn = None;
         self.usage = crate::core::http::Usage::default();
         self.last_usage = None;
+        self.context_marker = None;
         self.refresh_extension_context();
     }
 
-    /// The live session context resident extensions see on every `call_tool`
-    /// frame (and `run_command` command): thread id (null until the first
-    /// round persists — a tool that needs the transcript says so, never
-    /// guesses), cwd, model, context estimate, usage. One shape for both
-    /// frame kinds.
-    pub fn context_json(&self) -> serde_json::Value {
-        let used = crate::agent::compact::estimate_tokens(
+    /// One occupancy projection for terminal extensions and RPC clients.
+    pub fn context_stats(&self) -> crate::agent::context::ContextStats {
+        let tools: Vec<_> = self
+            .tools
+            .iter()
+            .map(|tool| crate::providers::ToolDef {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters(),
+            })
+            .collect();
+        crate::agent::context::measure(
+            self.system.as_deref(),
+            &tools,
             &self.seed,
-            self.last_usage.map(|usage| (self.seed.len(), usage)),
-        );
+            self.context_marker,
+            self.model.as_ref().and_then(|m| m.context_window),
+            &self.compact,
+        )
+    }
+
+    /// The task-boundary session snapshot supplied to resident extensions.
+    pub fn context_json(&self) -> serde_json::Value {
+        let context = self.context_stats();
         serde_json::json!({
             "thread": self.conversation_id.as_deref(),
             "turn": self.last_turn.as_deref(),
@@ -169,7 +187,8 @@ impl Session {
             "cwd": self.cwd,
             "model": self.model.as_ref().map(|model| model.model_id.clone()),
             "qualified_model": self.model.as_ref().map(|model| model.qualified_id()),
-            "context_tokens": used,
+            "context_tokens": context.tokens,
+            "context": context,
             "messages": self.seed.len(),
             "usage": {
                 "input": self.usage.input,
@@ -214,6 +233,7 @@ impl Session {
         self.conversation_id = Some(cid.to_string());
         self.branch_parent = None;
         self.last_usage = None;
+        self.context_marker = None;
         Ok(())
     }
 
@@ -233,6 +253,7 @@ impl Session {
         let mut tools = crate::agent::tools::builtin_tools();
         self.extensions.mount_tools(&mut tools);
         self.tools = tools;
+        self.context_marker = None;
     }
 
     /// Run one task against the accumulated history. Attachments ride the
@@ -612,6 +633,7 @@ impl Session {
             }
             _ => {}
         };
+        self.context_marker = None;
         let result = crate::agent::compact_manual(
             model,
             &mut self.seed,
@@ -622,7 +644,7 @@ impl Session {
         );
         view.borrow_mut().abort();
         crate::core::http::clear_interrupt();
-        result.map(|removed| {
+        let result = result.map(|removed| {
             // the folded conversation is one round: the summary message plus
             // the kept tail, exactly the slice a resume rebuilds from
             persist_round(
@@ -641,7 +663,9 @@ impl Session {
                 "{}compacted — {} messages folded into a summary{}",
                 p.dim, removed, p.reset
             );
-        })
+        });
+        self.refresh_extension_context();
+        result
     }
 
     /// `--json`: the same task, with a line-delimited JSON event stream as
@@ -867,6 +891,7 @@ impl Session {
         self.last_usage = last_usage;
         match result {
             Ok(mut outcome) => {
+                self.context_marker = outcome.context_marker;
                 self.seed = std::mem::take(&mut outcome.history);
                 self.refresh_extension_context();
                 Ok(outcome)
@@ -883,6 +908,7 @@ impl Session {
                     &round_reasoning.borrow(),
                     round_started.get(),
                 );
+                self.context_marker = None;
                 self.seed = failure.history;
                 // the restored history makes this context the accurate one
                 // for the next `call_tool` frame (a fresh thread id included)
@@ -1586,6 +1612,7 @@ mod tests {
             conversation_id: None,
             cache_key: "cache-test".to_string(),
             seed,
+            context_marker: None,
             branch_parent: None,
             thinking: None,
             extensions: test_extensions().clone(),
@@ -1599,11 +1626,66 @@ mod tests {
     }
 
     #[test]
+    fn occupancy_does_not_reuse_an_unrelated_billing_report() {
+        let mut session = tight_session(vec![Msg::user("hello")]);
+        session.system = Some("system instructions".into());
+        session.last_usage = Some(crate::core::http::Usage {
+            input: 999_999,
+            ..Default::default()
+        });
+        let stats = session.context_json();
+        assert_eq!(stats["context"]["source"], "estimated");
+        assert_eq!(stats["context_tokens"], stats["context"]["tokens"]);
+        assert!(stats["context_tokens"].as_u64().unwrap() < 1000);
+        assert_eq!(stats["context"]["window"], 40_000);
+        assert_eq!(stats["context"]["compact_at"], 4_000);
+    }
+
+    #[test]
+    fn rebuilding_tools_invalidates_occupancy_but_preserves_last_usage() {
+        let mut session = tight_session(vec![Msg::user("hello")]);
+        let usage = crate::core::http::Usage {
+            input: 1000,
+            output: 20,
+            ..Default::default()
+        };
+        session.last_usage = Some(usage);
+        session.context_marker = Some((1, usage));
+        assert_eq!(session.context_stats().source, "provider_calibrated");
+        session.rebuild_tools();
+        assert_eq!(session.context_stats().source, "estimated");
+        assert_eq!(session.last_usage, Some(usage));
+    }
+
+    #[test]
+    fn clearing_a_session_discards_occupancy_calibration() {
+        let mut session = tight_session(vec![Msg::user("hello")]);
+        session.context_marker = Some((
+            1,
+            crate::core::http::Usage {
+                input: 1000,
+                ..Default::default()
+            },
+        ));
+        session.clear();
+        assert!(session.context_marker.is_none());
+        assert_eq!(session.context_stats().source, "estimated");
+        assert_eq!(session.context_stats().tokens, 0);
+    }
+
+    #[test]
     fn restoring_a_thread_replaces_branch_state_and_clears_last_usage() {
         let mut session = tight_session(vec![Msg::user("previous")]);
         session.conversation_id = Some("old".into());
         session.system = Some("old system".into());
         session.branch_parent = Some("old branch".into());
+        session.context_marker = Some((
+            1,
+            crate::core::http::Usage {
+                input: 999,
+                ..Default::default()
+            },
+        ));
         session.last_usage = Some(crate::core::http::Usage {
             input: 999,
             ..Default::default()
@@ -1623,6 +1705,8 @@ mod tests {
         assert_eq!(session.usage.cached, 8);
         assert!(session.branch_parent.is_none());
         assert!(session.last_usage.is_none());
+        assert!(session.context_marker.is_none());
+        assert_eq!(session.context_stats().source, "estimated");
     }
 
     #[test]
@@ -1864,6 +1948,7 @@ mod tests {
             store: Some(store),
             approval: crate::agent::approval::ApprovalConfig::default(),
             conversation_id: None,
+            context_marker: None,
             cache_key: "round-persist".to_string(),
             seed: Vec::new(),
             branch_parent: None,
@@ -1987,6 +2072,7 @@ done
             store: Some(threads::Store::open_path(&dir).unwrap()),
             approval: crate::agent::approval::ApprovalConfig::default(),
             conversation_id: None,
+            context_marker: None,
             cache_key: "round-context".to_string(),
             seed: Vec::new(),
             branch_parent: None,
@@ -2332,6 +2418,7 @@ done
             unattended_allow: false,
             persist_error: None,
             last_turn: None,
+            context_marker: None,
         };
         let history = vec![
             Msg::user("write the docs"),
@@ -2409,6 +2496,7 @@ done
             unattended_allow: false,
             persist_error: None,
             last_turn: None,
+            context_marker: None,
         };
         // a store whose directory vanishes after opening: append_turn cannot
         // create the thread file (ENOENT), which is exactly the shape of a

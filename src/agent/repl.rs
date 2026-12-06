@@ -597,6 +597,7 @@ fn tree_jump(session: &mut Session) -> Result<(), String> {
     // continuation
     let rebuilt = crate::agent::session::rebuild_chain(&turns, &landed)?;
     session.seed = rebuilt.messages;
+    session.context_marker = None;
     session.usage = rebuilt.usage;
     session.branch_parent = Some(turns[picked].id.clone());
     session.refresh_extension_context();
@@ -1196,9 +1197,14 @@ fn repl_command(
                                     Some(b) => format!("{b}\n\n{system}"),
                                     None => system.to_string(),
                                 });
+                                session.context_marker = None;
                             }
                             run_task_logged(session, task, &mut Vec::new(), false);
-                            session.system = base;
+                            if session.system != base {
+                                session.system = base;
+                                session.context_marker = None;
+                                session.refresh_extension_context();
+                            }
                         } else {
                             for line in command_reply_text(&reply).lines() {
                                 eprintln!(
