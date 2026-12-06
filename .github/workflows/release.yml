@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # the body is handwritten and published afterwards with `gh release
-      # edit` (AGENTS.md): the release is created bare so the matrix can
+      # edit` (docs/development.md): the release is created bare so the matrix can
       # upload its assets, never with notes derived from the commits
       - uses: taiki-e/create-gh-release-action@v1
 

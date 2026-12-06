@@ -1,0 +1,78 @@
+# Development
+
+Build, test and release procedures for contributors. Read [AGENTS.md](../AGENTS.md) for mandatory coding/test rules, [architecture](architecture.md) before changing a subsystem, and the [user manual](usage.md) for runtime behavior. This guide is read on demand, not injected into every agent request.
+
+## Build and test
+
+The command checklist lives in [AGENTS.md](../AGENTS.md#commands-and-test-discipline). `cargo test` runs inline `#[cfg(test)]` modules and `tests/readme_help.rs`; `cargo test <name>` selects a behavior by name. The release profile uses thin LTO, stripping and `codegen-units=1`.
+
+### Hermetic smoke tests
+
+Relocate all user state with `YAK_USER_PATH` so a smoke test cannot use real credentials or modify real conversations:
+
+```bash
+YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
+```
+
+That directory needs a test configuration pointing at a local mock. For a full-path test, use Python's `http.server` on `127.0.0.1` with OpenAI-style SSE, or Anthropic's `event:`-framed SSE for `/v1/messages`, and write the corresponding `config.json` under the isolated user path. Start server and client in the same script: backgrounded servers do not survive between tool calls. Pass `< /dev/null` unless piped stdin is deliberately part of the prompt; the CLI consumes it as prompt text.
+
+The working harness builds its own mock server and temporary configuration. Against a fresh debug build:
+
+```bash
+cargo build
+python .github/ci_e2e.py target/debug/yak
+```
+
+Use a fresh temporary state directory for ad-hoc tests rather than sharing an old `/tmp/x` between unrelated runs. The [environment reference](usage.md#environment-variables) lists the remaining overrides; model HTTP traffic also honors proxy variables, so keep test endpoints local.
+
+### CI and platform coverage
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. Its main matrix runs on Ubuntu, macOS and Windows: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests. A separate Ubuntu job checks the bioinformatics extension with Python 3.10; the matrix uses Python 3.12.
+
+The Python scripts below are CI-local harnesses, not shipped runtime code. Pass the newly built binary as their argument (`target/debug/yak` locally; `target/release/yak`, with `.exe` on Windows, in CI).
+
+| Harness under `.github/` | Coverage |
+|---|---|
+| `ci_e2e.py` | full CLI paths, extensions, RPC and local provider mocks |
+| `ci_repl.py` | PTY interaction: multiline keys, kitty CSI-u folding, `!` completion, ctrl+g editor round-trip, and `/tree` branching with real file writes and `workspace_checkpoint.py` restore |
+| `provider_e2e.py` | native Responses and Gemini against local mocks |
+| `wf_e2e.py` | `workflow.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle |
+| `bioinformatics_e2e.py` | bioinformatics extension through the host |
+| `evolve_e2e.py` | automatic learning through the host |
+
+`ci_repl.py` and `wf_e2e.py` use PTYs and skip themselves on Windows. Run them on Unix when changing terminal or workflow behavior; a passing Windows run does not exercise those paths. Other extension behavior and layout checks are listed in the workflow alongside these smoke tests.
+
+## Releases
+
+The remote is `github.com/imjiaoyuan/yak`, with `main` as the release branch. Tagged `v*` releases trigger [`.github/workflows/release.yml`](../.github/workflows/release.yml). The workflow creates a bare release for matrix uploads; it does not generate the release body.
+
+### Assets and installers
+
+The release matrix builds six targets:
+
+| Target | Archive |
+|---|---|
+| `aarch64-apple-darwin` | `.tar.gz` |
+| `x86_64-apple-darwin` | `.tar.gz` |
+| `x86_64-pc-windows-msvc` | `.zip` |
+| `x86_64-unknown-linux-gnu` | `.tar.gz` |
+| `x86_64-unknown-linux-musl` | `.tar.gz` |
+| `aarch64-unknown-linux-musl` | `.tar.gz` |
+
+Keep repo-root `install.sh` and `install.ps1` in sync with asset names: `yak-<target>.tar.gz` on Unix and `yak-<target>.zip` on Windows, each accompanied by a `.sha256` checksum. Installation, version comparisons, user-level destinations and the `YAK_FORCE`, `YAK_VERSION`, `YAK_REPO`, `YAK_INSTALL_DIR` and `YAK_GH_PROXY` overrides are documented in [README's Install section](../README.md#install); update that home when their user-facing behavior changes.
+
+For installer maintenance, proxy mode switches latest-tag discovery from the releases redirect to the GitHub API because prefix-style proxies pass the API through. All GitHub traffic must use the selected proxy prefix, not only the final binary download. The Pages site at `https://jiaoyuan.org/yak/` serves only the two installer scripts from the `main` root, never binaries.
+
+### Release notes
+
+The releases page is the changelog; do not add a CHANGELOG file. Write the body by hand in the voice of releases before v0.5.10:
+
+1. `## Bug Fixes`
+2. `## Improvements`
+3. `## Install`, with the standard Bash line, PowerShell line and updater sentence from [README](../README.md#install).
+
+Use one user-facing sentence per change, not commit subjects or a generated commit list. Publish the prepared body with:
+
+```bash
+gh release edit <tag> --notes-file <file>
+```
