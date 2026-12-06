@@ -27,11 +27,12 @@ cargo test
 cargo test <name>
 cargo fmt
 cargo clippy --all-targets
+YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
 ```
 
 - One behavior per test, under a descriptive name (`boundaries_clamp_to_char_edges`, not `test_foo`).
 - Scratch trees come from `core/testutil`: `scratch_dir` creates an empty directory; `scratch_path` returns an absent path. Never hand-roll `env::temp_dir().join(...)` or key names on `process::id()`; parallel test threads share a PID.
-- Smoke tests must set `YAK_USER_PATH` to an isolated directory. Never let a test touch real user state. Run server and client in one script and pass `< /dev/null` when stdin is not the prompt; see [local mocks and CI](docs/development.md#hermetic-smoke-tests).
+- Smoke tests must set `YAK_USER_PATH` to an isolated directory configured for a local mock before running a task. Never let a test touch real user state. Run server and client in one script and pass `< /dev/null` when stdin is not the prompt; see [local mocks and CI](docs/development.md#hermetic-smoke-tests).
 - `README.md` embeds every command's full `-h` output. Flag/help changes must refresh its matching block byte-for-byte; `tests/readme_help.rs` enforces this.
 
 ## Hard constraints
