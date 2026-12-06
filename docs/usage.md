@@ -6,6 +6,7 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 
 - [The interactive session](#the-interactive-session)
 - [Per-run flags](#per-run-flags)
+- [Environment variables](#environment-variables)
 - [Approvals and the blacklist](#approvals-and-the-blacklist)
 - [Tools](#tools)
 - [Attachments](#attachments)
@@ -53,6 +54,23 @@ yak --json "..."                           # line-delimited events instead of th
 ```
 
 `--thinking` maps to `reasoning_effort` on OpenAI-compatible endpoints and to a thinking budget on Anthropic ones. `--max-request-bytes` caps one request body in bytes (32MB by default): lower it when a gateway in front of the model refuses less than the provider documents.
+
+## Environment variables
+
+These variables configure the core runtime; individual extensions document their own variables beside their scripts.
+
+| Variable | Effect |
+|---|---|
+| `YAK_USER_PATH` | Relocates the entire user-state root, normally `~/.yak`; use an isolated path for tests. |
+| `YAK_MODEL` | Overrides the stored default, but loses to `-m`; see [model selection](#providers-and-models). |
+| `YAK_SHELL` | Selects the shell for agent `bash` calls and `!cmd`; defaults are `sh` on Unix and PowerShell on Windows. |
+| `YAK_SESSION_ID` | Pins the per-conversation `x-opencode-session` id across invocations. |
+| `COLUMNS`, `LINES` | Terminal sizing. |
+| `TERM`, `COLORTERM`, `NO_COLOR`, `CLICOLOR_FORCE` | Terminal capabilities and the color gate. |
+| `EDITOR`, `VISUAL` | Editor selection for the ctrl+g round-trip. |
+| `HOME`, `USERPROFILE` | User-directory root when `YAK_USER_PATH` is not set. |
+
+Model HTTP traffic honors the usual proxy environment variables through `ureq`. Installer-specific overrides are listed in [README's Install section](../README.md#install).
 
 ## Approvals and the blacklist
 

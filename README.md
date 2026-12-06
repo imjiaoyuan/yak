@@ -154,4 +154,4 @@ YAK_USER_PATH=/tmp/x cargo run -- "smoke test prompt"
 
 The source is organized by role: `src/commands/` holds one file per subcommand (flags, help, wiring), `src/core/` the shared kernel (config, the thread store, http, rendering), `src/providers/` one adapter per protocol plus the shared message model and the provider catalog, and the domains live top-level as `agent/` and `term/` (line editing, pickers, the spinner, terminal size). Tests are inline per module; run one with `cargo test <name>`.
 
-Internal architecture (request path, agent loop, extension host, rendering) is documented in [`docs/architecture.md`](docs/architecture.md); the contributor guide is `AGENTS.md`.
+Contributor rules and the module/storage maps live in [`AGENTS.md`](AGENTS.md). Read [`docs/development.md`](docs/development.md) for hermetic tests, CI and release procedures, or [`docs/architecture.md`](docs/architecture.md) for request-path, agent-loop, storage and rendering internals.
