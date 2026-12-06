@@ -26,6 +26,12 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 
 Bare `yak` opens the interactive session. Slash commands cover the model and the session: `/model`, `/thinking`, `/login`, `/logout`, `/clear`, `/compact`, `/resume`, `/tree`, `/reload`, … `/help` lists every one, including your skills as `/skill:<name>`. Install the `export` and `status` examples for the `/export` and `/status` surfaces. `!cmd` runs a shell command directly. Tab completes command names and paths — the built-ins, your skills, extension commands and your [prompt templates](#prompt-templates) alike — and a recognized command line is echoed bold as you type it.
 
+### Inspect context occupancy
+
+With the [`status` example](../examples/extensions/status) installed, type `/status` while idle to see estimated context tokens, the model's window, occupancy percentage, remaining space and the automatic compaction threshold. It also shows local estimates for system instructions, tool definitions and messages, plus the last request's cache-read share. These are separate from cumulative session usage and the `this task` footer: repeated history is billed again on each request, so neither cumulative counter measures window occupancy.
+
+A `~` marks an estimate. `provider-calibrated` uses a valid service usage report plus an estimated tail; `local estimate` means no valid report covers the current context. The component estimates are not an exact split of service usage and omit attachment payload costs. A missing model capacity reads `window unknown`, with automatic compaction off; record the provider's actual token capacity in the model's `context_window` option under `config.json`'s `models.options` table rather than guessing it. If you installed an earlier copy of the status example, update that copy too; rebuilding the binary does not replace installed extensions.
+
 Ctrl-c or esc interrupts a running task. There is no input surface while it works: keystrokes other than the interrupt are swallowed, and the next message is composed in the editor once the task ends.
 
 If the response stream drops after any answer text, thinking or tool-call output, yak saves the partial response and reports the failure. Unfinished tool calls are recorded as interrupted and never executed. Automatic stream recovery makes a bounded retry only before any output; no continuation instruction is inserted into the thread. A connection that sends no body bytes for 300 seconds reports an idle timeout.

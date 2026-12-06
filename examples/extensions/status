@@ -11,18 +11,50 @@ def reply(obj):
 
 
 def usage_line(name, usage):
-    return f"{name} input {usage.get('input', 0)} · output {usage.get('output', 0)} · cached {usage.get('cached', 0)}"
+    return f"{name} input {usage.get('input', 0)} · output {usage.get('output', 0)} · cached {usage.get('cached', 0)} · cache write {usage.get('cached_write', 0)}"
+
+
+def context_lines(context):
+    stats = context.get("context")
+    messages = context.get("messages", 0)
+    if stats is None:
+        return [f"context ~{context.get('context_tokens', 0)} tokens · {messages} messages · window unknown (older host)"]
+    used = stats["tokens"]
+    window = stats["window"]
+    if window is None:
+        line = f"context ~{used} tokens · window unknown · {messages} messages"
+    else:
+        percent = stats["percent"]
+        occupancy = f"{percent:.1f}%" if percent is not None else "unknown occupancy"
+        line = f"context ~{used} / {window} tokens · {occupancy} · {stats['remaining']} remaining · {messages} messages"
+    trigger = stats["compact_at"]
+    compact = f"auto at {trigger} tokens" if trigger is not None else "auto off"
+    if window is None:
+        compact += " (window unknown)"
+    source = {
+        "provider_calibrated": "provider-calibrated + estimated tail (not an exact next-request count)",
+        "estimated": "local estimate (no valid provider calibration)",
+    }[stats["source"]]
+    parts = stats["breakdown"]
+    lines = [line, f"compact {compact}", f"source  {source}",
+             f"parts   estimates: system ~{parts['system']} · tools ~{parts['tools']} · messages ~{parts['messages']} (not a usage split)"]
+    if stats["unpriced_attachments"]:
+        lines.append(f"note    {stats['unpriced_attachments']} attachment(s): payload cost excluded from local estimates")
+    return lines
 
 
 def render(context):
     lines = [
         f"model   {context.get('model') or '(no model)'}",
         f"session {context.get('thread') or 'new (not logged yet)'}",
-        f"context {context.get('context_tokens', 0)} tokens · {context.get('messages', 0)} messages",
+        *context_lines(context),
         f"tokens  {usage_line('cumulative', context.get('usage') or {})}",
     ]
     if context.get("last_usage"):
-        lines.append(f"last    {usage_line('round', context['last_usage'])}")
+        last = context["last_usage"]
+        lines.append(f"last    {usage_line('round', last)}")
+        if last.get("input", 0) > 0:
+            lines.append(f"cache   last request {100 * last.get('cached', 0) / last['input']:.1f}% read")
     lines.append(f"tools   {context.get('tools', 0)} · thinking {context.get('thinking') or '(model default)'}")
     plugins = context.get("plugins") or []
     if plugins:

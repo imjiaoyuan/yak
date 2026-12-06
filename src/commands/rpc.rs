@@ -202,12 +202,7 @@ struct QueuedMessage {
 impl Rpc {
     /// `get_state`'s data: everything a supervisor pins its UI to.
     fn state(&self) -> serde_json::Value {
-        let used = crate::agent::compact::estimate_tokens(
-            &self.session.seed,
-            self.session
-                .last_usage
-                .map(|usage| (self.session.seed.len(), usage)),
-        );
+        let context = self.session.context_stats();
         serde_json::json!({
             "model": self.session.model.as_ref().map(|m| m.qualified_id()),
             "thinking": self.session.thinking,
@@ -215,7 +210,8 @@ impl Rpc {
             "thread": self.session.conversation_id,
             "name": crate::agent::names::thread_name(self.session.conversation_id.as_deref()),
             "messages": self.session.seed.len(),
-            "context_tokens": used,
+            "context_tokens": context.tokens,
+            "context": context,
             "queued": self.queue.len(),
             "usage": {
                 "input": self.session.usage.input,

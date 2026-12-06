@@ -276,6 +276,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         extensions,
         usage: conv_usage,
         last_usage: None,
+        context_marker: None,
         json: matches!(mode, Mode::Json | Mode::Rpc),
         persist_error: None,
         last_turn: None,

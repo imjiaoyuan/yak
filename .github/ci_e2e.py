@@ -1067,14 +1067,36 @@ def main():
     status_context = {"model": "mock/m", "thread": "status-probe", "usage": {
         "input": 1000, "output": 20, "cached": 960}, "last_usage": {
         "input": 100, "output": 2, "cached": 0}}
-    status = subprocess.run([sys.executable, os.path.join(root, "examples", "extensions", "status")],
-        input=json.dumps({"id": 1, "type": "run_command", "context": status_context}) + "\n",
-        capture_output=True, text=True, encoding="utf-8", timeout=10)
-    assert status.returncode == 0, status.stderr
-    text = json.loads(status.stdout)["result"]
+    def render_status(context):
+        status = subprocess.run([sys.executable, os.path.join(root, "examples", "extensions", "status")],
+            input=json.dumps({"id": 1, "type": "run_command", "context": context}) + "\n",
+            capture_output=True, text=True, encoding="utf-8", timeout=10)
+        assert status.returncode == 0, status.stderr
+        return json.loads(status.stdout)["result"]
+
+    text = render_status(status_context)
     assert "session status-probe" in text, text
     assert "cumulative input 1000 · output 20 · cached 960" in text, text
     assert "round input 100 · output 2 · cached 0" in text, text
+    assert "window unknown (older host)" in text, text
+    status_context["context"] = {"tokens": 20000, "window": 100000, "percent": 20.0,
+        "remaining": 80000, "compact_at": 83616, "source": "provider_calibrated",
+        "breakdown": {"system": 100, "tools": 200, "messages": 300},
+        "unpriced_attachments": 1}
+    text = render_status(status_context)
+    for expected in ("~20000 / 100000 tokens · 20.0%", "80000 remaining",
+                     "auto at 83616 tokens", "provider-calibrated", "not a usage split",
+                     "system ~100 · tools ~200 · messages ~300", "payload cost excluded",
+                     "cache   last request 0.0% read"):
+        assert expected in text, text
+    status_context["context"].update(window=None, percent=None, remaining=None,
+        compact_at=None, source="estimated", unpriced_attachments=0)
+    text = render_status(status_context)
+    assert "window unknown" in text and "auto off (window unknown)" in text, text
+    assert "local estimate" in text and "attachment(s)" not in text, text
+    status_context["context"].update(window=100000, percent=20.0, remaining=80000)
+    text = render_status(status_context)
+    assert "compact auto off\n" in text and "window unknown" not in text, text
     tpl = os.path.join(root, "examples", "extensions", "template.js")
     if shutil.which("node"):
         out = subprocess.run(
@@ -1477,6 +1499,8 @@ def check_rpc(binary):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            chunks.append({"choices": [], "usage": {"prompt_tokens": 1000,
+                "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 900}}})
             for c in chunks:
                 self.wfile.write(b"data: " + json.dumps(c).encode() + b"\n\n")
             self.wfile.write(b"data: [DONE]\n\n")
@@ -1496,7 +1520,9 @@ def check_rpc(binary):
         with open(os.path.join(user, "config.json"), "w") as f:
             json.dump({"providers": {"mock": {"kind": "openai-compat",
                 "base_url": f"http://127.0.0.1:{port}/v1", "api_key": "sk-x",
-                "models": ["m"]}}, "models": {"default": "mock/m"}}, f)
+                "models": ["m", "other"]}}, "models": {"default": "mock/m",
+                "options": {"mock/m": {"context_window": 100000},
+                            "mock/other": {"context_window": 200000}}}}, f)
         # one ask-list pattern so the bash call raises a remote approval
         with open(os.path.join(user, "blacklist"), "w") as f:
             f.write("echo\n")
@@ -1538,6 +1564,12 @@ def check_rpc(binary):
 
         first = expect(lambda v: v.get("type") == "session", "the opening session event")
         assert first.get("protocol") == 1, first
+        send({"id": "cold", "type": "get_state"})
+        cold = expect(lambda v: v.get("id") == "cold", "cold context state")["data"]
+        assert cold["context"]["source"] == "estimated", cold
+        assert cold["context"]["window"] == 100000, cold
+        assert cold["context_tokens"] == cold["context"]["tokens"] > 0, cold
+        assert cold["context"]["breakdown"]["tools"] > 0, cold
         send({"id": "r1", "type": "prompt", "message": "run the echo"})
         expect(lambda v: v.get("id") == "r1" and v.get("success"), "the prompt acceptance")
         ap = expect(lambda v: v.get("type") == "approval_request", "the remote approval ask")
@@ -1555,10 +1587,22 @@ def check_rpc(binary):
         send({"id": "g0", "type": "get_state"})
         st0 = expect(lambda v: v.get("id") == "g0", "post-run state")
         assert st0["data"]["queued"] == 0, st0["data"]
+        occupancy = st0["data"]["context"]
+        assert occupancy["source"] == "provider_calibrated", occupancy
+        assert occupancy["tokens"] == st0["data"]["context_tokens"] == 1020, st0
+        assert occupancy["compact_at"] == 83616, occupancy
+        assert occupancy["remaining"] == 100000 - occupancy["tokens"], occupancy
         send({"id": "g1", "type": "get_state"})
         st = expect(lambda v: v.get("id") == "g1", "get_state")
         assert st["data"]["model"] == "mock/m" and st["data"]["thread"], st
         thread_id = st["data"]["thread"]
+        send({"id": "model-switch", "type": "set_model", "model": "mock/other"})
+        expect(lambda v: v.get("id") == "model-switch" and v.get("success"), "model switch")
+        send({"id": "model-state", "type": "get_state"})
+        switched = expect(lambda v: v.get("id") == "model-state", "switched context state")["data"]
+        assert switched["context"]["source"] == "estimated", switched
+        assert switched["context"]["window"] == 200000, switched
+        assert switched["usage"] == st["data"]["usage"], switched
         send({"id": "n1", "type": "name", "name": "rpc smoke"})
         expect(lambda v: v.get("id") == "n1" and v.get("success"), "the name ack")
         send({"id": "t1", "type": "get_last_assistant_text"})
@@ -1594,6 +1638,7 @@ def check_rpc(binary):
         send({"id": "reload-state", "type": "get_state"})
         restored = expect(lambda v: v.get("id") == "reload-state", "restored state")
         assert restored["data"]["thread"] == thread_id, restored
+        assert restored["data"]["context"]["source"] == "estimated", restored
         # the name shows in the threads list json
         ls = run([binary, "threads", "-a", "--json"], env, cwd=work, stdin=subprocess.DEVNULL)
         rows = json.loads(ls.stdout)
