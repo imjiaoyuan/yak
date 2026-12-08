@@ -107,13 +107,15 @@ Bare `yak` opens an interactive session; `yak "task"` runs one
 agentic task with tools.
 
 Available commands:
-  export     Export a conversation as markdown (also: /export)
-  threads    List recent conversations (--all, --json, -n N)
+  export      Export a conversation as markdown (also: /export)
+  threads     List recent conversations (--all, --json, -n N)
+  -l, --list  That same list without the subcommand
 
 Notable flags:
   --rpc          Long-lived JSONL control mode (commands in, events out)
   --json         One task as a JSON event stream
   -r, --resume   Browse past sessions and continue one
+  -S, --session  Continue the session with the given ID
 
 Flags:
   -h, --help      Show this message and exit

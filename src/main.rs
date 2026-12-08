@@ -23,13 +23,15 @@ Bare `yak` opens an interactive session; `yak \"task\"` runs one
 agentic task with tools.
 
 Available commands:
-  export     Export a conversation as markdown (also: /export)
-  threads    List recent conversations (--all, --json, -n N)
+  export      Export a conversation as markdown (also: /export)
+  threads     List recent conversations (--all, --json, -n N)
+  -l, --list  That same list without the subcommand
 
 Notable flags:
   --rpc          Long-lived JSONL control mode (commands in, events out)
   --json         One task as a JSON event stream
   -r, --resume   Browse past sessions and continue one
+  -S, --session  Continue the session with the given ID
 
 Flags:
   -h, --help      Show this message and exit
@@ -69,6 +71,14 @@ fn dispatch(argv: &[String]) -> i32 {
         }
         Some("export") => commands::export::run(argv),
         Some("threads") => commands::threads::run(argv),
+        // `-l`/`--list` is `threads`: the one list, reachable without a
+        // subcommand. Its own flags still parse, so `-l --json` and `-l -a`
+        // read as the `threads` command they are
+        Some("-l" | "--list") => {
+            let mut rest = vec!["threads".to_string()];
+            rest.extend(argv.iter().skip(1).cloned());
+            commands::threads::run(&rest)
+        }
         // the long-lived control mode: routes before the agent's own flag
         // table so its stdin belongs to the protocol, never to a piped
         // prompt
