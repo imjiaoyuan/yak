@@ -14,6 +14,8 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | extension host, REPL, threads, export, rendering | [architecture](docs/architecture.md#the-extension-host) |
 | storage formats, permissions, config, history, attachments | [storage internals](docs/architecture.md#storage-ownership) |
 | plugin wire protocol, manifests, plugin-owned files | [extensions](docs/extensions.md) |
+| request-time extension context and its failure semantics | [request context](docs/extensions.md#request-context) |
+| independent-window coordination, file claims and messages | [collab](examples/extensions/collab/README.md) |
 | testing, local mocks, CI, release and installer maintenance | [development](docs/development.md) |
 | flags and verbatim help output | [README](README.md) |
 | user-facing behavior and environment variables | [usage](docs/usage.md) |
@@ -27,12 +29,15 @@ cargo test
 cargo test <name>
 cargo fmt
 cargo clippy --all-targets
+python .github/extension_layout_test.py
+python .github/ci_e2e.py target/debug/yak
 YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
 ```
 
 - One behavior per test, under a descriptive name (`boundaries_clamp_to_char_edges`, not `test_foo`).
 - Scratch trees come from `core/testutil`: `scratch_dir` creates an empty directory; `scratch_path` returns an absent path. Never hand-roll `env::temp_dir().join(...)` or key names on `process::id()`; parallel test threads share a PID.
-- Smoke tests must set `YAK_USER_PATH` to an isolated directory configured for a local mock before running a task. Never let a test touch real user state. Run server and client in one script and pass `< /dev/null` when stdin is not the prompt; see [local mocks and CI](docs/development.md#hermetic-smoke-tests).
+- Smoke tests must isolate both `YAK_USER_PATH` (configured for a local mock) and the working directory before running a task: relocating user state does not disable project-local extensions or isolate their databases. Never let a test touch real user or project state. Run server and client in one script and pass `< /dev/null` when stdin is not the prompt; see [local mocks and CI](docs/development.md#hermetic-smoke-tests).
+- Extension changes also need the matching Python behavior and host smoke suites; `cargo test` does not run them. Select scripts from [CI and platform coverage](docs/development.md#ci-and-platform-coverage) and [the CI workflow](.github/workflows/ci.yml), which owns the full matrix and dependency setup.
 - `README.md` embeds every command's full `-h` output. Flag/help changes must refresh its matching block byte-for-byte; `tests/readme_help.rs` enforces this.
 
 ## Hard constraints
@@ -54,7 +59,9 @@ All paths below are relative to `src/`.
 | `providers/` | wire adapters, ChatGPT OAuth, catalog, unified `Msg`/`ToolDef`/`ToolCall` |
 | `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
 | `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
-| `agent/` | loop, session, REPL, tools, approval/blacklist, compaction, context, extensions, names, settings, system prompt |
+| `agent/` | loop, session, REPL, approval/blacklist, compaction, context, names, settings, system prompt |
+| `agent/ext/` | extension discovery, manifests, resident protocol, script tools and event hooks |
+| `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, JSON queries, registry and shared execution helpers |
 | `term/` | line editor, picker, TaskView/rendering, ticker |
 | `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt |
 | `read/` | streaming text-file reads |
