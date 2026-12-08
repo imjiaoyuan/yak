@@ -1582,3 +1582,439 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
     assert_eq!(texts, ["first", "and now this"]);
     server.join().unwrap();
 }
+
+/// Serve each body in order on its own connection and return every request
+/// body the running agent sent, parsed as JSON. The test settles the run by
+/// scripting a tool-free final round, as the other inline mocks do.
+#[cfg(unix)]
+fn capture_sse_bodies(
+    bodies: Vec<String>,
+) -> (u16, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+    use std::io::{BufRead, Read, Write};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for body in bodies {
+            let (mut connection, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the agent never sent the expected request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("mock server accept failed: {e}"),
+                }
+            };
+            connection.set_nonblocking(false).unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut connection);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut request = vec![0; length.expect("request body length")];
+            reader.read_exact(&mut request).unwrap();
+            requests.push(serde_json::from_slice(&request).unwrap());
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (port, server)
+}
+
+/// The user-role texts in an openai-compat request body, in order.
+#[cfg(unix)]
+fn request_user_texts(body: &serde_json::Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .filter_map(|m| m["content"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A host whose only resident contributes `context` on `before_request`.
+#[cfg(unix)]
+fn context_host(name: &str, context: &str) -> Extensions {
+    Extensions {
+        context: crate::agent::ext::test_host_context(),
+        exts: vec![crate::agent::ext::tests::connect_stub(
+            &crate::agent::ext::tests::before_request_stub(name, context),
+        )],
+        script_tools: Vec::new(),
+    }
+}
+
+/// The first request carries the extension block appended to the user's text,
+/// and that combined text is what the round boundary persists.
+#[test]
+#[cfg(unix)]
+fn before_request_context_rides_the_first_request_and_persisted_history() {
+    let context = "remember the failing gate";
+    let host = context_host("ctx", context);
+    let expected = format!("go\n\n[Extension context: ctx]\n{context}");
+    let (port, server) = capture_sse_bodies(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n\
+         data: [DONE]\n\n"
+            .to_string(),
+    ]);
+    let model = mock_model(port);
+    let opts = AgentOptions {
+        hooks: &host,
+        ..test_opts()
+    };
+    let mut rounds: Vec<Vec<Msg>> = Vec::new();
+    let mut on_round_end = |messages: &[Msg], _: Option<Usage>| {
+        rounds.push(messages.to_vec());
+    };
+    let mut approval = approval::ApprovalConfig::default();
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &[],
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        &mut approval,
+        RunCallbacks {
+            on_update: &mut |_| {},
+            on_round_end: &mut on_round_end,
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .expect("the run completes");
+    let requests = server.join().unwrap();
+
+    assert_eq!(
+        request_user_texts(&requests[0]),
+        [expected.as_str()],
+        "the outgoing prompt carries the block exactly once"
+    );
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(
+        rounds[0], outcome.history,
+        "the persisted round is the same combined conversation"
+    );
+    assert_eq!(
+        outcome.history.first(),
+        Some(&Msg::user(expected)),
+        "the combined user text is what the outcome carries"
+    );
+}
+
+/// A tool continuation has no pending user message, so the block becomes a new
+/// user turn before the next model request — never spliced into the previous
+/// prompt — and both rounds persist it that way.
+#[test]
+#[cfg(unix)]
+fn before_request_context_rides_a_tool_continuation_as_a_new_user_turn() {
+    let context = "state from the extension";
+    let host = context_host("ctx", context);
+    let first_prompt = format!("go\n\n[Extension context: ctx]\n{context}");
+    let continuation = format!("[Extension context: ctx]\n{context}");
+    let (port, server) = capture_sse_bodies(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"probe\",\"arguments\":\"{}\"}}]}}]}\n\n\
+         data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+         data: [DONE]\n\n"
+            .to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"continued\"}}]}\n\n\
+         data: [DONE]\n\n"
+            .to_string(),
+    ]);
+    let model = mock_model(port);
+    let threads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(ProbeTool(threads.clone()))];
+    let opts = AgentOptions {
+        hooks: &host,
+        ..test_opts()
+    };
+    let mut rounds: Vec<Vec<Msg>> = Vec::new();
+    let mut on_round_end = |messages: &[Msg], _: Option<Usage>| {
+        rounds.push(messages.to_vec());
+    };
+    let mut approval = approval::ApprovalConfig::default();
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        &mut approval,
+        RunCallbacks {
+            on_update: &mut |_| {},
+            on_round_end: &mut on_round_end,
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .expect("the tool round and its continuation complete");
+    let requests = server.join().unwrap();
+
+    assert_eq!(
+        request_user_texts(&requests[0]),
+        [first_prompt.as_str()],
+        "round one sees the block appended to the prompt"
+    );
+    assert_eq!(
+        request_user_texts(&requests[1]),
+        [first_prompt.as_str(), continuation.as_str()],
+        "round two sees the block as its own user turn"
+    );
+    assert_eq!(rounds.len(), 2);
+    assert_eq!(rounds[0].first(), Some(&Msg::user(first_prompt)));
+    assert_eq!(
+        rounds[1].first(),
+        Some(&Msg::user(continuation)),
+        "the continuation round persists the injected turn"
+    );
+    let history_users: Vec<&str> = outcome
+        .history
+        .iter()
+        .filter_map(|m| match m {
+            Msg::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        history_users,
+        [
+            format!("go\n\n[Extension context: ctx]\n{context}"),
+            format!("[Extension context: ctx]\n{context}")
+        ],
+        "the block lands once per request, in order"
+    );
+}
+
+/// A host with no `before_request` subscriber leaves the prompt and the
+/// persisted history byte-for-byte alone.
+#[test]
+#[cfg(unix)]
+fn no_before_request_subscriber_leaves_the_request_unchanged() {
+    let (port, server) = capture_sse_bodies(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n\
+         data: [DONE]\n\n"
+            .to_string(),
+    ]);
+    let model = mock_model(port);
+    let opts = test_opts();
+    let mut approval = approval::ApprovalConfig::default();
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &[],
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        &mut approval,
+        deny_callbacks(),
+    )
+    .expect("the run completes");
+    let requests = server.join().unwrap();
+    assert_eq!(request_user_texts(&requests[0]), ["go"]);
+    assert_eq!(outcome.history.first(), Some(&Msg::user("go")));
+}
+
+/// A failing hook ends the run before any model request; the user's pending
+/// prompt is still kept so the caller can resume from it.
+#[test]
+#[cfg(unix)]
+fn a_before_request_failure_aborts_before_the_model_request() {
+    let crashes = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":["before_request"]}}\n' "$id" ;;
+    *before_request*) exit 1 ;;
+  esac
+done
+"#;
+    let host = Extensions {
+        context: crate::agent::ext::test_host_context(),
+        exts: vec![crate::agent::ext::tests::connect_stub(
+            &crate::agent::ext::tests::write_stub_extension("crashy", crashes),
+        )],
+        script_tools: Vec::new(),
+    };
+    let opts = AgentOptions {
+        hooks: &host,
+        ..test_opts()
+    };
+    let mut approval = approval::ApprovalConfig::default();
+    let failure = run_agent(
+        RunRequest {
+            model: &mock_model(9),
+            tools: &[],
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        &mut approval,
+        deny_callbacks(),
+    )
+    .err()
+    .expect("a crashed hook must stop the run");
+    assert!(
+        failure.message.starts_with("before_request hook failed:"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.history, vec![Msg::user("go")]);
+    assert_eq!(
+        failure.round_start, 0,
+        "the failed round owns the user prompt"
+    );
+}
+
+/// An overflow retry re-sends the round's pending input, so it must reuse the
+/// context already collected for that logical round: polling the hook again
+/// would append an always-returning extension's block twice. The next normal
+/// model round polls the hook again.
+#[test]
+#[cfg(unix)]
+fn before_request_context_is_reused_once_on_an_overflow_retry() {
+    use std::io::{BufRead, Read, Write};
+    let dir = crate::core::testutil::scratch_dir("before-request-overflow");
+    let sink = dir.join("seen");
+    let context = "carry this";
+    let block = format!("[Extension context: ctx]\n{context}");
+    let host = Extensions {
+        context: crate::agent::ext::test_host_context(),
+        exts: vec![crate::agent::ext::tests::connect_stub(
+            &crate::agent::ext::tests::recording_before_request_stub("ctx", context, &sink),
+        )],
+        script_tools: Vec::new(),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for connection in listener.incoming().flatten() {
+            let mut connection = connection;
+            let mut reader = std::io::BufReader::new(&mut connection);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut request = vec![0; length.expect("request body length")];
+            reader.read_exact(&mut request).unwrap();
+            let n = requests.len();
+            requests.push(serde_json::from_slice(&request).unwrap());
+            let (status, content_type, body) = if n == 0 {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":{"message":"This model's maximum context length is 4096 tokens"}}"#
+                        .to_string(),
+                )
+            } else {
+                let content = if n == 1 { "compressed" } else { "ok" };
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    format!(
+                        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\n\
+                         data: [DONE]\n\n"
+                    ),
+                )
+            };
+            write!(
+                connection,
+                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            if n >= 2 {
+                break;
+            }
+        }
+        requests
+    });
+    let model = mock_model(port);
+    let mut opts = AgentOptions {
+        hooks: &host,
+        ..test_opts()
+    };
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: Some(0),
+        keep_recent_tokens: 0,
+    });
+    let mut approval = approval::ApprovalConfig::default();
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &[],
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("the long task"), Msg::user("more")],
+            opts: &opts,
+        },
+        &mut approval,
+        deny_callbacks(),
+    )
+    .expect("the refusal is compacted and retried");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3, "refusal, summary, retry");
+    assert_eq!(outcome.final_text, "ok");
+
+    let seen = std::fs::read_to_string(&sink).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the hook runs once for the original logical round: {seen:?}"
+    );
+    let (_, frame) = lines[0].split_once(' ').expect("a recorded frame");
+    let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+    assert_eq!(frame["params"]["turn"], 1);
+
+    for i in [0, 2] {
+        let text = request_user_texts(&requests[i]).join("\n");
+        assert_eq!(
+            text.matches(&block).count(),
+            1,
+            "request {i} carries the collected context once: {text:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

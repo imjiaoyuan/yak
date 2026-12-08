@@ -260,6 +260,7 @@ pub fn run_agent(
     // bounded, so a provider that refuses everything ends the run
     const MAX_OVERFLOW_COMPACTIONS: usize = 2;
     let mut overflow_compactions = 0usize;
+    let mut reuse_request_context = false;
     // set when a replacement compaction (an extension's `compact` reply) ends
     // the task: the loop reports the final round and breaks without a round
     let mut skip_round = false;
@@ -322,6 +323,40 @@ pub fn run_agent(
                 input_payload["focused"] = json!(crate::term::focused());
             }
             opts.hooks.fire("input", &input_payload);
+        }
+
+        // An overflow retry keeps the pending input, including its collected
+        // context. Poll again only after that input has been consumed.
+        let context = if std::mem::take(&mut reuse_request_context) {
+            Ok(Vec::new())
+        } else {
+            opts.hooks.before_request(turn)
+        };
+        match context {
+            Ok(blocks) if !blocks.is_empty() => {
+                let context = blocks.join("\n\n");
+                match pending.as_mut() {
+                    Some(Msg::User { text, .. }) => {
+                        text.push_str("\n\n");
+                        text.push_str(&context);
+                    }
+                    _ => pending = Some(Msg::user_with(context, Vec::new())),
+                }
+            }
+            Ok(_) => {}
+            Err(message) => {
+                let round_start = history.len();
+                if let Some(input) = pending.take() {
+                    history.push(input);
+                }
+                return Err(AgentFailure {
+                    message: format!("before_request hook failed: {message}"),
+                    history,
+                    final_text,
+                    round_start,
+                    usage: None,
+                });
+            }
         }
 
         let (pending_prompt, pending_attachments): (&str, &[crate::providers::Attachment]) =
@@ -455,6 +490,7 @@ pub fn run_agent(
                     &mut ch,
                 ) {
                     overflow_compactions += 1;
+                    reuse_request_context = true;
                     continue;
                 }
             }

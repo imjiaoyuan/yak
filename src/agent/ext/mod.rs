@@ -470,8 +470,8 @@ impl Ext {
 
     /// Fire an event hook and wait for its reply. `tool_call` expects one —
     /// the extension may deny the call (`{"decision":"deny","reason":..}`)
-    /// or rewrite its arguments (`{"args":{..}}`) — and so do the three
-    /// other interpreted hooks (`tool_result`, `compact`,
+    /// or rewrite its arguments (`{"args":{..}}`) — and so do the other
+    /// interpreted hooks (`before_request`, `tool_result`, `compact`,
     /// `session_before_tree`); every observational event goes through
     /// [`Ext::emit`] instead.
     pub fn fire(&self, name: &str, params: &Value) -> Result<Option<Value>, String> {
@@ -485,6 +485,12 @@ impl Ext {
             json!({"id": next_id(), "type": "event", "v": 1, "name": name, "params": params});
         frame["context"] = self.context_value();
         let result = self.request(&frame, EVENT_TIMEOUT, None)?;
+        if name == "before_request" && result.get("result").is_none() {
+            return Err(format!(
+                "extension '{}' before_request replied without a result",
+                self.name
+            ));
+        }
         Ok(result.get("result").cloned())
     }
 
@@ -963,6 +969,49 @@ impl Extensions {
                 .as_ref()
                 .is_ok_and(|s| s.events.iter().any(|e| e == name))
         })
+    }
+
+    /// Collect bounded, durable request context. Unlike observational hooks,
+    /// failure stops the request: missing coordination data must not look like
+    /// an empty snapshot. The caller persists these blocks with the user input.
+    pub fn before_request(&self, turn: usize) -> Result<Vec<String>, String> {
+        let mut blocks = Vec::new();
+        let mut total = 0;
+        for ext in &self.exts {
+            let Some(reply) = ext.fire("before_request", &json!({"turn": turn}))? else {
+                continue;
+            };
+            if reply.is_null() {
+                continue;
+            }
+            let object = reply.as_object().ok_or_else(|| {
+                format!(
+                    "extension '{}' before_request must return an object or null",
+                    ext.name
+                )
+            })?;
+            let Some(value) = object.get("context") else {
+                continue;
+            };
+            let text = value.as_str().ok_or_else(|| {
+                format!(
+                    "extension '{}' before_request context must be a string",
+                    ext.name
+                )
+            })?;
+            if text.is_empty() {
+                continue;
+            }
+            total += text.len();
+            if text.len() > 16 * 1024 || total > 64 * 1024 {
+                return Err(format!(
+                    "extension '{}' before_request context exceeds the 16 KiB per-extension or 64 KiB total limit",
+                    ext.name
+                ));
+            }
+            blocks.push(format!("[Extension context: {}]\n{text}", ext.name));
+        }
+        Ok(blocks)
     }
 
     /// Fire `tool_result` and return a replacement for the model-visible

@@ -860,6 +860,9 @@ def main():
 
     user = tempfile.mkdtemp()
     work = tempfile.mkdtemp()
+    # Isolate project extensions too, not only user-global state. Unspecified
+    # subprocess working directories must never inherit the developer's tree.
+    os.chdir(work)
     fake_log = os.path.join(work, "fake.log")
 
     with open(os.path.join(user, "config.json"), "w") as f:
