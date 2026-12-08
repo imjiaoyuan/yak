@@ -3,6 +3,7 @@
 //! list for scripts and remote clients, and the id/prefix resolver behind
 //! `/resume <id>`.
 
+use std::io::IsTerminal;
 use std::path::Path;
 
 use crate::core::args::{OptSpec, render_help};
@@ -113,18 +114,33 @@ fn summary_json(t: &ThreadSummary) -> serde_json::Value {
 /// an error naming the candidates, never a guess.
 pub fn resolve_prefix(cwd: &Path, raw: &str) -> Result<String, String> {
     let store = Store::open()?;
-    resolve_in(&store, cwd, raw)
+    resolve_or_explain(&store, cwd, raw)
 }
 
-fn resolve_in(store: &Store, cwd: &Path, raw: &str) -> Result<String, String> {
+/// What a lookup by id, or by prefix, came back with.
+enum Matches {
+    One(String),
+    /// an ambiguous prefix: every candidate, newest first
+    Many(Vec<ThreadSummary>),
+    None,
+}
+
+fn matches(store: &Store, cwd: &Path, raw: &str) -> Result<Matches, String> {
     let dir = cwd.display().to_string();
     if let Some(cid) = store.resolve_thread(raw, Some(&dir))? {
-        return Ok(cid);
+        return Ok(Matches::One(cid));
     }
     let hits = store.threads_matching(raw);
-    if hits.is_empty() {
-        return Err(format!("no session matches '{raw}'"));
-    }
+    Ok(if hits.is_empty() {
+        Matches::None
+    } else {
+        Matches::Many(hits)
+    })
+}
+
+/// The message an ambiguous prefix gets: the candidates themselves, ids in
+/// front so the fix (`use more of the id`) is a copy-paste away.
+fn ambiguity(raw: &str, hits: &[ThreadSummary]) -> String {
     let now = crate::core::db::now_turn_datetime();
     let mut rows: Vec<String> = hits
         .iter()
@@ -134,11 +150,53 @@ fn resolve_in(store: &Store, cwd: &Path, raw: &str) -> Result<String, String> {
     if hits.len() > rows.len() {
         rows.push(format!("… and {} more", hits.len() - rows.len()));
     }
-    Err(format!(
+    format!(
         "'{raw}' matches {} sessions — use more of the id:\n  {}",
         hits.len(),
         rows.join("\n  ")
-    ))
+    )
+}
+
+/// The message a prefix that named nothing gets: the one shape every surface
+/// reports, so a typo reads the same in `--session`, `/resume` and RPC.
+fn no_match(raw: &str) -> String {
+    format!("no session matches '{raw}'")
+}
+
+/// Resolve an id or prefix to one thread, or say why not: the candidates an
+/// ambiguous prefix matched, newest first. `--session`, the RPC
+/// `switch_session` and `/resume` all answer through here, so one prefix and
+/// one directory preference mean the same in every surface.
+pub fn resolve_or_explain(store: &Store, cwd: &Path, raw: &str) -> Result<String, String> {
+    match matches(store, cwd, raw)? {
+        Matches::One(cid) => Ok(cid),
+        Matches::None => Err(no_match(raw)),
+        Matches::Many(hits) => Err(ambiguity(raw, &hits)),
+    }
+}
+
+/// `resolve_or_explain`, except that an ambiguous prefix is put to the picker
+/// when stdin is a terminal: the candidates are listed and one is chosen,
+/// where a pipe or a script gets the error instead. Cancelling stays loud —
+/// nothing falls back to a conversation the caller did not name.
+pub fn resolve_or_pick(store: &Store, cwd: &Path, raw: &str) -> Result<String, String> {
+    let hits = match matches(store, cwd, raw)? {
+        Matches::One(cid) => return Ok(cid),
+        Matches::None => return Err(no_match(raw)),
+        Matches::Many(hits) => hits,
+    };
+    if !std::io::stdin().is_terminal() {
+        return Err(ambiguity(raw, &hits));
+    }
+    let now = crate::core::db::now_turn_datetime();
+    let items: Vec<String> = hits.iter().map(|t| thread_item(t, &now, true)).collect();
+    match crate::term::lineedit::pick("which session:", &items, false) {
+        Some(i) => Ok(hits[i].id.clone()),
+        None => Err(format!(
+            "'{raw}' matches {} sessions and none was chosen",
+            hits.len()
+        )),
+    }
 }
 
 /// The conversations a picker offers: those that ran in `cwd`, newest first —
@@ -238,7 +296,7 @@ pub fn browse() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_in, summary_json};
+    use super::{resolve_or_explain, summary_json};
     use crate::core::testutil::scratch_dir;
     use crate::core::threads::Store;
     use std::path::Path;
@@ -273,20 +331,60 @@ mod tests {
         let store = Store::open_path(&dir).unwrap();
         // a local match wins over a newer sibling in another directory
         assert_eq!(
-            resolve_in(&store, Path::new("/p/a"), "01abc").unwrap(),
+            resolve_or_explain(&store, Path::new("/p/a"), "01abc").unwrap(),
             "01abcA"
         );
         // nothing local: the prefix is ambiguous, and the error names both
-        let err = resolve_in(&store, Path::new("/p/c"), "01abc").unwrap_err();
+        let err = resolve_or_explain(&store, Path::new("/p/c"), "01abc").unwrap_err();
         assert!(err.contains("matches 2 sessions"), "{err}");
         assert!(err.contains("01abcA") && err.contains("01abcB"), "{err}");
         // a unique prefix resolves from any directory
         assert_eq!(
-            resolve_in(&store, Path::new("/p/c"), "01abcB").unwrap(),
+            resolve_or_explain(&store, Path::new("/p/c"), "01abcB").unwrap(),
             "01abcB"
         );
-        let err = resolve_in(&store, Path::new("/p/c"), "zzz").unwrap_err();
+        let err = resolve_or_explain(&store, Path::new("/p/c"), "zzz").unwrap_err();
         assert!(err.contains("no session matches 'zzz'"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rows an ambiguous prefix reports are the newest first, the order
+    /// the picker offers them in.
+    #[test]
+    fn an_ambiguous_prefix_lists_its_candidates_newest_first() {
+        let dir = scratch_dir("ambiguous-order");
+        write_thread(&dir, "01abcA", "/p/a", "2026-10-20T10:00:00+00:00", "older");
+        write_thread(&dir, "01abcB", "/p/b", "2026-10-20T11:00:00+00:00", "newer");
+        let store = Store::open_path(&dir).unwrap();
+        let err = resolve_or_explain(&store, Path::new("/p/c"), "01abc").unwrap_err();
+        let newer = err.find("01abcB").expect(&err);
+        let older = err.find("01abcA").expect(&err);
+        assert!(newer < older, "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wide prefix cannot flood the terminal: five rows, then the count of
+    /// what was left out. The ids to copy come first; the tail says there is
+    /// more without printing it.
+    #[test]
+    fn the_candidate_list_stops_at_five_rows() {
+        let dir = scratch_dir("ambiguous-cap");
+        for i in 0..7 {
+            write_thread(
+                &dir,
+                &format!("01cap{i}"),
+                "/p/a",
+                &format!("2026-10-20T1{i}:00:00+00:00"),
+                "turn",
+            );
+        }
+        let store = Store::open_path(&dir).unwrap();
+        let err = resolve_or_explain(&store, Path::new("/p/c"), "01cap").unwrap_err();
+        assert!(err.contains("matches 7 sessions"), "{err}");
+        // the five newest are quoted; the two oldest are only counted
+        assert!(err.contains("01cap6") && err.contains("01cap2"), "{err}");
+        assert!(!err.contains("01cap1") && !err.contains("01cap0"), "{err}");
+        assert!(err.contains("… and 2 more"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
