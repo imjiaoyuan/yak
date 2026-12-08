@@ -328,13 +328,13 @@ Without a header, the file is started once per session and you talk to it in one
 → {"id":4,"type":"event","name":..,"params":{..}}      ← {"id":4,"result":{..}}
 ```
 
-At startup the host asks what the extension offers: tools (with JSON Schema parameters), slash commands, and events it wants to hear about. After that it calls back when the model uses a tool, when you type a matching `/command`, and at turn and tool boundaries. The `tool_call` event is the useful one for gating: your extension can deny a call or rewrite its arguments. Two other events carry decisions back: `tool_result` can replace what the model reads, and `compact` can replace a whole automatic compaction with your own summary (which then ends the task).
+At startup the host asks what the extension offers: tools (with JSON Schema parameters), slash commands, and events it wants to hear about. After that it calls back when the model uses a tool, when you type a matching `/command`, and at turn and tool boundaries. The `tool_call` event is the useful one for gating: your extension can deny a call or rewrite its arguments. Other events carry decisions back: `tool_result` can replace what the model reads, `compact` can replace a whole automatic compaction with your own summary (which then ends the task), and `before_request` can append bounded, persisted extension context to the next model input.
 
 Extension tools run freely like `bash`; an `"agent": {"tools": ...}` policy or the blacklist still gates them.
 
 Anything an extension prints to stderr is a human channel: it lands in the diagnostics tail, and while a call is in flight it streams into that call's tool log line by line, so a long tool can report progress without polluting its own result. A resident extension can also stream **lane frames** on stdout while a call runs — id-less `{"type":"lane","lane":..,"text":..}` lines, each rendered as a status row rewritten in place, one per lane name, so parallel work (two subagents, one row each) reads at a glance; the rows live only on screen, never in the transcript, and `--json` carries them as `lane` events. Lane frames are an extension protocol feature: see [`extensions.md`](extensions.md#lane-frames).
 
-A slow or broken extension prints a dim warning and mounts nothing; it never blocks the session. Tool calls time out after 120s (`extensions.tool_timeout` in config) unless the extension asks for its own deadline at `initialize` (an extension that runs a build or another agent needs that) and events after 5s. ctrl+c abandons a call and tells a busy extension `interrupt` so it can stop its own child processes. `extensions.disabled` skips one by file stem (or by a script tool's declared manifest name) and `/reload` restarts them all.
+An extension that fails startup prints a dim warning and mounts nothing. A subscribed `before_request` hook that fails later stops the model request visibly rather than silently dropping its context updates. Tool calls time out after 120s (`extensions.tool_timeout` in config) unless the extension asks for its own deadline at `initialize` (an extension that runs a build or another agent needs that) and events after 5s. ctrl+c abandons a call and tells a busy extension `interrupt` so it can stop its own child processes. `extensions.disabled` skips one by file stem (or by a script tool's declared manifest name) and `/reload` restarts them all.
 
 Two self-contained templates ship in `examples/extensions/`: `template.js` (a JavaScript runtime whose user section uses a familiar extension API (`registerTool` / `registerCommand` / `on("tool_call", ...)`) so most existing tool/command/hook extensions paste straight in; APIs that need the process, like UI, editors and hotkeys, raise with a clear message) and `template.py` (the same shape in Python). `template.rs` is the script-tool shape in Rust: single-file source with a manifest header, compiled by the host on first call (needs rustc installed; without it the tool call returns install instructions). Copy one into the extensions directory and edit its user section.
 
@@ -365,6 +365,16 @@ for line in sys.stdin:
     elif req.get("type") == "shutdown":
         break
 ```
+
+### Multiple windows in one project
+
+The optional [`collab` extension](../examples/extensions/collab/) coordinates independent yak windows sharing one directory, without Git or a supervising parent session. Install it once in the project's `.yak/extensions/collab/`, then start each window with a yak build supporting `before_request`. Its database stays inside that plugin directory; there is no separate server.
+
+Before built-in `write` or `edit`, the plugin atomically claims the file for the current window. Another window's claim refuses the operation and identifies its owner. Claims span successive edits until normal task completion, interruption or explicit release; fatal task errors may leave claims held. Canonical paths keep ordinary symlink aliases from creating duplicate claims. Heartbeats distinguish active and unresponsive windows, but an expired heartbeat never grants permission to overwrite their files.
+
+Each model loop receives changed collaboration state and pending messages before requesting the model. `/collab` shows the current state to the user. Messages do not wake an idle model or interrupt a request already underway. Use the plugin's tool for explicit file claims, releases and messages; this is necessary before shell commands that modify files, since arbitrary shell writes cannot be inferred safely.
+
+This is cooperative coordination, not filesystem isolation: external editors, shell commands, other extensions and checkpoint restores can bypass it, and the existing `tool_call` gate remains fail-open on a plugin crash or timeout. Different files can still have incompatible interfaces, so coordinate those changes and run tests. A full task scheduler and task-dependency board are intentionally not included.
 
 ### Delegating: a subagent extension
 

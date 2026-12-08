@@ -23,7 +23,7 @@ cargo build
 python .github/ci_e2e.py target/debug/yak
 ```
 
-Use a fresh temporary state directory for ad-hoc tests rather than sharing an old `/tmp/x` between unrelated runs. The [environment reference](usage.md#environment-variables) lists the remaining overrides; model HTTP traffic also honors proxy variables, so keep test endpoints local.
+Use a fresh temporary state directory for ad-hoc tests rather than sharing an old `/tmp/x` between unrelated runs. Also run model tasks in an isolated temporary working directory: `YAK_USER_PATH` isolates global state, not project-local extensions or their databases. The [environment reference](usage.md#environment-variables) lists the remaining overrides; model HTTP traffic also honors proxy variables, so keep test endpoints local.
 
 ### CI and platform coverage
 
@@ -39,6 +39,7 @@ The Python scripts below are CI-local harnesses, not shipped runtime code. Pass 
 | `wf_e2e.py` | `workflow.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle |
 | `bioinformatics_e2e.py` | bioinformatics extension through the host |
 | `evolve_e2e.py` | automatic learning through the host |
+| `collab_e2e.py` | independent plugin processes sharing a project: request context, file conflict denial, disjoint writes and transcript persistence |
 
 `ci_repl.py` and `wf_e2e.py` use PTYs and skip themselves on Windows. Run them on Unix when changing terminal or workflow behavior; a passing Windows run does not exercise those paths. Other extension behavior and layout checks are listed in the workflow alongside these smoke tests.
 

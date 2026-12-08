@@ -2286,3 +2286,321 @@ fn a_same_length_sidecar_edit_within_one_timestamp_tick_still_reloads() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A resident that subscribes to `before_request` and answers with the given
+/// JSON `result` value. The reply is embedded as one shell-quoted token, so a
+/// test can drive every reply shape (null, `{}`, context, invalid) through the
+/// same script.
+#[cfg(unix)]
+fn before_request_reply_stub(name: &str, reply: &str) -> std::path::PathBuf {
+    let reply = reply.replace('\'', "'\\''");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["before_request"]}}}}\n' "$id" ;;
+    *before_request*) printf '{{"id":%s,"result":%s}}\n' "$id" '{reply}' ;;
+    *) printf '{{"id":%s,"result":null}}\n' "$id" ;;
+  esac
+done
+"#
+    );
+    write_stub_extension(name, &body)
+}
+
+/// A `before_request` subscriber that contributes `context`.
+#[cfg(unix)]
+pub(crate) fn before_request_stub(name: &str, context: &str) -> std::path::PathBuf {
+    let reply = serde_json::to_string(&json!({"context": context})).unwrap();
+    before_request_reply_stub(name, &reply)
+}
+
+/// A `before_request` subscriber that records the frame it received, prefixed
+/// with its own name, then contributes `context`.
+#[cfg(unix)]
+pub(crate) fn recording_before_request_stub(
+    name: &str,
+    context: &str,
+    sink: &Path,
+) -> std::path::PathBuf {
+    let reply = serde_json::to_string(&json!({"context": context}))
+        .unwrap()
+        .replace('\'', "'\\''");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["before_request"]}}}}\n' "$id" ;;
+    *before_request*)
+      printf '{name} %s\n' "$line" >> '{sink}'
+      printf '{{"id":%s,"result":%s}}\n' "$id" '{reply}'
+      ;;
+    *) printf '{{"id":%s,"result":null}}\n' "$id" ;;
+  esac
+done
+"#,
+        sink = sink.display()
+    );
+    write_stub_extension(name, &body)
+}
+
+/// A `before_request` subscriber whose context is exactly `bytes` copies of
+/// `x`, for the size limits.
+#[cfg(unix)]
+fn sized_before_request_stub(name: &str, bytes: usize) -> std::path::PathBuf {
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["before_request"]}}}}\n' "$id" ;;
+    *before_request*)
+      ctx=$(printf '%*s' {bytes} '' | tr ' ' x)
+      printf '{{"id":%s,"result":{{"context":"%s"}}}}\n' "$id" "$ctx"
+      ;;
+    *) printf '{{"id":%s,"result":null}}\n' "$id" ;;
+  esac
+done
+"#
+    );
+    write_stub_extension(name, &body)
+}
+
+/// Context blocks arrive in extension order, each names its contributor, and
+/// the hook receives the turn number. The frame is recorded by the resident
+/// itself, so this covers the wire, not just the loop over `self.exts`.
+#[test]
+#[cfg(unix)]
+fn before_request_collects_context_in_extension_order_with_the_turn() {
+    let dir = crate::core::testutil::scratch_dir("ext-before-request-order");
+    let sink = dir.join("events");
+    let host = Extensions {
+        context: test_host_context(),
+        exts: vec![
+            connect_stub(&recording_before_request_stub("first", "alpha", &sink)),
+            connect_stub(&recording_before_request_stub("second", "beta", &sink)),
+        ],
+        script_tools: Vec::new(),
+    };
+    let blocks = host.before_request(7).unwrap();
+    assert_eq!(
+        blocks,
+        [
+            "[Extension context: first]\nalpha",
+            "[Extension context: second]\nbeta"
+        ]
+    );
+    let seen = std::fs::read_to_string(&sink).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(lines.len(), 2, "both extensions answered: {seen:?}");
+    for (line, name) in lines.iter().zip(["first", "second"]) {
+        let (label, frame) = line.split_once(' ').expect("a named frame");
+        assert_eq!(label, name, "discovery order is the collection order");
+        let frame: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(frame["name"], "before_request");
+        assert_eq!(frame["params"]["turn"], 7);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Null, an object without `context`, and an empty context are all "nothing
+/// to add"; only a non-empty string becomes a block.
+#[test]
+#[cfg(unix)]
+fn before_request_skips_empty_replies_and_empty_context() {
+    let host = Extensions {
+        context: test_host_context(),
+        exts: vec![
+            connect_stub(&before_request_reply_stub("null_reply", "null")),
+            connect_stub(&before_request_reply_stub("empty_object", "{}")),
+            connect_stub(&before_request_reply_stub(
+                "empty_context",
+                r#"{"context":""}"#,
+            )),
+            connect_stub(&before_request_stub("kept", "kept text")),
+        ],
+        script_tools: Vec::new(),
+    };
+    assert_eq!(
+        host.before_request(1).unwrap(),
+        ["[Extension context: kept]\nkept text"]
+    );
+}
+
+/// A reply outside the contract fails the request instead of being read as
+/// "no context": a non-object reply and a non-string `context` both surface
+/// with the extension named.
+#[test]
+#[cfg(unix)]
+fn before_request_rejects_invalid_replies() {
+    let array_reply = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&before_request_reply_stub(
+            "array_reply",
+            "[]",
+        ))],
+        script_tools: Vec::new(),
+    };
+    let error = array_reply.before_request(1).unwrap_err();
+    assert!(
+        error.contains("array_reply") && error.contains("object or null"),
+        "{error}"
+    );
+
+    let number_context = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&before_request_reply_stub(
+            "number_context",
+            r#"{"context":42}"#,
+        ))],
+        script_tools: Vec::new(),
+    };
+    let error = number_context.before_request(1).unwrap_err();
+    assert!(
+        error.contains("number_context") && error.contains("must be a string"),
+        "{error}"
+    );
+}
+
+/// A resident that dies on the hook is a failed request, not an empty
+/// snapshot: missing coordination data must abort the round.
+#[test]
+#[cfg(unix)]
+fn before_request_fails_closed_when_the_extension_crashes() {
+    let crashes = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":["before_request"]}}\n' "$id" ;;
+    *before_request*) exit 1 ;;
+  esac
+done
+"#;
+    let host = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&write_stub_extension("crashy", crashes))],
+        script_tools: Vec::new(),
+    };
+    let error = host.before_request(1).unwrap_err();
+    assert!(
+        !error.is_empty(),
+        "the hook must fail, not return an empty snapshot"
+    );
+}
+
+/// An extension error frame is a failure too, so a plugin that cannot produce
+/// its context stops the request rather than silently skipping it.
+#[test]
+#[cfg(unix)]
+fn before_request_fails_closed_on_an_error_frame() {
+    let errors = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":["before_request"]}}\n' "$id" ;;
+    *before_request*) printf '{"id":%s,"error":"context unavailable"}\n' "$id" ;;
+  esac
+done
+"#;
+    let host = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&write_stub_extension("broken", errors))],
+        script_tools: Vec::new(),
+    };
+    let error = host.before_request(1).unwrap_err();
+    assert!(error.contains("context unavailable"), "{error}");
+}
+
+/// An envelope with only an id (no `result`) is a broken reply, not "no
+/// context": the hook must fail closed instead of treating it like `null`.
+#[test]
+#[cfg(unix)]
+fn before_request_fails_closed_when_the_reply_has_no_result() {
+    let bare = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":["before_request"]}}\n' "$id" ;;
+    *before_request*) printf '{"id":%s}\n' "$id" ;;
+  esac
+done
+"#;
+    let host = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&write_stub_extension("bare", bare))],
+        script_tools: Vec::new(),
+    };
+    let error = host.before_request(1).unwrap_err();
+    assert!(
+        error.contains("bare") && error.contains("without a result"),
+        "{error}"
+    );
+}
+
+/// The caps are the documented ones: 16 KiB per extension and 64 KiB in
+/// total, both inclusive, with the next byte failing the request.
+#[test]
+#[cfg(unix)]
+fn before_request_enforces_the_per_extension_and_total_limits() {
+    const KIB: usize = 1024;
+    let at_limit = sized_before_request_stub("sized", 16 * KIB);
+    let host = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&at_limit)],
+        script_tools: Vec::new(),
+    };
+    let blocks = host.before_request(1).unwrap();
+    assert_eq!(blocks.len(), 1);
+    let text = blocks[0]
+        .strip_prefix("[Extension context: sized]\n")
+        .expect("the label prefixes the block");
+    assert_eq!(text.len(), 16 * KIB, "16 KiB is allowed");
+    assert!(text.bytes().all(|b| b == b'x'));
+
+    let over = Extensions {
+        context: test_host_context(),
+        exts: vec![connect_stub(&sized_before_request_stub(
+            "oversized",
+            16 * KIB + 1,
+        ))],
+        script_tools: Vec::new(),
+    };
+    let error = over.before_request(1).unwrap_err();
+    assert!(
+        error.contains("oversized") && error.contains("16 KiB"),
+        "{error}"
+    );
+
+    // Four exact-limit extensions total exactly 64 KiB and pass; a fifth
+    // pushes the total over and fails.
+    let mut host = Extensions {
+        context: test_host_context(),
+        exts: (0..4).map(|_| connect_stub(&at_limit)).collect(),
+        script_tools: Vec::new(),
+    };
+    for (i, ext) in host.exts.iter().enumerate() {
+        assert!(
+            crate::core::sync::lock(&ext.state).is_ok(),
+            "extension {i} failed: {:?}",
+            crate::core::sync::lock(&ext.state).as_ref().err()
+        );
+    }
+    assert_eq!(host.before_request(1).unwrap().len(), 4);
+    host.exts.push(connect_stub(&at_limit));
+    let error = host.before_request(1).unwrap_err();
+    assert!(
+        error.contains("sized") && error.contains("64 KiB"),
+        "{error}"
+    );
+}
+
+/// The host without extensions has nothing to ask and nothing to add.
+#[test]
+fn before_request_on_an_empty_host_is_empty() {
+    assert_eq!(
+        Extensions::empty().before_request(3).unwrap(),
+        Vec::<String>::new()
+    );
+}
