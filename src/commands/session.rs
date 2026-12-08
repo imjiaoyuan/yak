@@ -67,7 +67,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     } else {
         Some(threads::Store::open()?)
     };
-    if let Some(raw) = args.opt(&["session", "cid"]) {
+    if let Some(raw) = args.opt(&["session", "cid", "sess"]) {
         let store = store
             .as_ref()
             .ok_or("--session requires a store (remove --no-session)?")?;
