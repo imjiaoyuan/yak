@@ -71,10 +71,12 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         let store = store
             .as_ref()
             .ok_or("--session requires a store (remove --no-session)?")?;
-        let Some(cid) = store.resolve_thread(raw, Some(&cwd_str))? else {
-            return Err(format!(
-                "session id or prefix '{raw}' matches nothing (or is ambiguous)"
-            ));
+        // an ambiguous prefix offers its candidates rather than guessing:
+        // picked when a terminal can answer, named in the error otherwise
+        let cid = if mode == Mode::Interactive {
+            crate::commands::threads::resolve_or_pick(store, &cwd, raw)?
+        } else {
+            crate::commands::threads::resolve_or_explain(store, &cwd, raw)?
         };
         let turns = store.read_thread(&cid)?;
         // only the active branch rebuilds: a thread that jumped branches
