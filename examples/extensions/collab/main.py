@@ -1185,6 +1185,8 @@ def reply(message):
 
 
 def run():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     engine = None
     try:
         for line in sys.stdin:

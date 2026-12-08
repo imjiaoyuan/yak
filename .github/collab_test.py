@@ -48,6 +48,7 @@ class Window:
         environment = dict(os.environ)
         environment["YAK_USER_PATH"] = str(user_dir)
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONIOENCODING"] = "cp1252"
         self.proc = subprocess.Popen(
             [sys.executable, "-u", str(entry)],
             cwd=str(cwd),
@@ -76,7 +77,7 @@ class Window:
     def request(self, **frame):
         self.counter += 1
         frame = {"id": self.counter, "v": 1, **frame}
-        self.proc.stdin.write(json.dumps(frame) + "\n")
+        self.proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
         try:
             line = self.replies.get(timeout=10)
@@ -233,14 +234,15 @@ class CollabCase(TempProject):
             ),
             os.path.realpath(self.project),
         )
-        self.assertEqual(
-            os.path.realpath(
-                COLLAB.derive_project_root(
-                    str(outside), str(self.user), str(global_plugin)
-                )
-            ),
-            os.path.realpath(outside),
-        )
+        with mock.patch.object(COLLAB.os.path, "isdir", return_value=False):
+            self.assertEqual(
+                os.path.realpath(
+                    COLLAB.derive_project_root(
+                        str(outside), str(self.user), str(global_plugin)
+                    )
+                ),
+                os.path.realpath(outside),
+            )
 
     def test_state_is_private_and_project_owned(self):
         engine = self.engine()
@@ -562,6 +564,14 @@ class ProtocolTests(TempProject):
         entry = target / "main.py"
         shutil.copy2(PLUGIN, entry)
         return entry
+
+    def test_protocol_uses_utf8_despite_inherited_legacy_encoding(self):
+        window = Window(self, self.sub, self.user, self.installed_plugin())
+        self.assertIn("result", window.initialize())
+        task = "修改接口 — 保留完整文本"
+        self.assertIn("result", window.event("agent_start", {"task": task}))
+        data = json.loads(window.tool({"action": "status"})["result"])
+        self.assertEqual(data["windows"][0]["task"], task)
 
     def test_two_processes_claim_atomically_and_release_on_agent_end(self):
         entry = self.installed_plugin()
