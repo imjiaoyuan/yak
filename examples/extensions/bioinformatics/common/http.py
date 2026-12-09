@@ -8,8 +8,6 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import httpx
-
 try:
     import h2  # noqa: F401  # Optional: enables HTTP/2 multiplexing on the shared client.
     _HTTP2 = True
@@ -102,6 +100,10 @@ async def _check_redirect(response: httpx.Response) -> None:
 
 async def _shared_client(timeout: float) -> httpx.AsyncClient:
     """Reuse one connection pool per event loop instead of handshaking per request."""
+    # imported on first request, not at module load: the initialize handshake
+    # must not pay for a dependency only provider calls use
+    import httpx
+
     global _client, _client_loop
     loop = asyncio.get_running_loop()
     if _client is None or _client_loop is not loop:
@@ -152,6 +154,8 @@ async def request(method: str, url: str, *, params: dict | None = None,
     The per-host interval limits the request rate; it never serializes response
     transfer because each request claims a start time and then runs unlocked.
     """
+    import httpx
+
     host = urlsplit(url).netloc
     client = await _shared_client(timeout)
     for attempt in range(3):

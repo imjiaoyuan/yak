@@ -13,8 +13,6 @@ from dataclasses import dataclass
 from importlib import import_module
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, create_model
-
 from catalog import PROVIDERS
 
 DEFAULT_LIMIT = 8
@@ -25,10 +23,22 @@ MAX_RESULT_BYTES = 48_000
 MAX_RESULT_LINES = 1900
 
 
-class _Arguments(BaseModel):
-    """Base for generated argument models: unknown keys fail before dispatch."""
+_ARGUMENTS_BASE: type | None = None
 
-    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+def _arguments_base() -> type:
+    """The shared argument base, built on first use so startup skips pydantic."""
+    global _ARGUMENTS_BASE
+    if _ARGUMENTS_BASE is None:
+        from pydantic import BaseModel, ConfigDict
+
+        class _Arguments(BaseModel):
+            """Base for generated argument models: unknown keys fail before dispatch."""
+
+            model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+        _ARGUMENTS_BASE = _Arguments
+    return _ARGUMENTS_BASE
 
 
 @dataclass(frozen=True)
@@ -53,6 +63,8 @@ class _Provider:
 
 def _argument_model(tool: Callable[..., Any]) -> type[BaseModel]:
     """Build the argument object model from the tool's full annotated signature."""
+    from pydantic import create_model
+
     try:
         signature = inspect.signature(tool, eval_str=True)
     except (NameError, TypeError) as exc:
@@ -66,7 +78,7 @@ def _argument_model(tool: Callable[..., Any]) -> type[BaseModel]:
         annotation = Any if parameter.annotation is parameter.empty else parameter.annotation
         default = ... if parameter.default is parameter.empty else parameter.default
         fields[parameter.name] = (annotation, default)
-    return create_model(f"{tool.__name__}Arguments", __base__=_Arguments, **fields)
+    return create_model(f"{tool.__name__}Arguments", __base__=_arguments_base(), **fields)
 
 
 def _limit(value: Any) -> int:

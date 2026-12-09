@@ -8,8 +8,6 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
-
 from common.api import close_requests
 from common.http import UpstreamResponseError, close_client, redact
 from registry import MAX_RESULT_BYTES, MAX_RESULT_LINES, Registry
@@ -73,6 +71,9 @@ def result_frame(request_id: int, result: Any) -> dict:
 
 
 def error_message(exc: Exception) -> str:
+    # deferred with the registry's models: the initialize handshake never needs pydantic
+    from pydantic import ValidationError
+
     if isinstance(exc, ValidationError):
         errors = [{"field": list(row["loc"]), "message": row["msg"], "type": row["type"]}
                   for row in exc.errors(include_input=False, include_context=False, include_url=False)]
