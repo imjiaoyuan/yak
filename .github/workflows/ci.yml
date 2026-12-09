@@ -31,13 +31,16 @@ jobs:
           python-version: '3.12'
       - name: Bioinformatics extension dependencies
         run: python -m pip install -r examples/extensions/bioinformatics/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Extension content layouts
         run: python .github/extension_layout_test.py
       - name: Extension behavior
         shell: bash
         run: |
           failed=()
-          for test in jq retrieval_extensions mcp_resource bioinformatics learning_storage learning_tools skills_lifecycle evolve collab; do
+          for test in jq js_extensions retrieval_extensions mcp_resource bioinformatics learning_storage learning_tools skills_lifecycle evolve collab; do
             if ! python .github/${test}_test.py; then failed+=("${test}"); fi
           done
           if (( ${#failed[@]} )); then echo "failed: ${failed[*]}"; exit 1; fi
