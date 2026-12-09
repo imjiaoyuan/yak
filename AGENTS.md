@@ -61,7 +61,7 @@ All paths below are relative to `src/`.
 | `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
 | `agent/` | loop, session, REPL, approval/blacklist, compaction, context, names, settings, system prompt |
 | `agent/ext/` | extension discovery, manifests, resident protocol, script tools and event hooks |
-| `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, JSON queries, registry and shared execution helpers |
+| `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, registry and shared execution helpers |
 | `term/` | line editor, picker, TaskView/rendering, ticker |
 | `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt |
 | `read/` | streaming text-file reads |
