@@ -9,6 +9,7 @@
 //! → {"id":2,"type":"call_tool","name":..,"args":{..}}   ← {"id":2,"result":..}
 //! → {"id":3,"type":"run_command","name":..,"args":"..","context":{..}} ← {"id":3,"result":".."}
 //! → {"id":4,"type":"event","name":"tool_call","params":{..},"context":{..}} ← {"id":4,"result":{..}}
+//! ← {"id":"m1","type":"model_request","params":{..}}   → {"id":"m1","result":{..}}
 //! → {"type":"shutdown"}                                  (then stdin closes)
 //! ```
 //!
@@ -194,6 +195,12 @@ pub struct Ext {
     /// (mtime, len) of the source and its sidecar: `/reload` compares this
     /// to keep an unchanged resident running instead of respawning it
     fingerprint: (u64, u64, u64, u64),
+    /// the sidecar manifest's `model: true` declaration: only a resident
+    /// that asked for it may send `model_request` frames
+    model_allowed: bool,
+    /// the session's model cell, shared with every resident: `model_request`
+    /// frames read it when the extension asks the host for a model round
+    model: ModelCell,
     state: Mutex<Result<ExtState, String>>,
     tail: Arc<Mutex<VecDeque<String>>>,
     conn: Mutex<Option<Conn>>,
@@ -631,8 +638,80 @@ pub struct Extensions {
     /// the live session context shared with every resident: the session
     /// writes it (`set_context`), the residents read it per tool call
     pub(crate) context: Arc<Mutex<Value>>,
+    /// the session's model, shared with every resident: `model_request`
+    /// frames from a `model: true` extension run one round on it. The cell
+    /// is empty until the session attaches a model (`set_model`) and is
+    /// cleared with it when the model goes away.
+    pub(crate) model: ModelCell,
     pub(crate) exts: Vec<Arc<Ext>>,
     pub(crate) script_tools: Vec<ExecToolSpec>,
+}
+
+/// The shared model cell behind `model_request`: the session writes the
+/// resolved model, the residents' readers read it per request.
+pub(crate) type ModelCell = Arc<Mutex<Option<crate::providers::ResolvedModel>>>;
+
+/// An empty cell: the constructors for hosts nobody attached a model to
+/// yet (a failed connect, a test host).
+pub(crate) fn empty_model_cell() -> ModelCell {
+    Arc::new(Mutex::new(None))
+}
+
+/// One extension-initiated model round, validated and run on the session's
+/// model. Failures surface as the request's error reply — never as a silent
+/// empty answer — and a ctrl+c aborts the stream like any other round.
+pub(crate) fn handle_model_request(
+    model: &ModelCell,
+    allowed: bool,
+    id: &Value,
+    params: &Value,
+    writer: &std::sync::mpsc::Sender<String>,
+) {
+    let reply = |mut frame: serde_json::Value| {
+        frame["id"] = id.clone();
+        let _ = writer.send(frame.to_string());
+    };
+    let fail = |reason: &str| reply(json!({ "error": reason }));
+    if !allowed {
+        fail("model requests need the sidecar manifest to declare \"model\": true");
+        return;
+    }
+    let resolved = crate::core::sync::lock(model).clone();
+    let Some(model) = resolved else {
+        fail("no model is attached to model requests");
+        return;
+    };
+    let system = params.get("system").and_then(Value::as_str);
+    let Some(prompt) = params.get("prompt").and_then(Value::as_str) else {
+        fail("model_request params need a \"prompt\" string");
+        return;
+    };
+    let input = crate::providers::PromptInput {
+        max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        system,
+        history: &[],
+        prompt,
+        attachments: &[],
+        tools: &[],
+        reasoning: None,
+        cache_anchor: None,
+        cache_key: None,
+        cache_ttl: None,
+    };
+    let mut text = String::new();
+    let outcome = model.stream(&input, true, &mut |event| {
+        if let crate::core::http::Event::Delta(t) = event {
+            text.push_str(&t);
+        }
+    });
+    match outcome {
+        Ok(()) => {
+            // a model round that produced no text ran and cost tokens; the
+            // extension must be able to tell that from a transport error
+            reply(json!({ "result": { "text": text } }))
+        }
+        Err(e) => fail(&format!("model round failed: {e}")),
+    }
 }
 
 impl Drop for Extensions {
@@ -666,6 +745,7 @@ pub struct ExtensionsConnecting {
     handle: Option<std::thread::JoinHandle<Vec<Arc<Ext>>>>,
     script_tools: Vec<ExecToolSpec>,
     context: Arc<Mutex<Value>>,
+    model: ModelCell,
 }
 
 impl ExtensionsConnecting {
@@ -695,6 +775,7 @@ impl ExtensionsConnecting {
         }
         Extensions {
             context: self.context,
+            model: self.model,
             exts,
             script_tools: self.script_tools,
         }
@@ -778,6 +859,7 @@ impl Extensions {
     pub fn empty() -> Extensions {
         Extensions {
             context: Arc::new(Mutex::new(serde_json::json!({}))),
+            model: empty_model_cell(),
             exts: Vec::new(),
             script_tools: Vec::new(),
         }
@@ -807,6 +889,13 @@ impl Extensions {
         *crate::core::sync::lock(&self.context) = context;
     }
 
+    /// Attach (or clear) the session's model for `model_request` frames.
+    /// A cleared cell makes every request fail loudly — a session without
+    /// a model has nothing to run them on.
+    pub fn set_model(&self, model: Option<crate::providers::ResolvedModel>) {
+        *crate::core::sync::lock(&self.model) = model;
+    }
+
     /// Publish the thread id the moment a round persists it. The context a
     /// task starts with cannot carry a first task's thread (`null` until the
     /// thread file exists), and `agent_end` fires inside the run, before the
@@ -829,13 +918,19 @@ impl Extensions {
     /// the given residents are still in flight.
     fn connecting(found: Discovered) -> ExtensionsConnecting {
         let context = Arc::new(Mutex::new(serde_json::json!({})));
+        let model: ModelCell = Arc::new(Mutex::new(None));
         let handle_context = Arc::clone(&context);
+        let handle_model = Arc::clone(&model);
         let handle = std::thread::spawn(move || {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = found
                     .resident
                     .iter()
-                    .map(|entry| scope.spawn(|| connect_one(entry, Arc::clone(&handle_context))))
+                    .map(|entry| {
+                        scope.spawn(|| {
+                            connect_one(entry, Arc::clone(&handle_context), &handle_model)
+                        })
+                    })
                     .collect();
                 handles
                     .into_iter()
@@ -855,6 +950,7 @@ impl Extensions {
             handle: Some(handle),
             script_tools: found.script_tools,
             context,
+            model,
         }
     }
 
@@ -894,7 +990,9 @@ impl Extensions {
         let spawned: Vec<Arc<Ext>> = std::thread::scope(|scope| {
             let handles: Vec<_> = fresh
                 .iter()
-                .map(|entry| scope.spawn(|| connect_one(entry, Arc::clone(&self.context))))
+                .map(|entry| {
+                    scope.spawn(|| connect_one(entry, Arc::clone(&self.context), &self.model))
+                })
                 .collect();
             handles
                 .into_iter()
@@ -1284,10 +1382,12 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         conn: Mutex::new(None),
         respawn: Mutex::new(()),
         context,
+        model_allowed: false,
+        model: empty_model_cell(),
     })
 }
 
-fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>) -> Arc<Ext> {
+fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
     let path = &entry.path;
     let ext = Arc::new(Ext {
         name: entry.name.clone(),
@@ -1297,6 +1397,8 @@ fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         command: entry.manifest.as_ref().and_then(|m| m.command.clone()),
         version: entry.manifest.as_ref().and_then(|m| m.version.clone()),
         env: entry.manifest.as_ref().and_then(|m| m.env.clone()),
+        model_allowed: entry.manifest.as_ref().is_some_and(|m| m.model),
+        model: Arc::clone(model),
         fingerprint: file_fingerprint_with(path, entry.sidecar.as_deref()),
         state: Mutex::new(Err("connecting".to_string())),
         tail: Arc::new(Mutex::new(VecDeque::new())),
@@ -1442,6 +1544,9 @@ impl Ext {
         let reader_dead = Arc::clone(&dead);
         let reader_tail = Arc::clone(&self.tail);
         let reader_lanes = Arc::clone(&lanes);
+        let reader_model = Arc::clone(&self.model);
+        let reader_allowed = self.model_allowed;
+        let reader_writer = tx.clone();
         std::thread::spawn(move || {
             reader_loop(
                 stdout,
@@ -1449,6 +1554,9 @@ impl Ext {
                 &reader_dead,
                 &reader_tail,
                 &reader_lanes,
+                &reader_model,
+                reader_allowed,
+                &reader_writer,
             )
         });
 

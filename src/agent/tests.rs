@@ -1162,6 +1162,7 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
     let dir = crate::core::testutil::scratch_dir("approval-event");
     let log = dir.join("seen.jsonl");
     let host = Extensions {
+        model: crate::agent::ext::empty_model_cell(),
         context: crate::agent::ext::test_host_context(),
         exts: vec![crate::agent::ext::tests::connect_stub(&event_recorder(
             "approvals",
@@ -1662,6 +1663,7 @@ fn request_user_texts(body: &serde_json::Value) -> Vec<String> {
 #[cfg(unix)]
 fn context_host(name: &str, context: &str) -> Extensions {
     Extensions {
+        model: crate::agent::ext::empty_model_cell(),
         context: crate::agent::ext::test_host_context(),
         exts: vec![crate::agent::ext::tests::connect_stub(
             &crate::agent::ext::tests::before_request_stub(name, context),
@@ -1862,6 +1864,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: crate::agent::ext::empty_model_cell(),
         context: crate::agent::ext::test_host_context(),
         exts: vec![crate::agent::ext::tests::connect_stub(
             &crate::agent::ext::tests::write_stub_extension("crashy", crashes),
@@ -1912,6 +1915,7 @@ fn before_request_context_is_reused_once_on_an_overflow_retry() {
     let context = "carry this";
     let block = format!("[Extension context: ctx]\n{context}");
     let host = Extensions {
+        model: crate::agent::ext::empty_model_cell(),
         context: crate::agent::ext::test_host_context(),
         exts: vec![crate::agent::ext::tests::connect_stub(
             &crate::agent::ext::tests::recording_before_request_stub("ctx", context, &sink),

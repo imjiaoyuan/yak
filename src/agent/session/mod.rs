@@ -241,7 +241,10 @@ impl Session {
     /// keep history, rebuild the tool registry.
     pub fn switch_model(&mut self, qualified: &str) -> Result<(), String> {
         let model = crate::providers::resolve_model_by_id(qualified)?;
-        self.model = Some(model);
+        self.model = Some(model.clone());
+        // `model_request` frames from a `model: true` extension run on the
+        // session's own model: attach it the moment it exists
+        self.extensions.set_model(Some(model));
         self.rebuild_tools();
         Ok(())
     }

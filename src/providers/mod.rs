@@ -747,6 +747,7 @@ impl CacheTtl {
 }
 
 /// A model resolved from config, ready to execute a prompt.
+#[derive(Clone)]
 pub struct ResolvedModel {
     pub provider_name: String,
     pub kind: String,

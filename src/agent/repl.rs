@@ -1026,6 +1026,7 @@ fn repl_command(
                         if let Some(q) = cfg.default_model.clone()
                             && let Ok(m) = crate::providers::resolve_model_by_id(&q)
                         {
+                            session.extensions.set_model(Some(m.clone()));
                             session.model = Some(m);
                             session.rebuild_tools();
                             adopted = true;
@@ -1067,6 +1068,7 @@ fn repl_command(
                 && crate::providers::resolve_model_by_id(&qualified).is_err()
             {
                 session.model = None;
+                session.extensions.set_model(None);
                 session.rebuild_tools();
                 eprintln!(
                     "{}current model {qualified} no longer resolves — run /model{}",

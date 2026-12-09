@@ -60,12 +60,16 @@ pub(super) fn lossy_lines<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // one per channel the loop serves
 pub(super) fn reader_loop(
     stdout: impl std::io::Read,
     pending: &PendingMap,
     dead: &AtomicBool,
     tail: &Mutex<VecDeque<String>>,
     lanes: &Mutex<VecDeque<(String, String)>>,
+    model: &super::ModelCell,
+    model_allowed: bool,
+    writer: &std::sync::mpsc::Sender<String>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
@@ -85,6 +89,27 @@ pub(super) fn reader_loop(
             t.push_back(line);
             continue;
         };
+        // a typed frame FROM the child is the child asking the host for
+        // something (host request frames never come back on this pipe); lane
+        // chrome is typed and id-less and keeps its dedicated path below.
+        // Everything else with an id is a reply to a host request.
+        if let Some(kind) = value.get("type").and_then(Value::as_str)
+            && kind != "lane"
+        {
+            if kind == "model_request" {
+                let empty = Value::Null;
+                let id = value.get("id").unwrap_or(&empty);
+                let params = value.get("params").unwrap_or(&empty);
+                super::handle_model_request(model, model_allowed, id, params, writer);
+            } else if value.get("id").is_none() {
+                let mut t = crate::core::sync::lock(tail);
+                if t.len() >= TAIL_LINES {
+                    t.pop_front();
+                }
+                t.push_back(line);
+            }
+            continue;
+        }
         let Some(id) = value.get("id").and_then(Value::as_u64) else {
             // an id-less but well-formed frame: a lane status update an
             // extension streams while a call is in flight (see the subagent

@@ -52,6 +52,11 @@ pub struct ExtManifest {
     /// to the extension directory (nonempty, no `..`). Absent = the default
     /// `main.py` / executable `main` / `main.exe` resolution.
     pub entry: Option<String>,
+    /// whether the extension may ask the host for a model round
+    /// (`model_request`). Defaults to false: a model round costs tokens and
+    /// runs the session's billing, so it is a declared capability, not a
+    /// given. Script tools have no resident loop and cannot ask at all.
+    pub model: bool,
 }
 
 impl ExtManifest {
@@ -171,6 +176,11 @@ impl ExtManifest {
                 }
             }
             out.entry = Some(s.to_string());
+        }
+        if let Some(v) = value.get("model") {
+            out.model = v.as_bool().ok_or_else(|| {
+                format!("manifest {}: \"model\" must be a boolean", path.display())
+            })?;
         }
         Ok(out)
     }
