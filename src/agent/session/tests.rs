@@ -673,6 +673,7 @@ done
     );
     let context = crate::agent::ext::test_host_context();
     let extensions = crate::agent::ext::Extensions {
+        model: crate::agent::ext::empty_model_cell(),
         context: std::sync::Arc::clone(&context),
         exts: vec![crate::agent::ext::tests::connect_stub_ctx(
             &crate::agent::ext::tests::write_stub_extension("ctx_watch", &body),

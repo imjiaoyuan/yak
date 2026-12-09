@@ -88,6 +88,7 @@ An extension file may declare its identity, environment and launch command in an
 - `env` narrows every spawn of the extension to a small baseline (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`) plus the variables matching the patterns (`*` wildcard, exact otherwise). Absent — or no sidecar at all — inherits the full environment, as always. Declare only what the extension genuinely reads: a whitelist is a trust statement, and a sidecar without the extension file itself stays inert.
 - `command` is an optional nonempty array of strings: program first, then fixed arguments. The host appends the entry file path, then the tool argument in `arg-mode: argv`. This overrides the script header's `interpreter`, the default Python launcher and automatic Rust compilation. Tokens support `${ENV_VAR}` expansion. No shell parses them: paths with spaces stay one token, and shell operators have no special meaning. A bare program name resolves through the inherited `PATH`; use an absolute program path to pin a runtime. Relative program paths resolve from the agent's working directory, not the plugin directory.
 - `entry` is directory-only: a nonempty relative file path inside the extension directory, without `..` components. The selected file must exist. It can be non-executable when `command` is provided or when it is a manifest script tool; otherwise normal executable requirements apply. For an explicitly selected `main.py`, the existing Python default still applies. Single-file sidecars cannot declare `entry`.
+- `model` (boolean, default false) declares that this resident may send `model_request` frames — see [Model requests](#model-requests). Script tools have no resident loop and cannot ask, whatever their sidecar says.
 - Unknown keys are ignored; a malformed sidecar fails discovery loudly (it declares a security boundary — half-applying one is worse than refusing the plugin). The sidecar file is never scanned as an extension and does not claim the stem.
 
 `/reload` re-discovers and respawns everything, incrementally: a resident whose file and sidecar still carry the same fingerprint keeps running untouched (its child process, tool state and live progress survive the reload) — only new, changed and removed files are spawned and shut down. A broken or slow extension degrades alone: it warns dimly and mounts nothing; `/status` shows the failure reason. Extension stderr is kept in a 20-line diagnostics tail: stray stdout that is not valid protocol lands there too.
@@ -261,6 +262,16 @@ The host unwraps the envelope's `result` once. A string result prints as text, l
 No reply is expected (the request is already abandoned; answer if you like, the reply is dropped as unknown). Most extensions can ignore it: your call's deadline is what ends it. It exists for tools that own work of their own: stop child processes, release locks, then return early. An extension that only learns about it from its main loop hears it late, because that loop is blocked inside the call; `subagent.py` reads stdin on a second thread for exactly this reason.
 
 **`shutdown`**: `{"type": "shutdown"}` with no id; clean up and exit.
+
+**`model_request`** (extension → host; the one direction the child may start): with the sidecar's `"model": true` declared, you may ask the host for one model round on the session's own model:
+
+```json
+← {"id": "m1", "type": "model_request", "v": 1, "params": {"system": "...", "prompt": "..."}}
+→ {"id": "m1", "result": {"text": "..."}}
+→ {"id": "m1", "error": "model round failed: ..."}
+```
+
+`id` may be any JSON value — string ids keep it distinct from the host's own numeric request ids. `prompt` is required, `system` optional; the round is a plain completion (no tools, no history, no transcript entry), and its tokens bill to the session like any other request. This is the seam a compaction replacement (`compact` event), a distiller or an MCP-sampling bridge plugs into: a side-model call without shelling out to another `yak` process. Failures are loud: an undeclared extension, an empty model cell (the session has no model yet), a missing `prompt` or a provider error all answer `error`, never an empty success. The round runs on your extension's reader lane — while it runs, further host requests to you wait for it — and ctrl+c interrupts it like any other stream.
 
 ### Lane frames
 

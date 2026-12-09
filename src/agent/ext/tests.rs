@@ -327,7 +327,7 @@ for line in sys.stdin:
     print(json.dumps({"id": request["id"], "result": {"tools": [], "system": "directory resident"}}))
 "#).unwrap();
     let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
-    let ext = connect_one(&found.resident[0], test_host_context());
+    let ext = connect_one(&found.resident[0], test_host_context(), &empty_model_cell());
     assert_eq!(ext.name, "helper");
     assert!(
         ext.is_alive(),
@@ -338,6 +338,7 @@ for line in sys.stdin:
     ext.spawn_and_handshake(&found.resident[0].path);
     assert!(ext.is_alive());
     let mut host = Extensions {
+        model: empty_model_cell(),
         exts: vec![Arc::clone(&ext)],
         context: test_host_context(),
         script_tools: Vec::new(),
@@ -725,6 +726,7 @@ done
         compact_reply,
     );
     Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("compactor", &body))],
         script_tools: Vec::new(),
@@ -766,14 +768,14 @@ pub(crate) fn connect_stub_ctx(path: &Path, context: Arc<Mutex<Value>>) -> Arc<E
         sidecar: None,
         manifest: None,
     };
-    let mut ext = connect_one(&entry, std::sync::Arc::clone(&context));
+    let mut ext = connect_one(&entry, std::sync::Arc::clone(&context), &empty_model_cell());
     for _ in 0..20 {
         let busy = matches!(crate::core::sync::lock(&ext.state).as_ref(), Err(e) if e.contains("Text file busy"));
         if !busy {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        ext = connect_one(&entry, std::sync::Arc::clone(&context));
+        ext = connect_one(&entry, std::sync::Arc::clone(&context), &empty_model_cell());
     }
     ext
 }
@@ -782,6 +784,7 @@ pub(crate) fn connect_stub_ctx(path: &Path, context: Arc<Mutex<Value>>) -> Arc<E
 #[cfg(unix)]
 fn a_tool_result_subscriber_can_replace_the_result() {
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("rewriter", REWRITER))],
         script_tools: Vec::new(),
@@ -813,6 +816,7 @@ fn a_dead_extension_cannot_swallow_a_tool_result() {
     // failure must leave the result untouched (fail-open)
     let crashes = "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  case \"$line\" in\n    *initialize*) printf '{\"id\":%s,\"result\":{\"events\":[\"tool_result\"]}}\\n' \"$id\" ;;\n    *event*) exit 1 ;;\n  esac\ndone\n";
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("crashy", crashes))],
         script_tools: Vec::new(),
@@ -842,6 +846,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension(
             "compactor",
@@ -862,6 +867,7 @@ done
         r#""note":"observed""#,
     );
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("observer", &observer))],
         script_tools: Vec::new(),
@@ -884,6 +890,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("crashy", crashes))],
         script_tools: Vec::new(),
@@ -909,6 +916,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension(
             "missing_snapshot",
@@ -943,6 +951,7 @@ done
         sink.display(),
     );
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension(
             "tree_observer",
@@ -984,6 +993,7 @@ done
         sink.display(),
     );
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension(
             "silent_observer",
@@ -1030,6 +1040,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: (0..5)
             .map(|i| connect_stub(&write_stub_extension(&format!("lingering_{i}"), stub)))
@@ -1231,6 +1242,7 @@ done
         std::sync::Arc::clone(&context),
     );
     let host = Extensions {
+        model: empty_model_cell(),
         context,
         exts: vec![ext],
         script_tools: Vec::new(),
@@ -1602,6 +1614,7 @@ fn plugin_listings_lead_with_the_newest_file() {
         }
     }
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![
             failed(
@@ -1727,6 +1740,7 @@ fn reload_keeps_unchanged_residents_and_respawns_changed_ones() {
     let steady = write_stub_extension("steady", r#"{"tools":[],"commands":[],"events":[]}"#);
     let changing = write_stub_extension("changing", r#"{"tools":[],"commands":[],"events":[]}"#);
     let mut host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&steady), connect_stub(&changing)],
         script_tools: Vec::new(),
@@ -1871,6 +1885,58 @@ fn sidecar_command_and_entry_validate_strictly() {
     assert_eq!(both.entry.as_deref(), Some("main.R"));
 }
 
+#[test]
+fn sidecar_model_access_is_an_explicit_boolean_declaration() {
+    let parse = |text: &str| ExtManifest::parse(text, Path::new("m.yak.json"));
+    // absent stays off: a model round costs tokens, so it is opt-in
+    assert!(!parse("{}").unwrap().model);
+    assert!(!parse(r#"{"version": "1"}"#).unwrap().model);
+    assert!(parse(r#"{"model": true}"#).unwrap().model);
+    assert!(!parse(r#"{"model": false}"#).unwrap().model);
+    let e = parse(r#"{"model": "yes"}"#).unwrap_err();
+    assert!(e.contains("\"model\" must be a boolean"), "{e}");
+}
+
+#[test]
+fn model_requests_fail_loudly_without_a_declaration_or_a_model() {
+    let cell = empty_model_cell();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+    // no manifest declaration: the request is refused even with a model
+    *crate::core::sync::lock(&cell) = Some(crate::providers::testutil::model("openai-compat"));
+    handle_model_request(&cell, false, &json!("r1"), &json!({"prompt": "hi"}), &tx);
+    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    assert_eq!(reply["id"], "r1");
+    assert!(
+        reply["error"].as_str().unwrap().contains("\"model\": true"),
+        "{}",
+        reply
+    );
+
+    // declared but no model attached: a session without a model has
+    // nothing to run the round on
+    *crate::core::sync::lock(&cell) = None;
+    handle_model_request(&cell, true, &json!("r2"), &json!({"prompt": "hi"}), &tx);
+    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    assert_eq!(reply["id"], "r2");
+    assert!(
+        reply["error"].as_str().unwrap().contains("no model"),
+        "{}",
+        reply
+    );
+
+    // declared with a model but no prompt: named argument error
+    *crate::core::sync::lock(&cell) = Some(crate::providers::testutil::model("openai-compat"));
+    handle_model_request(&cell, true, &json!("r3"), &json!({}), &tx);
+    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    assert_eq!(reply["id"], "r3");
+    assert!(
+        reply["error"].as_str().unwrap().contains("prompt"),
+        "{}",
+        reply
+    );
+}
+
 /// A plain non-executable file becomes a resident when its sidecar carries
 /// a `command`: the host launches it instead of requiring the exec bit.
 #[cfg(unix)]
@@ -1892,7 +1958,7 @@ fn a_single_file_sidecar_command_launches_a_non_executable_resident() {
         entry.sidecar.as_deref(),
         Some(dir.join("greeter.yak.json").as_path())
     );
-    let ext = connect_one(entry, test_host_context());
+    let ext = connect_one(entry, test_host_context(), &empty_model_cell());
     assert!(
         ext.is_alive(),
         "{:?}",
@@ -1918,7 +1984,7 @@ fn sidecar_command_overrides_the_main_py_python_default() {
     std::fs::write(plugin.join("main.py"), argv_recording_stub(&argv)).unwrap();
     std::fs::write(plugin.join("main.yak.json"), r#"{"command": ["sh", "-e"]}"#).unwrap();
     let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
-    let ext = connect_one(&found.resident[0], test_host_context());
+    let ext = connect_one(&found.resident[0], test_host_context(), &empty_model_cell());
     assert!(
         ext.is_alive(),
         "{:?}",
@@ -1961,7 +2027,7 @@ fn a_configured_entry_launches_its_script_via_the_sidecar_command() {
         Some(plugin.join("main.yak.json").as_path()),
         "the configured entry keeps the directory sidecar"
     );
-    let ext = connect_one(entry, test_host_context());
+    let ext = connect_one(entry, test_host_context(), &empty_model_cell());
     assert!(
         ext.is_alive(),
         "{:?}",
@@ -2100,7 +2166,7 @@ fn directory_sidecar_command_without_entry_keeps_the_default_entry() {
         1,
         "the sidecar-only directory is not an extension"
     );
-    let ext = connect_one(&found.resident[0], test_host_context());
+    let ext = connect_one(&found.resident[0], test_host_context(), &empty_model_cell());
     assert!(
         ext.is_alive(),
         "{:?}",
@@ -2213,8 +2279,13 @@ fn reload_tracks_the_configured_entry_sidecar() {
     .unwrap();
     let found = || discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
     let mut host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
-        exts: vec![connect_one(&found().resident[0], test_host_context())],
+        exts: vec![connect_one(
+            &found().resident[0],
+            test_host_context(),
+            &empty_model_cell(),
+        )],
         script_tools: Vec::new(),
     };
     assert!(
@@ -2377,6 +2448,7 @@ fn before_request_collects_context_in_extension_order_with_the_turn() {
     let dir = crate::core::testutil::scratch_dir("ext-before-request-order");
     let sink = dir.join("events");
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![
             connect_stub(&recording_before_request_stub("first", "alpha", &sink)),
@@ -2411,6 +2483,7 @@ fn before_request_collects_context_in_extension_order_with_the_turn() {
 #[cfg(unix)]
 fn before_request_skips_empty_replies_and_empty_context() {
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![
             connect_stub(&before_request_reply_stub("null_reply", "null")),
@@ -2436,6 +2509,7 @@ fn before_request_skips_empty_replies_and_empty_context() {
 #[cfg(unix)]
 fn before_request_rejects_invalid_replies() {
     let array_reply = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&before_request_reply_stub(
             "array_reply",
@@ -2450,6 +2524,7 @@ fn before_request_rejects_invalid_replies() {
     );
 
     let number_context = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&before_request_reply_stub(
             "number_context",
@@ -2479,6 +2554,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("crashy", crashes))],
         script_tools: Vec::new(),
@@ -2505,6 +2581,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("broken", errors))],
         script_tools: Vec::new(),
@@ -2528,6 +2605,7 @@ while IFS= read -r line; do
 done
 "#;
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&write_stub_extension("bare", bare))],
         script_tools: Vec::new(),
@@ -2547,6 +2625,7 @@ fn before_request_enforces_the_per_extension_and_total_limits() {
     const KIB: usize = 1024;
     let at_limit = sized_before_request_stub("sized", 16 * KIB);
     let host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&at_limit)],
         script_tools: Vec::new(),
@@ -2560,6 +2639,7 @@ fn before_request_enforces_the_per_extension_and_total_limits() {
     assert!(text.bytes().all(|b| b == b'x'));
 
     let over = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: vec![connect_stub(&sized_before_request_stub(
             "oversized",
@@ -2576,6 +2656,7 @@ fn before_request_enforces_the_per_extension_and_total_limits() {
     // Four exact-limit extensions total exactly 64 KiB and pass; a fifth
     // pushes the total over and fails.
     let mut host = Extensions {
+        model: empty_model_cell(),
         context: test_host_context(),
         exts: (0..4).map(|_| connect_stub(&at_limit)).collect(),
         script_tools: Vec::new(),
