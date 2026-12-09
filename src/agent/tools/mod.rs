@@ -377,23 +377,6 @@ pub(crate) fn truncate_marked(text: &str, max_lines: usize, max_bytes: usize) ->
     truncate_with_marker(text, max_lines, max_bytes, MAX_TOKENS, "output truncated")
 }
 
-/// Marked truncation with a caller-supplied token budget, including the
-/// structured query path where repeat folding must never change the data.
-pub(crate) fn truncate_marked_budgeted(
-    text: &str,
-    max_lines: usize,
-    max_bytes: usize,
-    max_tokens: u64,
-) -> String {
-    truncate_with_marker(
-        text,
-        max_lines,
-        max_bytes,
-        max_tokens,
-        "output truncated to fit the context window",
-    )
-}
-
 fn truncate_with_marker(
     text: &str,
     max_lines: usize,
@@ -675,7 +658,6 @@ pub(crate) fn resolve_path(cwd: &Path, arg: &str) -> PathBuf {
 
 mod bash;
 mod edit;
-mod jq;
 mod read;
 mod write;
 
