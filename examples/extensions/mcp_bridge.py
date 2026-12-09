@@ -56,9 +56,10 @@ Honest limits, by design:
     read) and `<server>__resource` (one `resources/read`; text is passed
     through, a blob is rendered as its type and size with the bytes left on
     the server). Prompts and sampling stay untranslated.
-  - Tool schemas pass through as-is (inputSchema → parameters); a server
-    shipping a non-object schema is exposed as a no-argument tool rather
-    than dropping the server.
+  - Tool schemas pass through as-is (inputSchema → parameters), whatever
+    JSON Schema shape the server ships; only a missing or non-object
+    inputSchema becomes a no-argument tool, rather than dropping the
+    server.
   - `tools` in an entry filters its tools before they mount:
     `{"only": ["search*"], "except": ["*_admin"]}` (fnmatch against the
     MCP-side name). A tool the filter dropped errors at call time like any
@@ -70,17 +71,37 @@ Honest limits, by design:
     a server shipping forty tools costs two schemas instead of forty. The
     call validates against the filtered listing and forwards exactly like
     a mounted tool; the search runs off the warm cache and starts no
-    child. The tool list still refreshes on drift whenever a call does
-    start the server. A cold deferred server — no cache yet — costs no
-    handshake at mount either: the child starts on its first search or
-    call, which fills the cache.
+    child. The two resource tools ride along: prospectively on a cold
+    mount, for real once the cache knows the capability. The tool list
+    still refreshes on drift whenever a call does start the server. A
+    cold deferred server — no cache yet — costs no handshake at mount
+    either: the child starts on its first search or call, which fills
+    the cache.
   - `tool_timeout` is not per tool: the bridge asks for none, so the
-    config `extensions.tool_timeout` (120s default) bounds every call.
+    config `extensions.tool_timeout` (120s default) bounds every call. An
+    entry may override the bridge's own deadlines in seconds:
+    `init_timeout` (the initialize handshake and listing round trips,
+    default 10) and `call_timeout` (one tools/call or resources read,
+    default 30).
 
-Deadlines: initialize a server waits 10s; a tools/call waits 30s and then
-errors the call, sending `notifications/cancelled` for the id (a stdio
-server may ignore it — the id has left the pending map either way, so a
-late reply is dropped as unknown).
+Protocol: the bridge offers 2025-06-18 and accepts any version it knows
+(2025-03-26, 2024-11-05); a server answering an unknown version fails its
+handshake with a clear reason instead of running half-translated. The
+negotiated version rides the `MCP-Protocol-Version` header on HTTP. A
+stdio server whose child dies is restarted on its next call; an HTTP
+server that answers 404 (the spec's session-terminated code) has its
+session re-initialized on the next call too. A `notifications/
+tools/list_changed` from any server re-reads its listing and refreshes
+the cache. A stdio server's stderr is drained and logged, so a crash
+says why. A tools/call result with `isError` passes its content through
+as the tool output the server intended the model to see (the spec's own
+shape), and `structuredContent` rides after the content blocks.
+
+Deadlines: initialize a server waits the entry's `init_timeout` (10s); a
+tools/call waits its `call_timeout` (30s) and then errors the call,
+sending `notifications/cancelled` for the id (a stdio server may ignore
+it — the id has left the pending map either way, so a late reply is
+dropped as unknown).
 """
 
 import fnmatch
@@ -101,6 +122,9 @@ CONFIG_NAME = "config.json"
 CACHE_NAME = "cache.json"
 RESOURCE_BYTES = 48000   # one rendered resource read: text cut to this size
 PROTOCOL_VERSION = "2025-06-18"
+# versions the bridge knows how to speak; anything else fails the
+# handshake instead of running half-translated
+SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
 # CDN firewalls (Cloudflare's own, error 1010) drop the python-urllib
 # default user agent, so every request carries a real one.
@@ -136,6 +160,7 @@ class StdioTransport:
         self.next_id = 0
         self.pending = {}          # jsonrpc id -> (Event, reply-slot)
         self.plock = threading.Lock()
+        self.list_changed = False  # a notifications/tools/list_changed arrived
 
     # lifecycle
 
@@ -148,12 +173,33 @@ class StdioTransport:
         try:
             self.proc = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, env=env)
+                stderr=subprocess.PIPE, env=env)
         except FileNotFoundError:
             raise RuntimeError(f"'{cmd}' not found")
         except OSError as e:
             raise RuntimeError(f"spawn failed: {e}")
         threading.Thread(target=self._read_loop, daemon=True).start()
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+    def is_dead(self):
+        """Whether the child has exited: the caller restarts the server
+        on its next call instead of failing forever."""
+        return self.proc is None or self.proc.poll() is not None
+
+    def take_list_changed(self):
+        """Consume a pending tools-changed announcement."""
+        if not self.list_changed:
+            return False
+        self.list_changed = False
+        return True
+
+    def _drain_stderr(self):
+        """Server stderr into the log: a crashing server gets to say why
+        instead of vanishing into /dev/null."""
+        for raw in self.proc.stderr:
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                log(f"{self.name} [server] {line[:500]}")
 
     def close(self):
         if self.proc and self.proc.poll() is None:
@@ -186,7 +232,9 @@ class StdioTransport:
             except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
             rid = msg.get("id")
-            if rid is None:            # a notification from the server; ignored
+            if rid is None:            # a notification from the server
+                if msg.get("method") == "notifications/tools/list_changed":
+                    self.list_changed = True
                 continue
             with self.plock:
                 waiter = self.pending.pop(rid, None)
@@ -199,7 +247,10 @@ class StdioTransport:
 
     def request(self, method, params, timeout):
         """One JSON-RPC round. Returns the result object, or None on
-        timeout/death/error (the caller decides how loud that gets)."""
+        failure — `last_error_kind` says which: "dead" (the child is gone
+        or the round was cut by its death), "timeout", or "error" (the
+        server answered with a JSON-RPC error)."""
+        self.last_error_kind = "dead"
         if not self.proc or self.proc.poll() is not None:
             return None
         self.next_id += 1
@@ -219,13 +270,17 @@ class StdioTransport:
                 self.pending.pop(rid, None)
             return None
         if not ready.wait(timeout):
+            self.last_error_kind = "timeout"
             with self.plock:
                 self.pending.pop(rid, None)
             self.notify("notifications/cancelled",
                         {"requestId": rid, "reason": "timeout"})
             return None
         result = slot[0] if slot else None
+        if result is None:
+            self.last_error_kind = "dead"   # pending failed by the child's death
         if isinstance(result, dict) and "__error__" in result:
+            self.last_error_kind = "error"
             log(f"{self.name}: {method} error: {result['__error__']}")
             return None
         return result
@@ -251,6 +306,9 @@ class HttpTransport:
         self.url = ""
         self.headers = {}
         self.session_id = None
+        self.expired = False       # a 404 said the session has ended
+        self.list_changed = False
+        self.protocol_version = PROTOCOL_VERSION
         self.next_id = 0
 
     # lifecycle
@@ -276,6 +334,18 @@ class HttpTransport:
         except (urllib.error.URLError, OSError):
             pass
 
+    def is_dead(self):
+        """An expired session cannot carry another request: the caller
+        re-initializes the server on its next call."""
+        return self.expired
+
+    def take_list_changed(self):
+        """Consume a pending tools-changed announcement."""
+        if not self.list_changed:
+            return False
+        self.list_changed = False
+        return True
+
     # jsonrpc plumbing
 
     def _post(self, frame, timeout, expect_reply):
@@ -283,7 +353,7 @@ class HttpTransport:
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "application/json, text/event-stream"
         headers["User-Agent"] = USER_AGENT
-        headers[PROTOCOL_VERSION_HEADER] = PROTOCOL_VERSION
+        headers[PROTOCOL_VERSION_HEADER] = self.protocol_version
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(
@@ -303,7 +373,8 @@ class HttpTransport:
 
     def _sse_reply(self, stream, rid):
         """Read the response stream until the frame carrying our id shows
-        up. Server-initiated messages on the way are ignored."""
+        up. Server-initiated notifications are watched for a tools change;
+        other server-initiated messages are ignored."""
         data = []
         for line in stream:
             line = line.decode("utf-8", "replace").rstrip("\r\n")
@@ -311,8 +382,11 @@ class HttpTransport:
                 if data:
                     msg = self._parse("\n".join(data))
                     data = []
-                    if isinstance(msg, dict) and msg.get("id") == rid:
-                        return msg
+                    if isinstance(msg, dict):
+                        if msg.get("id") == rid:
+                            return msg
+                        if msg.get("method") == "notifications/tools/list_changed":
+                            self.list_changed = True
                 continue
             if line.startswith("data:"):
                 data.append(line[5:].lstrip())
@@ -327,7 +401,10 @@ class HttpTransport:
 
     def request(self, method, params, timeout):
         """One JSON-RPC round over HTTP. Same contract as the stdio
-        transport: the result object, or None (logged) on any failure."""
+        transport, plus `last_error_kind`: "session_expired" (a 404 —
+        the spec's session-terminated answer), "timeout", "dead", or
+        "error"."""
+        self.last_error_kind = "error"
         self.next_id += 1
         rid = self.next_id
         frame = {"jsonrpc": "2.0", "id": rid, "method": method,
@@ -335,10 +412,15 @@ class HttpTransport:
         try:
             reply = self._post(frame, timeout, True)
         except urllib.error.HTTPError as e:
+            if e.code == 404:
+                self.expired = True      # the session has ended
+                self.last_error_kind = "session_expired"
             log(f"{self.name}: {method} failed: HTTP {e.code} {e.reason}")
             return None
         except (urllib.error.URLError, TimeoutError, OSError,
                 json.JSONDecodeError, UnicodeDecodeError) as e:
+            self.last_error_kind = ("timeout" if isinstance(e, TimeoutError)
+                                    else "error")
             log(f"{self.name}: {method} failed: {e}")
             return None
         if not isinstance(reply, dict):
@@ -370,16 +452,35 @@ class Server:
         self.slock = threading.Lock()
         self.listing = None      # fresh tools/list of the latest lazy start
         self.has_resources = False   # set by the handshake, or by the cache entry
+        self.init_timeout = self._deadline("init_timeout", INIT_TIMEOUT)
+        self.call_timeout = self._deadline("call_timeout", CALL_TIMEOUT)
+
+    def _deadline(self, key, default):
+        """A per-entry deadline override in seconds; a bad value fails
+        loudly instead of silently inheriting the default."""
+        value = self.spec.get(key)
+        if value is None:
+            return default
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise RuntimeError(
+                f"server '{self.name}': {key} must be a positive number of seconds")
+        return float(value)
 
     def ensure(self):
-        """Spawn and handshake a lazily mounted server on its first call.
+        """Spawn and handshake a lazily mounted server on its first call,
+        or revive a dead one (a crashed child, an expired HTTP session).
         True means requests can go through; a failure is logged here and
         answered as a call error by the caller."""
-        if self.transport is not None:
+        if self.transport is not None and not self.transport.is_dead():
             return True
         with self.slock:
-            if self.transport is not None:
+            if self.transport is not None and not self.transport.is_dead():
                 return True
+            if self.transport is not None:
+                self.transport.close()
+                self.transport = None
+                self.listing = None
+                log(f"server '{self.name}' down; restarting on this call")
             try:
                 self.listing = self.start()
                 return True
@@ -411,10 +512,20 @@ class Server:
             "capabilities": {},
             "clientInfo": {"name": "yak-mcp-bridge", "version": "1"},
         }
-        result = self.transport.request("initialize", params, INIT_TIMEOUT)
+        result = self.transport.request("initialize", params, self.init_timeout)
         if result is None:
             raise RuntimeError("initialize handshake timed out")
-        caps = result.get("capabilities") if isinstance(result, dict) else None
+        if not isinstance(result, dict):
+            raise RuntimeError("initialize returned no result object")
+        version = result.get("protocolVersion")
+        if version not in SUPPORTED_VERSIONS:
+            self.transport.close()
+            self.transport = None
+            raise RuntimeError(
+                f"server speaks protocol {version!r}; the bridge supports "
+                f"{', '.join(SUPPORTED_VERSIONS)}")
+        self.transport.protocol_version = version
+        caps = result.get("capabilities")
         self.has_resources = isinstance(caps, dict) and isinstance(caps.get("resources"), dict)
         self.transport.notify("notifications/initialized", {})
         return self.list_tools()
@@ -426,7 +537,7 @@ class Server:
         tools, cursor = [], None
         for _ in range(1000):
             params = {} if cursor is None else {"cursor": cursor}
-            page = self.transport.request("tools/list", params, INIT_TIMEOUT)
+            page = self.transport.request("tools/list", params, self.init_timeout)
             if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
                 raise RuntimeError("tools/list returned a malformed page")
             tools.extend(page["tools"])
@@ -450,7 +561,7 @@ class Server:
             cursor = None
             for _ in range(1000):
                 params = {} if cursor is None else {"cursor": cursor}
-                page = self.transport.request(method, params, INIT_TIMEOUT)
+                page = self.transport.request(method, params, self.init_timeout)
                 if not isinstance(page, dict) or not isinstance(page.get(key), list):
                     raise RuntimeError(f"{self.name}: {method} returned a malformed page")
                 into.extend(page[key])
@@ -470,12 +581,43 @@ class Server:
             raise RuntimeError(f"{self.name} declares no resources capability")
         if not isinstance(uri, str) or not uri:
             raise RuntimeError("resource uri must be a nonempty string")
-        return self.transport.request("resources/read", {"uri": uri}, CALL_TIMEOUT)
+        return self.request_retrying("resources/read", {"uri": uri}, self.call_timeout)
 
     def request(self, method, params, timeout):
         if self.transport is None:
             return None
         return self.transport.request(method, params, timeout)
+
+    def request_retrying(self, method, params, timeout):
+        """One request; when the round failed because the child died or
+        the HTTP session expired — not when the server was merely slow —
+        revive the server and try once more, so a reply racing a crash
+        does not cost the call."""
+        result = self.request(method, params, timeout)
+        transport = self.transport
+        if result is not None or transport is None:
+            return result
+        kind = getattr(transport, "last_error_kind", "error")
+        if kind not in ("dead", "session_expired"):
+            return result
+        log(f"server '{self.name}' {kind}; reviving for a retry of {method}")
+        if not self.ensure():
+            return None
+        return self.request(method, params, timeout)
+
+    def poll_changed(self):
+        """A live server that announced tools/list_changed: re-read the
+        listing so the cache can catch up. Returns the fresh listing, or
+        None when there was no announcement or the refresh failed."""
+        if self.transport is None or self.transport.is_dead():
+            return None
+        if not self.transport.take_list_changed():
+            return None
+        try:
+            return self.list_tools()
+        except RuntimeError as e:
+            log(f"{self.name}: tools/list refresh after the change failed: {e}")
+            return None
 
     def notify(self, method, params):
         if self.transport is not None:
@@ -487,21 +629,42 @@ class Server:
 
 
 def text_of(result):
-    """Join an MCP tools/call result's text pieces; non-text content is
-    represented by its type so nothing silently vanishes."""
+    """Flatten a tools/call result to text. Text passes through; images
+    and audio stay behind as typed markers; a resource_link or an embedded
+    resource is rendered by uri and text so the model can follow up through
+    the resource tools. structuredContent rides after the content blocks.
+    Returns (text, is_error): an isError result keeps its content, since
+    the content is what the server wanted the model to see."""
     out = []
     for block in (result or {}).get("content") or []:
         if not isinstance(block, dict):
             continue
-        if block.get("type") == "text":
+        btype = block.get("type")
+        if btype == "text":
             out.append(block.get("text", ""))
-        elif block.get("type") == "image":
-            out.append("[image omitted]")
+        elif btype == "resource_link":
+            out.append(f"[resource_link {block.get('uri', '?')}]")
+        elif btype == "resource":
+            inner = block.get("resource")
+            if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                out.append(f"[resource {inner.get('uri', '?')}]\n{inner['text']}")
+            elif isinstance(inner, dict):
+                out.append(f"[resource {inner.get('uri', '?')} — blob left on the server]")
+            else:
+                out.append("[resource]")
+        elif btype in ("image", "audio"):
+            mime = block.get("mimeType")
+            out.append(f"[{btype}{f' {mime}' if isinstance(mime, str) else ''} omitted]")
         else:
-            out.append(f"[{block.get('type', 'content')}]")
-    if (result or {}).get("isError"):
-        return None, "\n".join(out) or "tool reported an error"
-    return "\n".join(out), None
+            out.append(f"[{btype or 'content'}]")
+    text = "\n".join(out)
+    structured = (result or {}).get("structuredContent")
+    if isinstance(structured, (dict, list)):
+        piece = json.dumps(structured, ensure_ascii=False)
+        if len(piece) > RESOURCE_BYTES:
+            piece = piece[:RESOURCE_BYTES] + " …[structuredContent truncated]"
+        text = f"{text}\n[structuredContent]\n{piece}" if text else piece
+    return text, bool((result or {}).get("isError"))
 
 
 def load_config():
@@ -731,7 +894,11 @@ def main():
             continue
         admit = tool_filter(spec, name)
         cfg_admits[name] = admit
-        srv = Server(name, spec)
+        try:
+            srv = Server(name, spec)
+        except RuntimeError as e:
+            log(str(e))
+            continue
         key = spec_key(spec)
         entry = cache.get(name)
         listing = (entry.get("tools")
@@ -745,8 +912,11 @@ def main():
             if spec.get("defer") is True:
                 # a cold deferred server starts on its first search or call:
                 # mounting costs no handshake and no child, and fills the
-                # cache then
+                # cache then. Its resource capability is not known yet, so
+                # the two resource tools mount prospectively and decide at
+                # call time.
                 servers[name] = srv
+                tools.extend(resource_tools(name))
                 tools.extend(deferred_tools(name))
                 continue
             try:
@@ -770,7 +940,7 @@ def main():
             if not admit(tname):
                 continue
             schema = t.get("inputSchema")
-            if not (isinstance(schema, dict) and schema.get("type") == "object"):
+            if not isinstance(schema, dict):
                 schema = {"type": "object", "properties": {},
                           "additionalProperties": True}
             tools.append({
@@ -854,11 +1024,6 @@ def main():
             elif mid is not None:
                 reply({"id": mid, "result": None})
             continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        mid, kind = msg.get("id"), msg.get("type")
         if kind == "shutdown":
             break
         elif kind == "call_tool":
@@ -966,19 +1131,20 @@ def main():
                     save_cache(cache)
                 entry["resources"] = srv.has_resources
                 srv.listing = None
-            result = srv.request(
+            result = srv.request_retrying(
                 "tools/call",
                 {"name": tname, "arguments": call_args},
-                CALL_TIMEOUT)
+                srv.call_timeout)
             if result is None:
                 reply({"id": mid,
                        "error": f"mcp server '{sname}' did not answer"})
                 continue
-            text, err = text_of(result)
-            if err is not None:
-                reply({"id": mid, "error": err})
-            else:
-                reply({"id": mid, "result": text})
+            text, is_error = text_of(result)
+            # an isError result keeps its content as the tool output: the
+            # content is the failure the server wanted the model to see
+            reply({"id": mid, "result": text})
+            if is_error:
+                log(f"{sname}__{tname} reported an error")
         elif kind == "interrupt":
             # the host abandoned a call: the transport has already sent
             # notifications/cancelled on its own timeout, so all that is
@@ -987,6 +1153,15 @@ def main():
                 reply({"id": mid, "result": None})
         elif mid is not None:
             reply({"id": mid, "result": None})
+        # a server that announced tools/list_changed between calls: catch
+        # the cache up while the server is still warm
+        for s in servers.values():
+            fresh = s.poll_changed()
+            if fresh is not None:
+                entry = cache.get(s.name)
+                if isinstance(entry, dict) and entry.get("tools") != fresh:
+                    entry["tools"] = fresh
+                    save_cache(cache)
 
     for srv in servers.values():
         srv.stop()
