@@ -105,11 +105,31 @@ class CompactModelTests(NodeExtensionCase):
         threads.mkdir(parents=True)
         turns = [
             {"id": "t1", "prompt": "fix the failing test",
-             "response": "Fixed by removing the stale import in core.rs."},
+             "response": "Fixed by removing the stale import in core.rs.",
+             "messages": [
+                 {"role": "user", "text": "fix the failing test",
+                  "attachments": [{"mime_type": "image/png", "path": "/tmp/shot.png"}]},
+                 {"role": "assistant", "text": "Reading the failure first.",
+                  "tool_calls": [{"id": "c1", "name": "bash",
+                                  "arguments": {"command": "cargo test core"}}]},
+                 {"role": "tool_result", "call_id": "c1", "name": "bash",
+                  "content": "test core::import ... FAILED\nsecond line dropped"},
+                 {"role": "tool_result", "call_id": "c2", "name": "edit",
+                  "content": "refused: read-only tier",
+                  "error": "refused"},
+                 {"role": "assistant", "text": "Fixed by removing the stale import in core.rs.",
+                  "tool_calls": []},
+             ]},
             {"id": "sibling", "parent": "t1", "prompt": "abandoned branch",
              "response": "this turn left the active branch"},
             {"id": "t2", "parent": "t1", "prompt": "now commit it",
-             "response": "Committed as 'fix core import'."},
+             "response": "Committed as 'fix core import'.",
+             "messages": [
+                 {"role": "summary", "text": "earlier work: setup"},
+                 {"role": "user", "text": "now commit it"},
+                 {"role": "assistant", "text": "Committed as 'fix core import'.",
+                  "tool_calls": []},
+             ]},
         ]
         with (threads / "01H.jsonl").open("w") as f:
             for t in turns:
@@ -131,8 +151,18 @@ class CompactModelTests(NodeExtensionCase):
         # the summary was built from the active branch only: the abandoned
         # sibling turn is absent from the prompt the model saw
         prompt = seen_prompts[0]
+        # full wire fidelity: user text, the tool call with its arguments,
+        # each tool result's first line, an error marker, an attachment by
+        # reference (never its bytes), and a previous summary folded in place
         self.assertIn("fix the failing test", prompt)
+        self.assertIn("[tool call bash {\"command\":\"cargo test core\"}]", prompt)
+        self.assertIn("[bash] test core::import ... FAILED", prompt)
+        self.assertIn("[edit [error]] refused: read-only tier", prompt)
+        self.assertIn("[attachment image/png /tmp/shot.png]", prompt)
+        self.assertNotIn("second line dropped", prompt)
+        self.assertIn("## earlier summary\nearlier work: setup", prompt)
         self.assertIn("Committed as", prompt)
+        # the abandoned sibling is not part of the active branch
         self.assertNotIn("abandoned branch", prompt)
         # lane chrome reported the work while it ran
         self.assertTrue(any("compacting" in l["text"] for l in lanes), lanes)
