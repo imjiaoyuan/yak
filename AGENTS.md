@@ -74,6 +74,8 @@ Reuse these handwritten helpers:
 | `core/args.rs` | argument parsing and reference-shaped help |
 | `b64.rs`, `core/sha256.rs` | base64, SHA-256 for OAuth PKCE |
 | `core/db.rs`, `jsonfmt.rs` | monotonic ULIDs/turn timestamps, reference-style JSON |
+| `core/fsx.rs` | atomic same-directory replace and 0600 private writes for state, config and transcripts |
+| `core/sync.rs` | the one mutex poisoning policy, `lock`, used across the tree |
 | `core/text.rs`, `core/paths.rs` | character boundaries, truncation, ANSI stripping; `ancestors`/`nearest_dir_up`/`nearest_project_dir` walks shared by discovery |
 | `core/render_md/` | streaming/replay Markdown with CJK widths and setext lookahead |
 | `core/bmp.rs`, `core/pngenc.rs` | clipboard BMP-to-PNG encoding |
