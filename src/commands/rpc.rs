@@ -812,12 +812,9 @@ fn switch_session(session: &mut Session, raw: &str) -> Result<(), String> {
         .store
         .as_ref()
         .ok_or("this rpc process runs --no-session")?;
-    let cwd = session.cwd.display().to_string();
-    let Some(cid) = store.resolve_thread(raw, Some(&cwd))? else {
-        return Err(format!(
-            "session id or prefix '{raw}' matches nothing (or is ambiguous)"
-        ));
-    };
+    // no terminal to answer on: an ambiguous prefix comes back as the error
+    // naming its candidates, which the client can put in front of its user
+    let cid = crate::commands::threads::resolve_or_explain(store, &session.cwd, raw)?;
     let turns = store.read_thread(&cid)?;
     session.restore_thread(&cid, &turns)?;
     session.prune_seed_to_fit();
