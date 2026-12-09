@@ -1,0 +1,937 @@
+//! The agent session: one model + tools + accumulated history, driving
+//! tasks and persisting turns. Shared by the one-shot CLI and the REPL.
+
+use std::path::PathBuf;
+
+use crate::agent::approval::{self, ApprovalConfig};
+use crate::agent::compact::CompactConfig;
+use crate::agent::{
+    AgentOptions, AgentUpdate, ApprovalRequest, ApprovalResponse, RunCallbacks, RunRequest,
+    run_agent,
+};
+use crate::core::threads::{self, StoredTurn};
+use crate::providers::{Msg, ResolvedModel};
+
+/// The one builder for the [`AgentOptions`] both `run_task` paths share.
+/// It takes fields, not the session: a `&Session` borrow would live as
+/// long as the returned hooks reference and lock out the `&mut self.seed`
+/// and `&mut self.approval` the same call still needs, while disjoint
+/// field borrows coexist with them.
+#[allow(clippy::too_many_arguments)] // the fields are AgentOptions' own
+fn agent_opts<'a>(
+    max_request_bytes: usize,
+    system: Option<&'a str>,
+    cwd: &std::path::Path,
+    stream: bool,
+    compact: &CompactConfig,
+    reasoning: Option<&str>,
+    hooks: &'a crate::agent::ext::Extensions,
+    cache_key: &'a str,
+    cache_anchor: Option<usize>,
+    cache_ttl: Option<crate::providers::CacheTtl>,
+) -> AgentOptions<'a> {
+    AgentOptions {
+        max_request_bytes,
+        system,
+        cwd: cwd.to_path_buf(),
+        stream,
+        compact: Some(compact.clone()),
+        reasoning: reasoning.map(str::to_string),
+        hooks,
+        cache_key: Some(cache_key),
+        cache_anchor,
+        cache_ttl,
+    }
+}
+
+/// Everything one agent task needs; the interactive REPL reuses this across
+/// tasks, evolving `seed`/`conversation_id`/`approval` as it goes.
+pub struct Session {
+    /// The active model. None until `/login` or `/model` sets one: a fresh
+    /// install has no stored default, and the REPL still has to open so those
+    /// commands are reachable. `run_task` fails loudly while it is None.
+    pub model: Option<ResolvedModel>,
+    pub tools: Vec<Box<dyn crate::agent::tools::Tool>>,
+    pub system: Option<String>,
+    pub cwd: PathBuf,
+    /// ceiling on one serialized request body; a gateway in front of the
+    /// model may refuse far less than the provider documents
+    pub max_request_bytes: usize,
+    pub stream: bool,
+    pub compact: CompactConfig,
+    /// how long to ask the provider to hold this conversation's prompt-cache
+    /// entries (`agent.cache_ttl`); None uses the provider's own default
+    pub cache_ttl: Option<crate::providers::CacheTtl>,
+    /// None when --no-session was asked: the flag's whole effect is that no
+    /// store exists to write to
+    pub store: Option<threads::Store>,
+    pub approval: ApprovalConfig,
+    pub conversation_id: Option<String>,
+    /// opaque id sent as `prompt_cache_key` so a gateway keeps this
+    /// conversation on one cache replica; distinct from `conversation_id`,
+    /// which is a thread filename and only exists once a turn is persisted
+    pub cache_key: String,
+    pub seed: Vec<Msg>,
+    /// the turn id the next persisted round continues: None is the linear
+    /// rule (the round follows the thread's last line), Some names the turn
+    /// a `/tree` jump landed on, so the rounds after it branch the thread
+    /// instead of extending it. Cleared when the conversation is left for a
+    /// fresh one (`/clear`, a resume) — a new thread has no parent to name.
+    pub branch_parent: Option<String>,
+    /// reasoning effort level; None sends no parameter
+    pub thinking: Option<String>,
+    /// the extension host: user executables registering tools (and, later,
+    /// commands and event hooks); re-mounted by [`Session::rebuild_tools`]
+    pub extensions: crate::agent::ext::Extensions,
+    /// cumulative usage across the session, for `/status`: every field a round
+    /// reports, folded through `Usage::add` so the cache split survives to the
+    /// end of the run instead of counting as one undifferentiated input total
+    pub usage: crate::core::http::Usage,
+    /// the latest model round's usage: a per-turn cache view the cumulative
+    /// totals cannot show (a compaction or prefix change makes one round a
+    /// full miss while the session average stays high)
+    pub last_usage: Option<crate::core::http::Usage>,
+    /// Occupancy calibration, independent of the last round's billing report.
+    pub context_marker: Option<(usize, crate::core::http::Usage)>,
+    /// `--json`: write the task as a line-delimited JSON event stream instead
+    /// of driving the terminal UI (one-shot mode only)
+    pub json: bool,
+    /// `--approval allow`: answer approval prompts with allow instead of
+    /// failing closed. Meant for unattended children (a subagent has no
+    /// terminal to answer at); the interactive path never sets it.
+    pub unattended_allow: bool,
+    /// the last persistence failure, kept sticky: the run continues in
+    /// memory, but the banner and /status must say the transcript is not
+    /// being written — a disk-full session that looks healthy is lost work
+    /// nobody noticed until /resume
+    pub persist_error: Option<String>,
+    /// the last persisted round's turn id: context frames carry it so a
+    /// resident can name the exact turn it saw (`agent_end`'s review target)
+    pub last_turn: Option<String>,
+}
+
+impl Session {
+    /// A resumed thread can already be over the window. Project its
+    /// oversized tool results down before the first request — the very cut
+    /// the loop's own prune would make at the first turn end, only silent, so
+    /// resuming a big thread does not repeat that notice turn after turn. A
+    /// thread that fits costs one estimate.
+    pub fn prune_seed_to_fit(&mut self) {
+        if self.seed.is_empty() {
+            return;
+        }
+        let estimate = crate::agent::compact::estimate_tokens(&self.seed, None);
+        // a resumed thread is priced against the model's real window when one
+        // is recorded, else the configured fallback
+        let trigger = crate::agent::compact::effective_trigger(
+            self.compact.trigger_tokens,
+            self.model.as_ref().and_then(|m| m.context_window),
+        );
+        if crate::agent::compact::should_compact(estimate, trigger) {
+            crate::agent::compact::prune_tool_results(&mut self.seed);
+            self.context_marker = None;
+        }
+    }
+
+    /// How much of the carried history the previous request in this
+    /// conversation already sent, as a prefix length — what the next run
+    /// starts its cache breakpoints from. None on a session's first task:
+    /// nothing was sent yet, and a marker on a prefix no request ever carried
+    /// is a breakpoint the provider cannot match.
+    pub fn cache_anchor(&self) -> Option<usize> {
+        (!self.seed.is_empty()).then_some(self.seed.len())
+    }
+
+    /// Reset the in-memory session: drop history, forget the conversation id
+    /// and token counters (picked up again from a thread on the next resume).
+    /// The stored log is untouched.
+    pub fn clear(&mut self) {
+        self.seed.clear();
+        self.conversation_id = None;
+        self.branch_parent = None;
+        self.last_turn = None;
+        self.usage = crate::core::http::Usage::default();
+        self.last_usage = None;
+        self.context_marker = None;
+        self.refresh_extension_context();
+    }
+
+    /// One occupancy projection for terminal extensions and RPC clients.
+    pub fn context_stats(&self) -> crate::agent::context::ContextStats {
+        let tools: Vec<_> = self
+            .tools
+            .iter()
+            .map(|tool| crate::providers::ToolDef {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters(),
+            })
+            .collect();
+        crate::agent::context::measure(
+            self.system.as_deref(),
+            &tools,
+            &self.seed,
+            self.context_marker,
+            self.model.as_ref().and_then(|m| m.context_window),
+            &self.compact,
+        )
+    }
+
+    /// The task-boundary session snapshot supplied to resident extensions.
+    pub fn context_json(&self) -> serde_json::Value {
+        let context = self.context_stats();
+        serde_json::json!({
+            "thread": self.conversation_id.as_deref(),
+            "turn": self.last_turn.as_deref(),
+            "persist_error": self.persist_error.as_deref(),
+            "cwd": self.cwd,
+            "model": self.model.as_ref().map(|model| model.model_id.clone()),
+            "qualified_model": self.model.as_ref().map(|model| model.qualified_id()),
+            "context_tokens": context.tokens,
+            "context": context,
+            "messages": self.seed.len(),
+            "usage": {
+                "input": self.usage.input,
+                "output": self.usage.output,
+                "cached": self.usage.cached,
+                "cached_write": self.usage.cached_write,
+            },
+            "last_usage": self.last_usage.map(|usage| serde_json::json!({
+                "input": usage.input,
+                "output": usage.output,
+                "cached": usage.cached,
+                "cached_write": usage.cached_write,
+            })),
+            "tools": self.tools.len(),
+            "tool_names": self.tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
+            "thinking": self.thinking.as_deref(),
+            "plugins": self.extensions.rows().into_iter().map(|(name, target, tools, commands, reason)| {
+                serde_json::json!({
+                    "name": name,
+                    "target": target,
+                    "tools": tools,
+                    "commands": commands,
+                    "error": (!reason.is_empty()).then_some(reason),
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Publish [`Session::context_json`] to the extension host. One shared
+    /// cell, one write, every resident's next tool call sees it.
+    pub fn refresh_extension_context(&self) {
+        self.extensions.set_context(self.context_json());
+    }
+
+    /// Restore the active branch atomically; callers render before applying
+    /// their context-size projection. A failed rebuild leaves this session intact.
+    pub fn restore_thread(&mut self, cid: &str, turns: &[StoredTurn]) -> Result<(), String> {
+        let rebuilt = rebuild_turns(turns)?;
+        self.seed = rebuilt.messages;
+        self.system = rebuilt.system;
+        self.usage = rebuilt.usage;
+        self.conversation_id = Some(cid.to_string());
+        self.branch_parent = None;
+        self.last_usage = None;
+        self.context_marker = None;
+        Ok(())
+    }
+
+    /// Switch the session's model (the `/model` command): re-resolve,
+    /// keep history, rebuild the tool registry.
+    pub fn switch_model(&mut self, qualified: &str) -> Result<(), String> {
+        let model = crate::providers::resolve_model_by_id(qualified)?;
+        self.model = Some(model);
+        self.rebuild_tools();
+        Ok(())
+    }
+
+    /// Rebuild the tool registry: built-ins plus extension-registered
+    /// tools; called once at startup, and again on a model switch or
+    /// `/reload`.
+    pub fn rebuild_tools(&mut self) {
+        let mut tools = crate::agent::tools::builtin_tools();
+        self.extensions.mount_tools(&mut tools);
+        self.tools = tools;
+        self.context_marker = None;
+    }
+
+    /// Run one task against the accumulated history. Attachments ride the
+    /// task's user message (multimodal input).
+    pub fn run_task(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        if self.json {
+            return self.run_task_json(prompt, attachments);
+        }
+        // no model yet: /login and /model configure one, but a task cannot
+        // run without it
+        let Some(model) = self.model.as_ref() else {
+            return Err(
+                "No model configured. Run /login to add a provider, then /model to pick one."
+                    .to_string(),
+            );
+        };
+        let model_id = model.model_id.clone();
+        // the shared TaskView owns the answer stream, spinner, thinking
+        // trace and footer (indent 2); tool chrome stays local
+        // shared behind a RefCell so the approval callback can pause the
+        // spinner before printing its banner (otherwise they race mid-line)
+        let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
+        view.borrow_mut().terminal_md(2);
+        let task_start = std::time::Instant::now();
+        // an approval prompt already echoed the command; the matching
+        // ToolStart must not print it a second time
+        let approved_echo = std::cell::RefCell::new(None::<(String, String)>);
+        // live-streamed tool output: ToolEnd must not print it again
+        let streamed = std::cell::Cell::new(false);
+        // only the first lines stream verbatim; the rest collapse into a
+        // live-updating counter line
+        let logged = std::cell::Cell::new(0usize);
+        const LOG_HEAD: usize = 5;
+        // extension lane rows (see AgentUpdate::Lane): ordered one-line
+        // status rows rewritten in place while a tool runs. `rows` keeps
+        // insertion order; `painted` says the block is on screen right now
+        // — any other output must retract it first (`erase_lanes`) so rows
+        // never interleave with streamed text, then a later lane update
+        // repaints the whole block below the new output. Scoped to one tool
+        // call: ToolStart resets it (a lane is progress, not transcript).
+        let lane_rows = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let lanes_painted = std::cell::Cell::new(0usize);
+        let erase_lanes = |lanes_painted: &std::cell::Cell<usize>| {
+            let painted = lanes_painted.get();
+            if painted == 0 {
+                return;
+            }
+            let _guard = crate::theme::row_lock().lock();
+            let c = crate::theme::cursor();
+            // home the column too: `up` alone keeps it (mid-row after a
+            // spinner frame), and a clear from column 20 would leave the
+            // first 20 cells of the block's top row on screen
+            eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
+            use std::io::Write;
+            let _ = std::io::stderr().flush();
+            lanes_painted.set(0);
+        };
+        let draw_lanes = |rows: &[(String, String)], lanes_painted: &std::cell::Cell<usize>| {
+            if rows.is_empty() {
+                return;
+            }
+            // one row-lock guard, one write, one flush per frame: an erase
+            // pass followed by a repaint pass left a blank gap (and a window
+            // where the spinner painted inside it), which read as flicker
+            let _guard = crate::theme::row_lock().lock();
+            let p = crate::theme::err();
+            let c = crate::theme::cursor();
+            // home over the previous block and repaint in place; each row
+            // wipes itself whole before writing (a shorter row must not
+            // leave the old tail on screen), and only a block that shrank
+            // wipes the rows below it, so the spinner row under a stable
+            // block is never cleared. The cursor ends one row below the
+            // block — exactly where a live ticker paints its next frame
+            let painted_before = lanes_painted.get();
+            let width = crate::term::columns().max(20).saturating_sub(2);
+            let mut out = String::new();
+            out.push_str(c.hide());
+            out.push_str(&c.up(painted_before));
+            let mut painted = 0usize;
+            for (lane, text) in rows {
+                let row = crate::core::render_md::wrap_block(&format!("{lane}: {text}"), width, 2);
+                // a wrapped row spans several terminal lines; the erase
+                // count below must match what was printed, not the lane count
+                painted += row.matches('\n').count() + 1;
+                out.push_str(c.clear_line);
+                out.push_str(&p.gray);
+                out.push_str(&row);
+                out.push_str(&p.reset);
+                out.push('\n');
+            }
+            if painted < painted_before {
+                out.push_str(c.clear_below());
+            }
+            // the cursor stays hidden: the spinner row below the block owns
+            // it (a `show` here parked a visible cursor next to the running
+            // frame until the next chrome print)
+            eprint!("{out}");
+            use std::io::Write;
+            let _ = std::io::stderr().flush();
+            lanes_painted.set(painted);
+        };
+        let mut on_update = |u: AgentUpdate| {
+            match u {
+                AgentUpdate::Delta(text) => {
+                    view.borrow_mut().delta(&text);
+                }
+                AgentUpdate::ReasoningDelta(text) => {
+                    view.borrow_mut().reasoning_delta(&text);
+                }
+                AgentUpdate::ToolStart {
+                    name,
+                    preview,
+                    diff,
+                } => {
+                    view.borrow_mut().tool_started();
+                    streamed.set(false);
+                    logged.set(0);
+                    lane_rows.borrow_mut().clear();
+                    erase_lanes(&lanes_painted);
+                    // the approval prompt already echoed this exact call
+                    let dup = approved_echo
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(n, p)| n == &name && p == &preview);
+                    approved_echo.borrow_mut().take();
+                    if !dup {
+                        crate::agent::tools::print_action_line(
+                            crate::agent::tools::display_verb(&name),
+                            &preview,
+                            diff.as_deref(),
+                        );
+                    }
+                    view.borrow_mut().resume_running();
+                }
+                AgentUpdate::Lane { lane, text } => {
+                    // one row per lane name: an update rewrites its row in
+                    // place; a new lane appends below the block. One
+                    // single-pass repaint per frame, no erase first
+                    let mut rows = lane_rows.borrow_mut();
+                    match rows.iter_mut().find(|(l, _)| l == &lane) {
+                        Some(slot) => slot.1 = text,
+                        None => rows.push((lane, text)),
+                    }
+                    draw_lanes(&rows, &lanes_painted);
+                }
+                AgentUpdate::ToolReceiving => {
+                    // show a plain "running" status; the live argument
+                    // size was confusing and the `$ run <cmd>` chrome
+                    // line already shows the command
+                    view.borrow_mut().receiving("running");
+                }
+                AgentUpdate::ToolLog(line) => {
+                    {
+                        erase_lanes(&lanes_painted);
+                        streamed.set(true);
+                        let n = logged.get() + 1;
+                        logged.set(n);
+                        if n <= LOG_HEAD {
+                            // the streamed line prints under the row lock —
+                            // the spinner frame waits, then redraws on the
+                            // fresh row below on its next tick, so the
+                            // tool's clock runs for the whole call
+                            let _guard = crate::theme::row_lock().lock();
+                            eprint!("{}", crate::theme::cursor().clear_line);
+                            crate::agent::tools::print_output_block(&line);
+                        } else {
+                            // beyond the head the count rides the spinner's
+                            // own row as a phase swap: one row, redrawn by
+                            // its owning thread, clock and count together
+                            view.borrow_mut().relabel(&format!("+{n} lines"));
+                        }
+                    }
+                }
+                AgentUpdate::ToolEnd {
+                    summary,
+                    is_error,
+                    duration: _,
+                } => {
+                    {
+                        erase_lanes(&lanes_painted);
+                        view.borrow_mut().pause();
+                        if streamed.get() && !is_error {
+                            // the streamed lines are already on screen and
+                            // the spinner's own stop retracted its row:
+                            // nothing to add
+                        } else {
+                            crate::agent::tools::print_result_block(&summary, is_error);
+                        }
+                        // the measured duration stays on the `--json`
+                        // `durationMs` event; the terminal shows the whole
+                        // call's clock in the spinner row (kept live through
+                        // streamed output as the `+N lines` phase), so a
+                        // closing `Took` line would only repeat it
+                        // the next model round is awaited right after: spin,
+                        // or the time-to-first-token reads as a hang
+                        view.borrow_mut().resume_wait();
+                    }
+                }
+                AgentUpdate::TurnEnd { usage, .. } => {
+                    view.borrow_mut().turn_end(usage);
+                }
+                AgentUpdate::Compacting => {
+                    // maintenance the session runs on its own: swap the label
+                    // and keep the clock, so a fold that takes minutes still
+                    // reads as work in progress, not a dead terminal — the
+                    // summarizer's output is folded silently
+                    view.borrow_mut().relabel("compacting context");
+                }
+                AgentUpdate::Compacted { .. } => {
+                    // settle the streaming partial line; auto-compaction is
+                    // silent on the terminal
+                    view.borrow_mut().pause();
+                    // the next model round is awaited right after: spin, or
+                    // the post-fold prefill reads as a hang
+                    view.borrow_mut().resume_wait();
+                }
+                AgentUpdate::CompactStalled { reason } => {
+                    // compaction is due and cannot run: the session keeps
+                    // growing over the window, so the reason is the one thing
+                    // the user needs (and the only place it is said)
+                    view.borrow_mut().pause();
+                    let p = crate::theme::err();
+                    eprintln!(
+                        "{}! compaction stalled: {reason} — the context stays over the window{}",
+                        p.red, p.reset
+                    );
+                    view.borrow_mut().resume_wait();
+                }
+                AgentUpdate::StreamRecovered { chars, error } => {
+                    // Only failures before any output can retry automatically.
+                    debug_assert_eq!(chars, 0);
+                    view.borrow_mut().pause();
+                    let p = crate::theme::err();
+                    let what = "no output received, retrying";
+                    if crate::providers::is_truncation(&error) {
+                        // the transport closed cleanly but the provider never
+                        // said it was done: that is a warning about the answer
+                        // on screen, not a failed link like a mid-stream drop
+                        eprintln!("{}! {error}; {what}{}", p.red, p.reset);
+                    } else {
+                        eprintln!(
+                            "{}{}stream dropped ({error}) — {what}{}",
+                            p.dim,
+                            crate::theme::NOTICE,
+                            p.reset
+                        );
+                    }
+                    view.borrow_mut().resume_wait();
+                }
+                AgentUpdate::ToolResultsPruned { count: _ } => {
+                    // settle the row and stay quiet: like auto-compaction
+                    // itself, this is maintenance the session does on its
+                    // own (the --json event carries the count); the notice
+                    // printed here was noise next to a task the user is
+                    // watching anyway
+                    view.borrow_mut().pause();
+                    // a compaction may follow immediately (the prune freed
+                    // too little): the spinner must be live for it and for
+                    // the next round's prefill
+                    view.borrow_mut().resume_wait();
+                }
+            }
+        };
+        // the terminal has no live input surface mid-run (the KeyWatcher
+        // swallows everything but the interrupt keys), so nothing can steer
+        let mut no_steering = || None;
+        // esc or ctrl-c during a running task requests a cooperative
+        // interrupt; the watcher is paused around approval prompts, which
+        // read the same stdin
+        let mut watcher = crate::term::lineedit::KeyWatcher::start();
+        let mut on_approval = |req: ApprovalRequest| {
+            // keystrokes have no meaning while the watcher runs, so stopping
+            // it just hands the terminal back to the approval prompt
+            watcher.stop();
+            // silence the spinner and close the thinking trace so the
+            // banner lands on a clean line
+            view.borrow_mut().pause();
+            let answer = approval::prompt_approval(&req);
+            if !matches!(answer, ApprovalResponse::Deny) {
+                *approved_echo.borrow_mut() = Some((req.tool.to_string(), req.preview.to_string()));
+            }
+            watcher = crate::term::lineedit::KeyWatcher::start();
+            answer
+        };
+        let result = self.run_task_core(
+            prompt,
+            attachments,
+            RunCallbacks {
+                on_update: &mut on_update,
+                on_round_end: &mut |_, _| {},
+                on_approval: &mut on_approval,
+                steer: &mut no_steering,
+            },
+            &mut |_| {},
+        );
+        watcher.stop();
+        // The input thread can observe one last key after core cleanup.
+        crate::core::http::clear_interrupt();
+        // an interrupted task may never see TurnEnd: flush any partial
+        // markdown line here too (abort is idempotent)
+        view.borrow_mut().abort();
+        match result {
+            Ok(outcome) => {
+                // one footer per completed task: totals across rounds and
+                // wall time, right before the prompt returns. A user-initiated
+                // interrupt already shows its own "interrupted" line and
+                // should not dump a long-running elapsed/footer after it.
+                if !outcome.interrupted {
+                    view.borrow_mut().footer(task_start.elapsed().as_secs_f64());
+                }
+                let reasoning = view.into_inner().into_renderer().reasoning;
+                Ok((outcome, reasoning))
+            }
+            Err(failure) => Err(failure.message),
+        }
+    }
+
+    /// `/compact [instructions]`: fold the conversation now, on the user's
+    /// word, not the window's. Runs only from an idle prompt (the REPL checks
+    /// before calling); the instructions, when given, steer what the summary
+    /// keeps. Refuses: nothing yet to compact, or a prefix that
+    /// is already a summary. The compacted turn lands in the thread file as
+    /// its own line, so a resume rebuilds the folded history, not the
+    /// unfolded one.
+    pub fn compact_manual(&mut self, focus: Option<&str>) -> Result<(), String> {
+        let Some(model) = self.model.as_ref() else {
+            return Err(
+                "No model configured. Run /login to add a provider, then /model to pick one."
+                    .to_string(),
+            );
+        };
+        if self.seed.is_empty() {
+            return Err("nothing to compact (session too small)".to_string());
+        }
+        if matches!(self.seed.first(), Some(Msg::Summary { .. })) && self.seed.len() == 1 {
+            return Err("already compacted".to_string());
+        }
+        let opts = agent_opts(
+            self.max_request_bytes,
+            self.system.as_deref(),
+            &self.cwd,
+            self.stream,
+            &self.compact,
+            self.thinking.as_deref(),
+            &self.extensions,
+            &self.cache_key,
+            self.cache_anchor(),
+            self.cache_ttl,
+        );
+        let model_id = model.model_id.clone();
+        let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
+        view.borrow_mut().terminal_md(2);
+        let started = std::time::Instant::now();
+        let identity = TaskIdentity {
+            model,
+            cwd: &self.cwd,
+            system: self.system.as_deref(),
+        };
+        let mut on_update = |u: AgentUpdate| match u {
+            AgentUpdate::Compacting => {
+                view.borrow_mut().relabel("compacting context");
+            }
+            AgentUpdate::Compacted { .. } => {
+                view.borrow_mut().pause();
+            }
+            AgentUpdate::CompactStalled { reason } => {
+                view.borrow_mut().pause();
+                let p = crate::theme::err();
+                eprintln!(
+                    "{}! compaction stalled: {reason} — the context stays over the window{}",
+                    p.red, p.reset
+                );
+            }
+            _ => {}
+        };
+        self.context_marker = None;
+        let result = crate::agent::compact_manual(
+            model,
+            &mut self.seed,
+            &self.compact,
+            focus,
+            &opts,
+            &mut on_update,
+        );
+        view.borrow_mut().abort();
+        crate::core::http::clear_interrupt();
+        let result = result.map(|removed| {
+            // the folded conversation is one round: the summary message plus
+            // the kept tail, exactly the slice a resume rebuilds from
+            persist_round(
+                self.store.as_ref(),
+                &mut self.conversation_id,
+                &mut self.branch_parent,
+                &mut self.persist_error,
+                &identity,
+                &self.seed,
+                None,
+                "",
+                started,
+            );
+            let p = crate::theme::err();
+            eprintln!(
+                "{}compacted — {} messages folded into a summary{}",
+                p.dim, removed, p.reset
+            );
+        });
+        self.refresh_extension_context();
+        result
+    }
+
+    /// `--json`: the same task, with a line-delimited JSON event stream as
+    /// the output surface instead of the terminal UI. Every [`AgentUpdate`]
+    /// becomes one object and the closing `result` object carries the final
+    /// answer — the shape a supervising process parses (the `subagent`
+    /// example extension, an editor plugin, CI). Approvals still work: their
+    /// prompt goes to stderr, so stdout stays parseable.
+    /// The public entry for a supervising surface (the rpc mode): the same
+    /// streamed task with every callback injected — events, approvals and
+    /// steering all belong to the caller.
+    pub fn run_task_streamed_pub(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        wire: &mut dyn FnMut(&serde_json::Value),
+        approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
+        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+    ) -> Result<(), String> {
+        self.run_task_streamed(prompt, attachments, wire, approval_sink, steer)
+            .map(|_| ())
+    }
+
+    /// The `--json` shape of [`Self::run_task_streamed`]: stdout events,
+    /// the unattended-allow approval policy, no steering.
+    fn run_task_json(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        // --approval allow answers the ask-list prompt instead of failing
+        // closed: a subagent child runs with stdin closed, and a hard deny
+        // would just send the model looking for unlisted ways to do the same
+        // thing. The hardcoded refusals never consult an approval prompt at
+        // all, so they still deny under this flag.
+        let unattended_allow = self.unattended_allow;
+        let mut wire = |event: &serde_json::Value| emit_event(event);
+        let mut on_approval = move |req: ApprovalRequest| {
+            if unattended_allow {
+                emit_event(&serde_json::json!({
+                    "type": "approval",
+                    "tool": req.tool,
+                    "preview": req.preview,
+                    "pattern": req.pattern,
+                    "answer": "allow",
+                }));
+                return ApprovalResponse::Allow;
+            }
+            approval::prompt_approval(&req)
+        };
+        // a one-shot task has no input surface while it runs: nothing
+        // can arrive to steer it
+        let mut no_steering = || None;
+        self.run_task_streamed(
+            prompt,
+            attachments,
+            &mut wire,
+            &mut on_approval,
+            &mut no_steering,
+        )
+    }
+
+    fn run_task_streamed(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        wire: &mut dyn FnMut(&serde_json::Value),
+        approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
+        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        // No KeyWatcher: stdin and approval delivery belong to the caller.
+        let wire = std::cell::RefCell::new(wire);
+        let cwd = self.cwd.clone();
+        let mut reasoning = String::new();
+        let mut on_update = |update: AgentUpdate| {
+            if let AgentUpdate::ReasoningDelta(text) = &update {
+                reasoning.push_str(text);
+            }
+            wire.borrow_mut()(&event_json(&update));
+        };
+        let mut on_session = |id: Option<&str>| {
+            wire.borrow_mut()(&session_json(id, &cwd));
+        };
+        let result = self.run_task_core(
+            prompt,
+            attachments,
+            RunCallbacks {
+                on_update: &mut on_update,
+                on_round_end: &mut |_, _| {},
+                on_approval: approval_sink,
+                steer,
+            },
+            &mut on_session,
+        );
+        match result {
+            Ok(outcome) => {
+                wire.borrow_mut()(&serde_json::json!({
+                    "type": "result", "thread": self.conversation_id,
+                    "text": &outcome.final_text, "usage": usage_json(outcome.usage.as_ref()),
+                    "interrupted": outcome.interrupted,
+                }));
+                Ok((outcome, reasoning))
+            }
+            Err(failure) => {
+                wire.borrow_mut()(&serde_json::json!({
+                    "type": "error", "thread": self.conversation_id,
+                    "message": &failure.message, "text": &failure.text,
+                }));
+                Err(failure.message)
+            }
+        }
+    }
+
+    /// The shared task lifecycle: approvals and presentation are callbacks;
+    /// accounting, persistence, cancellation cleanup and seed ownership live here.
+    fn run_task_core(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        callbacks: RunCallbacks<'_>,
+        on_session: &mut dyn FnMut(Option<&str>),
+    ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
+        let Some(model) = self.model.as_ref() else {
+            return Err(TaskFailure {
+                message:
+                    "No model configured. Run /login to add a provider, then /model to pick one."
+                        .into(),
+                text: String::new(),
+            });
+        };
+        let opts = agent_opts(
+            self.max_request_bytes,
+            self.system.as_deref(),
+            &self.cwd,
+            self.stream,
+            &self.compact,
+            self.thinking.as_deref(),
+            &self.extensions,
+            &self.cache_key,
+            self.cache_anchor(),
+            self.cache_ttl,
+        );
+        let RunCallbacks {
+            on_update,
+            on_round_end: _, // run_task_core persists at its own round boundary
+            on_approval,
+            steer,
+        } = callbacks;
+        // per-round state shared between the two callbacks: reasoning deltas
+        // land through `record_update`, the round boundary consumes and
+        // clears it. Interior mutability keeps both closures borrowable at
+        // once (they are handed to `run_agent` together).
+        let round_reasoning = std::cell::RefCell::new(String::new());
+        let round_started = std::cell::Cell::new(std::time::Instant::now());
+        let mut total = crate::core::http::Usage::default();
+        let mut last_usage = None;
+        let identity = TaskIdentity {
+            model,
+            cwd: &self.cwd,
+            system: self.system.as_deref(),
+        };
+        on_session(self.conversation_id.as_deref());
+        self.refresh_extension_context();
+        let mut record_update = |update: AgentUpdate| {
+            match &update {
+                AgentUpdate::ReasoningDelta(text) => round_reasoning.borrow_mut().push_str(text),
+                AgentUpdate::TurnEnd { usage: Some(usage) } => {
+                    total.add(*usage);
+                    last_usage = Some(*usage);
+                }
+                _ => {}
+            }
+            on_update(update);
+        };
+        let mut on_round_end =
+            |messages: &[crate::providers::Msg], usage: Option<crate::core::http::Usage>| {
+                let created = self.conversation_id.is_none();
+                let turn_id = persist_round(
+                    self.store.as_ref(),
+                    &mut self.conversation_id,
+                    &mut self.branch_parent,
+                    &mut self.persist_error,
+                    &identity,
+                    messages,
+                    usage,
+                    &round_reasoning.borrow(),
+                    round_started.get(),
+                );
+                self.last_turn = turn_id.clone();
+                if created && self.conversation_id.is_some() {
+                    on_session(self.conversation_id.as_deref());
+                }
+                // a first task's thread only exists now, and `agent_end`
+                // fires inside the run right after this callback: publish the
+                // id to the shared context here, not at task end
+                self.extensions.set_context_thread(
+                    self.conversation_id.as_deref(),
+                    turn_id.as_deref(),
+                    self.persist_error.as_deref(),
+                );
+                round_reasoning.borrow_mut().clear();
+                round_started.set(std::time::Instant::now());
+            };
+        let result = run_agent(
+            RunRequest {
+                model,
+                tools: &self.tools,
+                prompt,
+                attachments,
+                seed: std::mem::take(&mut self.seed),
+                opts: &opts,
+            },
+            &mut self.approval,
+            RunCallbacks {
+                on_update: &mut record_update,
+                on_round_end: &mut on_round_end,
+                on_approval,
+                steer,
+            },
+        );
+        crate::core::http::clear_interrupt();
+        self.usage.add(total);
+        self.last_usage = last_usage;
+        match result {
+            Ok(mut outcome) => {
+                self.context_marker = outcome.context_marker;
+                self.seed = std::mem::take(&mut outcome.history);
+                self.refresh_extension_context();
+                Ok(outcome)
+            }
+            Err(failure) => {
+                self.last_turn = persist_round(
+                    self.store.as_ref(),
+                    &mut self.conversation_id,
+                    &mut self.branch_parent,
+                    &mut self.persist_error,
+                    &identity,
+                    &failure.history[failure.round_start.min(failure.history.len())..],
+                    failure.usage,
+                    &round_reasoning.borrow(),
+                    round_started.get(),
+                );
+                self.context_marker = None;
+                self.seed = failure.history;
+                // the restored history makes this context the accurate one
+                // for the next `call_tool` frame (a fresh thread id included)
+                self.refresh_extension_context();
+                Err(TaskFailure {
+                    message: failure.message,
+                    text: failure.final_text,
+                })
+            }
+        }
+    }
+}
+
+/// Presentation needs the received text on error; history stays in the session.
+mod images;
+mod persistence;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use images::budget_images;
+#[allow(unused_imports)]
+use persistence::stored_messages;
+use persistence::{
+    TaskFailure, TaskIdentity, emit_event, event_json, persist_round, session_json, usage_json,
+};
+pub use persistence::{rebuild_chain, rebuild_turns};
