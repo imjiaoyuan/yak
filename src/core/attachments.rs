@@ -302,8 +302,8 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
-    // BMP: the ctrl+v paste path re-encodes a decoded BMP to png instead of
-    // writing a file the model APIs would refuse
+    // BMP is identified only to be refused by the image entries (the read
+    // tool and the clipboard paste) with a conversion hint
     if bytes.starts_with(b"BM") && bytes.len() >= 54 {
         return Some("image/bmp");
     }
