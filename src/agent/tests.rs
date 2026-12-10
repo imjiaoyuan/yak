@@ -115,7 +115,7 @@ fn a_stalled_compaction_is_reported_once() {
         },
     ));
     let mut history = vec![Msg::user("the task"), Msg::user("more")];
-    let mut warned = false;
+    let mut warned = CompactRetry::default();
     let mut no_skip = false;
     let mut updates: Vec<AgentUpdate> = Vec::new();
     {
@@ -149,7 +149,7 @@ fn a_stalled_compaction_is_reported_once() {
             .count()
     };
     assert_eq!(stalled(&updates), 1);
-    // a second over-window round still tries, and stays quiet about it
+    // The next pressure check cools down without another model request.
     {
         let mut push = |u: AgentUpdate| updates.push(u);
         let mut sink = StallSink::new(&mut warned, &mut push);
@@ -170,6 +170,32 @@ fn a_stalled_compaction_is_reported_once() {
         );
     }
     assert_eq!(stalled(&updates), 1);
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| matches!(u, AgentUpdate::Compacting))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn compaction_retry_cooldown_is_bounded_and_success_resets_it() {
+    let mut retry = CompactRetry::default();
+    assert!(retry.ready());
+    for skipped in [1, 2, 4, 8, 8] {
+        retry.failed();
+        for _ in 0..skipped {
+            assert!(!retry.ready());
+        }
+        assert!(retry.ready());
+    }
+    retry.failed();
+    retry.succeeded();
+    assert!(retry.ready());
+    retry.failed();
+    assert!(!retry.ready());
+    assert!(retry.ready());
 }
 
 #[cfg(unix)]
@@ -210,6 +236,41 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
     assert_eq!(history.len(), 2);
     assert!(after.usage_marker.is_none());
     assert!(after.cache_stable.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_compaction_bypasses_and_resets_the_automatic_cooldown() {
+    let hooks = crate::agent::ext::tests::compact_stub_host("overflow recovered");
+    let mut retry = CompactRetry::default();
+    retry.failed();
+    retry.failed();
+    assert!(retry.remaining > 0);
+    let mut history = vec![Msg::user("old task"), Msg::user("recent task")];
+    let mut marker = None;
+    let mut cache = Some(2);
+    let mut skip = false;
+    let mut update = |_| {};
+    assert!(force_compact(
+        &mock_model(0),
+        &mut history,
+        &compact::CompactConfig {
+            trigger_tokens: Some(1_000),
+            keep_recent_tokens: 0
+        },
+        &mut marker,
+        &mut cache,
+        &mut StallSink::new(&mut retry, &mut update),
+        &mut CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip,
+            reason: "overflow",
+            focus: None
+        },
+    ));
+    assert!(retry.ready());
+    assert_eq!(retry.failures, 0);
+    assert!(skip);
 }
 
 #[cfg(unix)]
