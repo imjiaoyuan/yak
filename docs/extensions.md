@@ -325,19 +325,19 @@ Unlike observational and tool-result hooks, a timeout, crash, invalid reply or e
 
 ### The `tool_call` gate
 
-A `tool_call` reply may do nothing, deny, ask, rewrite, or pre-allow:
+A `tool_call` reply may do nothing, deny, ask, rewrite, or allow:
 
 | Reply `result` | Effect |
 |---|---|
-| `null` / no reply | no opinion; a later subscriber decides, and with no verdict the call runs |
+| `null` / no reply | ordinary subscribers: no opinion; a later subscriber decides, and with no verdict the call runs. An authoritative gate must return a verdict |
 | `{"decision": "deny", "reason": ".."}` | the call does not run; the model receives the reason as an error result |
 | `{"decision": "ask", "reason": "..", "pattern": ".."}` | the approval prompt surfaces with your reason; `pattern` (optional) names the matched rule — it is shown in the prompt, and when the user answers "always" the host reports it back as an [`approval_granted`](#events) event so the gate can spare it for the session |
 | `{"args": {..}}` | the call runs with your rewritten arguments |
-| `{"decision": "allow"}` | skips the approval prompt for this one call |
+| `{"decision": "allow"}` | no objection from this subscriber; another subscriber may still ask or deny |
 
-Multiple subscribed extensions fire in order and their verdicts merge: **any deny wins, else any ask prompts, else the call runs**, and argument rewrites compose (last write wins). Gates are independent layers — every installed gate hears every call and each one's verdict counts in the merge.
+Multiple subscribed extensions fire in discovery order until the first deny: **any deny wins, else any ask prompts, else the call runs**. Each subscriber receives the original arguments; the last supplied rewrite wins, including an `args` field alongside `ask`. Rewritten arguments are normalized and validated again before approval preview or execution. Gates are independent layers — an allow cannot cancel another subscriber's ask or deny.
 
-An extension whose `initialize` reply carries `"gate": true` is an **approval gate**: it is authoritative and fail-closed. Authoritative means its verdict always counts in the merge — its `deny` refuses even when a plain subscriber allowed, its `ask` prompts even then, and it survives later subscribers; a gate's `allow` lets the other gates decide rather than overriding them. Fail-closed means the gate's timeout, crash or malformed reply is a deny (the model reads `approval gate '<name>' unavailable: ..`), never a silent pass. Plain (non-gate) subscribers keep the observational semantics above: a deny wins, an `ask` is remembered until the walk ends, and a missing or broken reply costs nothing. No subscriber at all runs the call — the pass-everything default. The shipped gate examples are independent layers you can mix: [`approval`](../examples/extensions/approval) asks by config-driven mode and per-tool policy, [`blacklist`](../examples/extensions/blacklist) refuses the never-allowed and asks on ask-list patterns; installing both merges deny over ask over allow per call.
+An extension whose `initialize` reply carries `"gate": true` and subscribes to `tool_call` is an **approval gate**: it is authoritative and fail-closed. Authoritative means its verdict always counts in the merge — its `deny` refuses even when a plain subscriber allowed, its `ask` prompts even then, and it survives later subscribers; a gate's `allow` lets the other gates decide rather than overriding them. Fail-closed means the gate's timeout, crash or missing/malformed verdict is a deny (the model reads `approval gate '<name>' unavailable: ..`), never a silent pass. A gate must return an object with `decision` set to `allow`, `ask` or `deny`; a missing result, `null`, an unknown decision or an args-only reply is not a verdict. The first authoritative gate's ask supplies the prompt metadata in preference to ordinary subscribers. Plain (non-gate) subscribers keep the observational semantics above: a deny wins, an `ask` is remembered until the walk ends, and a missing or broken reply costs nothing. No subscriber at all runs the call — the pass-everything default. The shipped gate examples are independent layers you can mix: [`approval`](../examples/extensions/approval) asks by config-driven mode and per-tool policy, [`blacklist`](../examples/extensions/blacklist) refuses the never-allowed and asks on ask-list patterns; installing both merges deny over ask over allow per call.
 
 ### Replacing a tool result
 

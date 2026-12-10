@@ -100,15 +100,17 @@ pub struct ExtState {
     gate: bool,
 }
 
-/// What the tool_call gate decided about one call. `Allow` carries the last
-/// argument rewrite; `Ask` carries the prompt reason and, when the gate
-/// matched a rule, the pattern (shown in the prompt, reusable by the gate
-/// when the user answers "always").
+/// What the tool_call gate decided about one call. Both `Ask` and `Allow`
+/// carry the last argument rewrite (a rewrite rides along even when the call
+/// asks first); `Ask` also carries the prompt reason and, when a gate matched
+/// a rule, the pattern (shown in the prompt, reusable by the gate when the
+/// user answers "always").
 pub enum GateVerdict {
     Deny(String),
     Ask {
         reason: String,
         pattern: Option<String>,
+        args: Option<Value>,
     },
     Allow {
         args: Option<Value>,
@@ -1240,23 +1242,33 @@ impl Extensions {
     /// reason (the call does not run; the model reads the reason as an error
     /// result). `Ok(verdict)` is [`GateVerdict`]: a gate extension's reply is
     /// authoritative — `deny` refuses, `ask` prompts with its reason and
-    /// optional `pattern`, `allow` runs the call; a gate's timeout, crash or
-    /// malformed reply is a deny (fail closed), never a pass. Plain
-    /// subscribers keep the observational semantics: a deny wins, an allow
-    /// skips the prompt, and the last argument rewrite rides along. No
-    /// subscriber at all runs the call — the pass-everything default.
+    /// optional `pattern`, `allow` lets the other gates decide; a gate's
+    /// timeout, crash or missing/malformed verdict is a deny (fail closed),
+    /// never a pass. Plain subscribers keep the observational semantics: a
+    /// deny wins, an ask is remembered, and the last argument rewrite rides
+    /// along even when the call asks. No subscriber at all runs the call —
+    /// the pass-everything default.
     pub fn gate_tool_call(&self, params: &Value) -> Result<GateVerdict, String> {
         // gates are independent layers (the `approval` mode gate and the
-        // `blacklist` pattern gate): every one hears the call and the
+        // `blacklist` pattern gate): they are consulted in order and the
         // verdicts merge — any deny wins, else any ask prompts, else the
-        // call runs. Each gate is fail-closed on its own: its timeout,
-        // crash or malformed reply denies, naming the gate.
-        let mut ask: Option<(String, Option<String>)> = None;
+        // call runs; a deny returns at once, so later gates do not hear that
+        // call. Each gate is fail-closed on its own: its timeout, crash or
+        // missing/malformed verdict denies, naming the gate. Only the
+        // `decision` is validated; a wrongly typed `reason`/`pattern` is
+        // absent, not malformed. A gate's ask is authoritative over any
+        // plain subscriber's; between gates the first ask keeps the prompt
+        // metadata. A `gate: true` extension that never subscribed to
+        // `tool_call` stays inert for calls (it has no verdict to give).
+        let mut gate_ask: Option<(String, Option<String>)> = None;
+        let mut plain_ask: Option<(String, Option<String>)> = None;
         let mut args: Option<Value> = None;
         for ext in &self.exts {
-            let gate = crate::core::sync::lock(&ext.state)
+            let (gate, hears_calls) = crate::core::sync::lock(&ext.state)
                 .as_ref()
-                .is_ok_and(|s| s.gate);
+                .map(|s| (s.gate, s.events.iter().any(|e| e == "tool_call")))
+                .unwrap_or((false, false));
+            let gate = gate && hears_calls;
             let reply = match ext.fire("tool_call", params) {
                 Ok(reply) => reply,
                 Err(e) if gate => {
@@ -1270,43 +1282,81 @@ impl Extensions {
                     continue;
                 }
             };
-            let Some(reply) = reply else { continue };
-            let decision = reply.get("decision").and_then(Value::as_str);
-            if decision == Some("deny") {
-                let reason = reply
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("denied by extension");
-                return Ok(GateVerdict::Deny(reason.to_string()));
-            }
-            if decision == Some("ask") {
-                let reason = reply
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the approval gate asked")
-                    .to_string();
-                let pattern = reply
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string);
+            let Some(reply) = reply else {
                 if gate {
-                    // a gate's ask is authoritative over a plain
-                    // subscriber's allow, and survives later gates
-                    if ask.is_none() {
-                        ask = Some((reason, pattern));
-                    }
-                    continue;
+                    return Ok(GateVerdict::Deny(format!(
+                        "approval gate '{}' unavailable: no verdict",
+                        ext.name
+                    )));
                 }
-                ask = Some((reason, pattern));
                 continue;
-            }
-            if let Some(rewritten) = reply.get("args") {
-                args = Some(rewritten.clone());
+            };
+            let decision = reply.get("decision").and_then(Value::as_str);
+            match decision {
+                Some("deny") => {
+                    let reason = reply
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("denied by extension");
+                    return Ok(GateVerdict::Deny(reason.to_string()));
+                }
+                Some("ask") => {
+                    let reason = reply
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the approval gate asked")
+                        .to_string();
+                    let pattern = reply
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
+                    if let Some(rewritten) = reply.get("args") {
+                        args = Some(rewritten.clone());
+                    }
+                    if gate {
+                        if gate_ask.is_none() {
+                            gate_ask = Some((reason, pattern));
+                        }
+                    } else {
+                        plain_ask = Some((reason, pattern));
+                    }
+                }
+                Some("allow") => {
+                    if let Some(rewritten) = reply.get("args") {
+                        args = Some(rewritten.clone());
+                    }
+                }
+                Some(other) if gate => {
+                    return Ok(GateVerdict::Deny(format!(
+                        "approval gate '{}' unavailable: invalid verdict '{other}'",
+                        ext.name
+                    )));
+                }
+                Some(_) => {
+                    if let Some(rewritten) = reply.get("args") {
+                        args = Some(rewritten.clone());
+                    }
+                }
+                None if gate => {
+                    return Ok(GateVerdict::Deny(format!(
+                        "approval gate '{}' unavailable: no verdict",
+                        ext.name
+                    )));
+                }
+                None => {
+                    if let Some(rewritten) = reply.get("args") {
+                        args = Some(rewritten.clone());
+                    }
+                }
             }
         }
-        if let Some((reason, pattern)) = ask {
-            return Ok(GateVerdict::Ask { reason, pattern });
+        if let Some((reason, pattern)) = gate_ask.or(plain_ask) {
+            return Ok(GateVerdict::Ask {
+                reason,
+                pattern,
+                args,
+            });
         }
         Ok(GateVerdict::Allow { args })
     }

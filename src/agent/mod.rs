@@ -1373,23 +1373,22 @@ fn gate_call<'a>(
             "args": call.arguments
         }))
         .map_err(denial)?;
-    let ask = match verdict {
+    let (ask, rewritten) = match verdict {
         crate::agent::ext::GateVerdict::Deny(reason) => {
             return Err(denial(format!("denied: {reason}")));
         }
-        crate::agent::ext::GateVerdict::Allow { args } => {
-            if let Some(rewritten) = args {
-                call.arguments = rewritten;
-            }
-            None
-        }
-        crate::agent::ext::GateVerdict::Ask { reason, pattern } => Some((reason, pattern)),
+        crate::agent::ext::GateVerdict::Allow { args } => (None, args),
+        crate::agent::ext::GateVerdict::Ask {
+            reason,
+            pattern,
+            args,
+        } => (Some((reason, pattern)), args),
     };
-    // the tool may salvage the shape it was sent, which runs ahead of
-    // validation: the edit tool parses a stringified `edits` array and the
-    // legacy flat single-edit shape
-    if let Some(tool) = tools.iter().find(|t| t.name() == call.name) {
-        call.arguments = tool.prepare_arguments(&call.arguments);
+    if let Some(rewritten) = rewritten {
+        call.arguments = tool.prepare_arguments(&rewritten);
+        if let Err(e) = tools::validate(&tool.parameters(), &mut call.arguments) {
+            return Err(denial(format!("invalid rewritten arguments: {e}")));
+        }
     }
     let preview = tool.preview(&call.arguments);
     let diff = tool.diff(&call.arguments, cwd).filter(|d| !d.is_empty());
