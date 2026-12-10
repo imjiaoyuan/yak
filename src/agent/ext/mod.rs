@@ -19,7 +19,7 @@
 //! its sidecar's explicit `command` launches (`<stem>.yak.json`; a directory
 //! extension's `main.yak.json`, which may also select the entry file with
 //! `entry`); config `extensions.disabled` skips one by name. Extension tools
-//! are Exec-tier — the approval matrix asks by default. stdout carries only
+//! are Exec-tier — extension calls run free unless a gate plugin says otherwise. stdout carries only
 //! the protocol; stderr is dimmed into a diagnostics tail.
 //!
 //! This file is the host itself — connection state, request dispatch and the
