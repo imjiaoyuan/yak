@@ -25,7 +25,7 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 
 ## The interactive session
 
-Bare `yak` opens the interactive session. Slash commands cover the model and the session: `/model`, `/thinking`, `/login`, `/logout`, `/clear`, `/compact`, `/resume`, `/tree`, `/reload`, … `/help` lists every one, including your skills as `/skill:<name>`. Install the `export` and `status` examples for the `/export` and `/status` surfaces. `!cmd` runs a shell command directly. Tab completes command names and paths — the built-ins, your skills, extension commands and your [prompt templates](#prompt-templates) alike — and a recognized command line is echoed bold as you type it.
+Bare `yak` opens the interactive session. Slash commands cover the model and the session: `/model`, `/login`, `/logout`, `/clear`, `/resume`, `/tree`, `/reload`, … `/help` lists every one, including your skills as `/skill:<name>`. Install the `export` and `status` examples for the `/export` and `/status` surfaces. `!cmd` runs a shell command directly. Tab completes command names and paths — the built-ins, your skills, extension commands and your [prompt templates](#prompt-templates) alike — and a recognized command line is echoed bold as you type it.
 
 ### Inspect context occupancy
 
@@ -74,13 +74,22 @@ Model HTTP traffic honors the usual proxy environment variables through `ureq`. 
 
 ## Approvals and the blacklist
 
-The agent runs automatically: it does whatever it needs without asking. What stops it is a hard refusal or a blacklist ask, never a broad ask-first mode, and it comes in two layers.
+Approval is plugins. The core never gates a tool call itself: with no gate extension installed, everything runs and nothing prompts. Two independent gate examples ship — install either or both into `~/.yak/extensions/` as directories (each with its `main.yak.json`), then `/reload`. A gate's `tool_call` reply carries `"gate": true` in the initialize handshake, which makes it authoritative and fail-closed: its deny/ask/allow verdict counts in the merge, and a timeout, crash or malformed reply denies rather than passes. With both installed the core merges the verdicts per call: **any deny wins, else any ask prompts, else the call runs**.
 
-**Hardcoded: nothing can switch these off.** Privilege escalation (`sudo`, `su`, `doas`), filesystem creation and destruction (`mkfs*`, `mkswap`, `fdisk`, `parted`, `dd`, `shred`, `wipefs`), machine control (`shutdown`, `reboot`, `poweroff`, `halt`, `init`), a fork bomb, a write into a real device node (`> /dev/sda`; `2>/dev/null` is fine), and `rm` aimed at `/` or `~`. These are refused outright, and no config or file edit can re-enable them.
+**The `approval` gate** (`approval/`) is the mode gate — config-driven, no rule files. Two knobs in config.json's `agent` section, read live:
 
-**Your blacklist file: remove or add freely.** `~/.yak/blacklist` for every project, plus `.yak/blacklist` in one repo (its lines win). This layer only *adds* refusals on top of the hardcoded ones. Ordinary `rm` is **not** refused by default: deleting files is normal work. Each line is a command word (`deploy` stops `deploy x` and `echo hi | deploy`), a whole segment (`git push --force origin main`), a glob (`mkfs*`), or `!pattern` to re-allow. The file is seeded with `rm` and `git push --force*` plus the syntax as comments; deleting it just resets it to those rules. It is a prompt, not a fence: the check is lexical, so a command a shell builds at runtime is not seen, and neither is a command an extension tool runs for itself.
+```json
+{"agent": {"approval": "write", "tools": {"deploy": "prompt", "git_push": "deny"}}}
+```
 
-A blacklist ask shows a prompt with the matched pattern highlighted. Type `a` to spare that pattern for the rest of the session. A `tools` policy set to `prompt` shows the same y/n/a prompt without a pattern; there `a` allows that tool itself for the session. In a non-interactive run (`--json`) there is no terminal to answer at, so an ask fails closed and the call is denied. `--approval allow` answers every ask-list prompt with allow instead — meant for unattended children (a subagent driving a child `yak`): the hardcoded refusals above still deny whatever the flag says, and the interactive session never needs it.
+- `agent.approval` is the mode: `off` (the default — everything runs), `exec` (every exec-tier call asks: bash, webfetch, extension tools), or `write` (write-tier and exec-tier calls ask: file edits and writes too). Read-tier calls (reads, searches) never ask.
+- `agent.tools` is per-tool policy: `deny` refuses, `prompt` asks, `allow` runs free — a per-tool policy wins over the mode for that tool, and `allow` falls through to any other installed gate. `/approval` prints the effective mode and policies.
+
+**The `blacklist` gate** (`blacklist/`) is the command gate, carrying the hard refusals and the ask-list. Nothing can switch the refusals off: privilege escalation (`sudo`, `su`, `doas`), filesystem creation and destruction (`mkfs*`, `mkswap`, `fdisk`, `parted`, `dd`, `shred`, `wipefs`), machine control (`shutdown`, `reboot`, `poweroff`, `halt`, `init`), a fork bomb, a write into a real device node (`> /dev/sda`; `2>/dev/null` is fine), and `rm` aimed at `/` or `~` — refused outright. The ask-list files: remove or add freely. `~/.yak/extensions/blacklist/blacklist` for every project (seeded with `rm` and `git push --force*` plus the syntax as comments on first start; deleting it just resets it to those rules) plus `.yak/blacklist` in one repo, read in place (its lines win). Each line is a command word (`deploy` stops `deploy x` and `echo hi | deploy`), a whole segment (`git push --force origin main`), a glob (`mkfs*`), or `!pattern` to re-allow. A legacy `~/.yak/blacklist` is migrated into the extension home once, the original kept as `blacklist.migrated`. `/blacklist` prints the active rules.
+
+An ask shows a prompt with its reason — the matched pattern when the `blacklist` gate asked. Type `a` to spare it for the rest of the session: the host reports the pattern back to that gate as an `approval_granted` event, and the gate keeps it in memory only — process exit ends the session, nothing is persisted. (The mode gate has nothing to spare: the mode is the policy, and it re-asks every call.) In a non-interactive run (`--json`) there is no terminal to answer at, so an ask fails closed and the call is denied. `--approval allow` answers every ask with allow instead — meant for unattended children (a subagent driving a child `yak`); with no gate plugin installed it warns loudly that every tool call runs unchecked. The hard refusals still deny whatever the flag says, and the interactive session never needs it.
+
+The check is lexical: a command a shell builds at runtime is not seen, and neither is a command an extension tool runs for itself — gate such a tool with your own `tool_call` subscriber if it can do damage.
 
 ## Tools
 
@@ -230,7 +239,7 @@ Models are named `provider/model`; short aliases can be mapped in the `aliases` 
 
 `kind` is `openai-compat`, `anthropic`, `responses`, `gemini`, or `codex` (the ChatGPT subscription). For the API-key Responses API, use `/login openai-responses` or set `kind: "responses"` with `base_url: "https://api.openai.com/v1"`; requests go to `/responses`, and `--no-stream` uses an ordinary JSON response. The Responses adapter accepts images and text attachments. `api_key` can hold the key itself or `${ENV_VAR}` to read it from the environment at request time: either works.
 
-`/model` picks the model (live list, with your saved ones pinned on top of it) and its thinking depth, switches the current session, and saves the global default for future sessions; `/thinking` changes the depth alone. Both live in the `models` object of config.json. `-m` and `YAK_MODEL` override per run, and `--thinking` beats the stored depth. If the saved model no longer resolves, you get a warning and a fallback.
+`/model` picks the model (live list, with your saved ones pinned on top of it) and its thinking depth, switches the current session, and saves the global default for future sessions. It lives in the `models` object of config.json. `-m` and `YAK_MODEL` override per run, and `--thinking` beats the stored depth. If the saved model no longer resolves, you get a warning and a fallback.
 
 A project can carry its own default: `models.default` in `<project>/.yak/config.json` (nearest `.yak` up from cwd, bounded by the git root — the same walk project memory follows) beats the global default for new sessions started inside the project, and an ongoing session still keeps its own model. The [`model_here`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions) example extension mounts a `/model-here` slash command that reads and writes that pin (`/model-here zai/glm-5.3`, `/model-here` to show, `/model-here off` to remove). A pinned id that does not resolve is a loud warning, then the global default.
 
@@ -255,7 +264,7 @@ Under the `"agent"` key of `config.json`:
 
 Compaction is anchored to the model's context window: it runs when the priced context passes `window - 16384` (the model's real context window minus a reserve; a per-model `context_window` option in `config.json` records one). `compact_at_tokens` tightens that line to a lower one — `min(compact_at_tokens, window - 16384)` — and `0` turns automatic compaction off outright. With no window recorded there is no line to cross and automatic compaction stays off: a provider that refuses a prompt still forces a fold-and-retry, so an oversized session fails loudly instead of being silently trimmed. The fold keeps the most recent `keep_recent_tokens` (20k by default, halved when the trigger itself is lower) and summarizes the dropped prefix. A request that comes back saying the prompt does not fit still compacts the conversation at once and retries, so the session does not walk into that wall again. While the summarizer runs the spinner relabels to `compacting context` (and `--json` emits a `compacting` event) so the fold never reads as a hung terminal; the next round then rebuilds on the summary.
 
-`/compact [instructions]` folds the context on demand — idle, no task running — with the optional text steering what the summary keeps ("keep the error codes" lands in the summarizer prompt). The compacted conversation is persisted: the turn that lands in the thread file opens on the summary and carries the kept tail, and a resume replays exactly that, the dropped prefix staying archived in its earlier lines. Automatic folds stay in memory only: the thread keeps the full transcript, and a resumed session re-folds before its first request.
+Manual folds ride the [`compact` example](../examples/extensions/compact): `/compact [instructions]` folds the context on demand — idle, no task running — with the optional text steering what the summary keeps ("keep the error codes" lands in the summarizer prompt). The command is an extension (the host executes its `{"action": "compact"}` reply); the fold engine itself — trigger, keep-tail, persistence, replay — stays in the core because the thread files are core-owned. The compacted conversation is persisted: the turn that lands in the thread file opens on the summary and carries the kept tail, and a resume replays exactly that, the dropped prefix staying archived in its earlier lines. Automatic folds stay in memory only: the thread keeps the full transcript, and a resumed session re-folds before its first request.
 
 Model traffic goes through the proxies in `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` (and `NO_PROXY`) automatically.
 
@@ -288,7 +297,7 @@ stdout is protocol records only; diagnostics go to stderr, like `--json`.
 
 ## Session names
 
-`/name TEXT` titles the current conversation; `/name` shows it, `/name off` clears it. The title replaces the preview quote in `yak threads` rows and the `/resume` picker, and rides the `--json` threads listing as `name` — the label a phone bridge pins its UI to. Names live in `thread-names.json` beside the threads directory; the transcript files are untouched.
+Session names are set over the rpc wire with the `name` command (`{"type": "name", "name": "TEXT"}`; `null` clears). The title replaces the preview quote in `yak threads` rows and the `/resume` picker, and rides the `--json` threads listing as `name` — the label a phone bridge pins its UI to. Names live in `thread-names.json` beside the threads directory; the transcript files are untouched.
 
 ## HTML export
 
@@ -330,7 +339,7 @@ Without a header, the file is started once per session and you talk to it in one
 
 At startup the host asks what the extension offers: tools (with JSON Schema parameters), slash commands, and events it wants to hear about. After that it calls back when the model uses a tool, when you type a matching `/command`, and at turn and tool boundaries. The `tool_call` event is the useful one for gating: your extension can deny a call or rewrite its arguments. Other events carry decisions back: `tool_result` can replace what the model reads, `compact` can replace a whole automatic compaction with your own summary (which then ends the task), and `before_request` can append bounded, persisted extension context to the next model input.
 
-Extension tools run freely like `bash`; an `"agent": {"tools": ...}` policy or the blacklist still gates them.
+Extension tools run freely like `bash`; with a gate plugin installed, an `"agent": {"tools": ...}` policy, the `agent.approval` mode or an ask-list pattern still gates them.
 
 Anything an extension prints to stderr is a human channel: it lands in the diagnostics tail, and while a call is in flight it streams into that call's tool log line by line, so a long tool can report progress without polluting its own result. A resident extension can also stream **lane frames** on stdout while a call runs — id-less `{"type":"lane","lane":..,"text":..}` lines, each rendered as a status row rewritten in place, one per lane name, so parallel work (two subagents, one row each) reads at a glance; the rows live only on screen, never in the transcript, and `--json` carries them as `lane` events. Lane frames are an extension protocol feature: see [`extensions.md`](extensions.md#lane-frames).
 
