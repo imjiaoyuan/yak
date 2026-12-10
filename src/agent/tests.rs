@@ -286,7 +286,6 @@ fn stream_recovery_fixture_with_kind(
     let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(ProbeTool(executed.clone()))];
     let opts = test_opts();
-    let mut approval = approval::ApprovalConfig::default();
     let result = run_agent(
         RunRequest {
             model: &model,
@@ -296,7 +295,6 @@ fn stream_recovery_fixture_with_kind(
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     );
     let requests = server.join().unwrap();
@@ -471,7 +469,6 @@ fn a_length_stopped_round_fails_its_tool_calls_with_the_reissue_message() {
     let model = mock_model(port);
     let tools: Vec<Box<dyn tools::Tool>> = vec![];
     let opts = test_opts();
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -481,7 +478,6 @@ fn a_length_stopped_round_fails_its_tool_calls_with_the_reissue_message() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the run continues past the truncated round");
@@ -550,7 +546,6 @@ fn a_refused_prompt_forces_a_compaction_and_the_round_is_retried() {
         trigger_tokens: Some(0),
         keep_recent_tokens: 0,
     });
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -560,7 +555,6 @@ fn a_refused_prompt_forces_a_compaction_and_the_round_is_retried() {
             seed: vec![Msg::user("the long task"), Msg::user("more")],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the refusal must be answered with a compaction, not an error");
@@ -618,7 +612,6 @@ fn a_known_window_compacts_before_the_first_request() {
         trigger_tokens: Some(64_000),
         keep_recent_tokens: 0,
     });
-    let mut approval = approval::ApprovalConfig::default();
     // 20k window minus the 16384 reserve anchors the trigger at 3616; a seed
     // of ~5000 tokens is over it, so the first request already sees a summary
     let outcome = run_agent(
@@ -630,7 +623,6 @@ fn a_known_window_compacts_before_the_first_request() {
             seed: vec![Msg::user("the task"), Msg::user("x".repeat(20_000))],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the pre-request compaction must succeed");
@@ -677,7 +669,6 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
         trigger_tokens: Some(1000),
         keep_recent_tokens: 500,
     });
-    let mut approval = approval::ApprovalConfig::default();
     // the ending round boundary is what turn persistence writes, so it must
     // carry the whole rebuilt history (the summary plus the kept tail), not
     // just its last message
@@ -695,7 +686,6 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
             seed: vec![Msg::user("the task"), Msg::user("x".repeat(20_000))],
             opts: &opts,
         },
-        &mut approval,
         RunCallbacks {
             on_update: &mut on_update,
             on_round_end: &mut on_round_end,
@@ -781,7 +771,6 @@ fn a_silent_overflow_forces_a_compaction_and_the_round_is_retried() {
         trigger_tokens: Some(64_000),
         keep_recent_tokens: 0,
     });
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -791,7 +780,6 @@ fn a_silent_overflow_forces_a_compaction_and_the_round_is_retried() {
             seed: vec![Msg::user("the task"), Msg::user("more")],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the silent overflow must be answered with a compaction, not a drift");
@@ -848,7 +836,6 @@ fn a_stream_cut_before_any_output_is_resent() {
     let model = mock_model(port);
     let tools: Vec<Box<dyn tools::Tool>> = vec![];
     let opts = test_opts();
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -858,7 +845,6 @@ fn a_stream_cut_before_any_output_is_resent() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("an empty drop must be resent, not fatal");
@@ -947,7 +933,6 @@ fn batched_readonly_calls_run_off_the_calling_thread_in_order() {
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(ProbeTool(threads.clone()))];
     let opts = test_opts();
     let caller = std::thread::current().id();
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -957,7 +942,6 @@ fn batched_readonly_calls_run_off_the_calling_thread_in_order() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("a batched read-only turn is not a failure");
@@ -1058,7 +1042,6 @@ data: [DONE]\n\n"
         trigger_tokens: Some(1_000),
         keep_recent_tokens: 0,
     });
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -1068,7 +1051,6 @@ data: [DONE]\n\n"
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the run completes without a spurious compaction");
@@ -1084,12 +1066,11 @@ data: [DONE]\n\n"
     );
 }
 
-/// A stub extension that records every `event` frame it is sent to a file
-/// (one JSON line each) and advertises the given event names at
-/// `initialize`. Sh so it needs nothing beyond the test host; the log path
-/// rides the script body.
+/// A resident gate: `"gate": true` in the initialize reply, an `allow` for
+/// every tool_call except bash (which asks with a matched pattern), and every
+/// observational event logged.
 #[cfg(unix)]
-fn event_recorder(name: &str, events: &[&str], log: &std::path::Path) -> std::path::PathBuf {
+fn gate_stub(name: &str, events: &[&str], log: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let advertised = serde_json::to_string(events).unwrap();
     let body = format!(
@@ -1097,7 +1078,12 @@ fn event_recorder(name: &str, events: &[&str], log: &std::path::Path) -> std::pa
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *initialize*) printf '{{"id":%s,"result":{{"events":{advertised}}}}}\n' "$id" ;;
+    *initialize*) printf '{{"id":%s,"result":{{"events":{advertised},"gate":true}}}}\n' "$id" ;;
+    *'"event"'*tool_call*)
+      case "$line" in
+        *'"bash"'*) printf '{{"id":%s,"result":{{"decision":"ask","reason":"gated","pattern":"rm"}}}}\n' "$id" ;;
+        *) printf '{{"id":%s,"result":{{"decision":"allow"}}}}\n' "$id" ;;
+      esac ;;
     *'"event"'*) printf '%s\n' "$line" >> '{log}' ; printf '{{"id":%s,"result":null}}\n' "$id" ;;
     *) printf '{{"id":%s,"result":null}}\n' "$id" ;;
   esac
@@ -1164,9 +1150,9 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
     let host = Extensions {
         model: crate::agent::ext::empty_model_cell(),
         context: crate::agent::ext::test_host_context(),
-        exts: vec![crate::agent::ext::tests::connect_stub(&event_recorder(
+        exts: vec![crate::agent::ext::tests::connect_stub(&gate_stub(
             "approvals",
-            &["approval"],
+            &["approval", "tool_call"],
             &log,
         ))],
         script_tools: Vec::new(),
@@ -1179,10 +1165,6 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
     let tools: Vec<Box<dyn tools::Tool>> = tools::builtin_tools();
     let mut opts = test_opts();
     opts.hooks = &host;
-    let mut approval = approval::ApprovalConfig {
-        blacklist: crate::agent::blacklist::Blacklist::parse("rm"),
-        ..approval::ApprovalConfig::default()
-    };
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -1192,7 +1174,6 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         RunCallbacks {
             on_update: &mut |_| {},
             on_round_end: &mut |_, _| {},
@@ -1402,7 +1383,6 @@ fn an_unknown_provider_fails_without_stream_recovery() {
     let mut model = mock_model(9);
     model.kind = "unknown-wire".into();
     let opts = test_opts();
-    let mut approval = approval::ApprovalConfig::default();
     let mut recovered = 0;
     let mut update = |event| {
         if matches!(event, AgentUpdate::StreamRecovered { .. }) {
@@ -1419,7 +1399,6 @@ fn an_unknown_provider_fails_without_stream_recovery() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         RunCallbacks {
             on_update: &mut update,
             on_round_end: &mut |_, _| {},
@@ -1532,7 +1511,6 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
     }
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(Noop)];
     let opts = test_opts();
-    let mut approval = approval::ApprovalConfig::default();
     // steer exactly once: the first poll (after round 1's tool) hands the
     // message over, the second (never reached — round 2 settles) would not
     let mut steered = false;
@@ -1555,7 +1533,6 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         RunCallbacks {
             on_update: &mut update,
             on_round_end: &mut |_, _| {},
@@ -1694,7 +1671,6 @@ fn before_request_context_rides_the_first_request_and_persisted_history() {
     let mut on_round_end = |messages: &[Msg], _: Option<Usage>| {
         rounds.push(messages.to_vec());
     };
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -1704,7 +1680,6 @@ fn before_request_context_rides_the_first_request_and_persisted_history() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         RunCallbacks {
             on_update: &mut |_| {},
             on_round_end: &mut on_round_end,
@@ -1762,7 +1737,6 @@ fn before_request_context_rides_a_tool_continuation_as_a_new_user_turn() {
     let mut on_round_end = |messages: &[Msg], _: Option<Usage>| {
         rounds.push(messages.to_vec());
     };
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -1772,7 +1746,6 @@ fn before_request_context_rides_a_tool_continuation_as_a_new_user_turn() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         RunCallbacks {
             on_update: &mut |_| {},
             on_round_end: &mut on_round_end,
@@ -1830,7 +1803,6 @@ fn no_before_request_subscriber_leaves_the_request_unchanged() {
     ]);
     let model = mock_model(port);
     let opts = test_opts();
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -1840,7 +1812,6 @@ fn no_before_request_subscriber_leaves_the_request_unchanged() {
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the run completes");
@@ -1875,7 +1846,6 @@ done
         hooks: &host,
         ..test_opts()
     };
-    let mut approval = approval::ApprovalConfig::default();
     let failure = run_agent(
         RunRequest {
             model: &mock_model(9),
@@ -1885,7 +1855,6 @@ done
             seed: vec![],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .err()
@@ -1983,7 +1952,6 @@ fn before_request_context_is_reused_once_on_an_overflow_retry() {
         trigger_tokens: Some(0),
         keep_recent_tokens: 0,
     });
-    let mut approval = approval::ApprovalConfig::default();
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -1993,7 +1961,6 @@ fn before_request_context_is_reused_once_on_an_overflow_retry() {
             seed: vec![Msg::user("the long task"), Msg::user("more")],
             opts: &opts,
         },
-        &mut approval,
         deny_callbacks(),
     )
     .expect("the refusal is compacted and retried");

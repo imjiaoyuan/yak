@@ -3,7 +3,6 @@
 //! `ToolCall`) lives in `providers` — see `providers/mod.rs`.
 
 pub mod approval;
-pub mod blacklist;
 pub mod compact;
 pub mod context;
 pub mod ext;
@@ -95,7 +94,7 @@ pub struct ApprovalRequest<'a> {
     /// optional change preview (edit/write diffs) shown under the action line
     pub diff: Option<&'a str>,
     pub reason: &'a str,
-    /// the blacklist pattern the command matched, when it did — highlighted
+    /// the gate rule the command matched, when one did — highlighted
     /// in the prompt so the dangerous word is the first thing read
     pub pattern: Option<&'a str>,
 }
@@ -209,11 +208,7 @@ fn usable_anchor(anchor: Option<usize>, history_len: usize) -> Option<usize> {
 /// budget hits. Tool errors become error results (data, not failure); only
 /// provider errors abort with Err, carrying the partial history so the
 /// session survives without a defensive clone.
-pub fn run_agent(
-    req: RunRequest<'_>,
-    approval: &mut approval::ApprovalConfig,
-    cb: RunCallbacks<'_>,
-) -> Result<AgentOutcome, AgentFailure> {
+pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutcome, AgentFailure> {
     let RunRequest {
         model,
         tools,
@@ -650,7 +645,6 @@ pub fn run_agent(
             tools,
             opts,
             CallSinks {
-                approval: &mut *approval,
                 on_approval: &mut *on_approval,
                 on_update: &mut *on_update,
             },
@@ -1129,7 +1123,6 @@ fn force_compact(
 /// The mutable sinks a tool round reports through. Bundled so the call runner
 /// takes one context instead of a handful of mutably borrowed arguments.
 struct CallSinks<'a> {
-    approval: &'a mut approval::ApprovalConfig,
     on_approval: &'a mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     on_update: &'a mut dyn FnMut(AgentUpdate),
 }
@@ -1149,7 +1142,6 @@ fn run_tool_calls(
     history: &mut Vec<Msg>,
 ) -> bool {
     let CallSinks {
-        approval,
         on_approval,
         on_update,
     } = sinks;
@@ -1167,14 +1159,7 @@ fn run_tool_calls(
     if readonly_batch {
         let mut prepared: Vec<(ToolCall, Result<ClearedCall, CallRefusal>)> = Vec::new();
         for mut call in tool_calls {
-            let mut ctx = call_ctx(
-                tools,
-                &opts.cwd,
-                approval,
-                on_approval,
-                on_update,
-                opts.hooks,
-            );
+            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
             let cleared = prepare_call(&mut call, &mut ctx);
             prepared.push((call, cleared));
         }
@@ -1222,14 +1207,7 @@ fn run_tool_calls(
                 Err(denied) => denied.into(),
                 Ok(_) => out,
             };
-            let mut ctx = call_ctx(
-                tools,
-                &opts.cwd,
-                approval,
-                on_approval,
-                on_update,
-                opts.hooks,
-            );
+            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
             finish_call(&call, out, &mut ctx, history, batch_took);
         }
     } else {
@@ -1248,14 +1226,7 @@ fn run_tool_calls(
             // the measured span of this call's execution; a denial measures
             // zero (nothing ran)
             let mut took = None;
-            let mut ctx = call_ctx(
-                tools,
-                &opts.cwd,
-                approval,
-                on_approval,
-                on_update,
-                opts.hooks,
-            );
+            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
             let out = match prepare_call(&mut call, &mut ctx) {
                 Err(denied) => denied.into(),
                 Ok(cleared) => {
@@ -1273,14 +1244,7 @@ fn run_tool_calls(
                     out
                 }
             };
-            let mut ctx = call_ctx(
-                tools,
-                &opts.cwd,
-                approval,
-                on_approval,
-                on_update,
-                opts.hooks,
-            );
+            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
             finish_call(
                 &call,
                 out,
@@ -1377,10 +1341,8 @@ fn gate_call<'a>(
     call: &mut ToolCall,
     tools: &'a [Box<dyn tools::Tool>],
     cwd: &std::path::Path,
-    approval: &mut approval::ApprovalConfig,
     on_approval: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     hooks: &crate::agent::ext::Extensions,
-    extension_allowed: bool,
 ) -> Result<ClearedCall<'a>, CallRefusal> {
     let denial = |message: String| CallRefusal {
         kind: crate::providers::ToolError::Denied,
@@ -1396,45 +1358,50 @@ fn gate_call<'a>(
         return Err(denial(format!("invalid arguments: {e}")));
     }
 
-    let bash_command = if tool.name() == "bash" {
-        Some(call.arguments["command"].as_str().unwrap_or(""))
-    } else {
-        None
+    // the approval gate: an extension (the `approval` example) may deny,
+    // ask, or allow; with no gate subscriber every call just runs. A gate
+    // extension is authoritative and fail-closed — its timeout, crash or
+    // malformed reply denies rather than passes.
+    let verdict = hooks
+        .gate_tool_call(&json!({
+            "tool": call.name,
+            "tier": match tool.tier() {
+                crate::agent::approval::Tier::Read => "read",
+                crate::agent::approval::Tier::Write => "write",
+                crate::agent::approval::Tier::Exec => "exec",
+            },
+            "args": call.arguments
+        }))
+        .map_err(denial)?;
+    let ask = match verdict {
+        crate::agent::ext::GateVerdict::Deny(reason) => {
+            return Err(denial(format!("denied: {reason}")));
+        }
+        crate::agent::ext::GateVerdict::Allow { args } => {
+            if let Some(rewritten) = args {
+                call.arguments = rewritten;
+            }
+            None
+        }
+        crate::agent::ext::GateVerdict::Ask { reason, pattern } => Some((reason, pattern)),
     };
-    // one ask-list lookup for the whole call: resolve() needs it to decide
-    // and the prompt needs the pattern to highlight and to spare on `a`
-    let hit = bash_command.and_then(|cmd| approval::blacklist_hit(approval, cmd));
-    let (ask, reason) = match approval::resolve_with_hit(
-        tool.name(),
-        tool.tier(),
-        approval,
-        bash_command,
-        hit.clone(),
-    ) {
-        approval::Decision::Deny(r) => return Err(denial(format!("denied: {r}"))),
-        approval::Decision::Ask(r) => (true, r),
-        approval::Decision::Auto => (false, String::new()),
-    };
+    // the tool may salvage the shape it was sent, which runs ahead of
+    // validation: the edit tool parses a stringified `edits` array and the
+    // legacy flat single-edit shape
+    if let Some(tool) = tools.iter().find(|t| t.name() == call.name) {
+        call.arguments = tool.prepare_arguments(&call.arguments);
+    }
     let preview = tool.preview(&call.arguments);
     let diff = tool.diff(&call.arguments, cwd).filter(|d| !d.is_empty());
-    // a bash command that hit the ask-list carries its pattern down to the
-    // prompt (highlighted there) and to the `a` answer, which spares the
-    // pattern — not the whole bash tool — for the session.
-    let matched_pattern = hit;
-    // a blacklist ask prompts even when an extension said allow:
-    // gating every run of the pattern is the file's whole point
-    if ask && (!extension_allowed || matched_pattern.is_some()) {
+    if let Some((reason, pattern)) = ask {
         // the ask is about to surface to the user: name it for extensions
         // (the desktop-notification enabler — see examples/extensions/notify.py)
-        // a focus report has arrived at some point: the terminal speaks
-        // the mode, so the flag is real. Otherwise the field is omitted —
-        // a gate must not read a guess.
         if hooks.subscribes("approval") {
             let mut payload = json!({
                 "cwd": cwd.display().to_string(),
                 "tool": tool.name(),
                 "preview": preview,
-                "pattern": matched_pattern,
+                "pattern": pattern,
             });
             if crate::term::focus_known() {
                 payload["focused"] = json!(crate::term::focused());
@@ -1446,18 +1413,20 @@ fn gate_call<'a>(
             preview: &preview,
             diff: diff.as_deref(),
             reason: &reason,
-            pattern: matched_pattern.as_deref(),
+            pattern: pattern.as_deref(),
         });
         match answer {
             ApprovalResponse::Allow => {}
             ApprovalResponse::AllowSession => {
-                if let Some(pattern) = matched_pattern {
-                    approval.blacklist_session_allows.push(pattern);
-                } else {
-                    approval
-                        .tool_policies
-                        .insert(tool.name().to_string(), approval::Policy::Allow);
-                }
+                // "always" is the gate's state to keep: it hears what the
+                // user spared and persists it however it owns state
+                hooks.fire(
+                    "approval_granted",
+                    &json!({
+                        "tool": tool.name(),
+                        "pattern": pattern,
+                    }),
+                );
             }
             ApprovalResponse::Deny => {
                 return Err(denial(format!("denied by user: {preview}")));
@@ -1477,7 +1446,6 @@ fn gate_call<'a>(
 struct CallCtx<'a, 'b> {
     tools: &'a [Box<dyn tools::Tool>],
     cwd: &'b std::path::Path,
-    approval: &'b mut approval::ApprovalConfig,
     on_approval: &'b mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     on_update: &'b mut dyn FnMut(AgentUpdate),
     hooks: &'b crate::agent::ext::Extensions,
@@ -1488,7 +1456,6 @@ struct CallCtx<'a, 'b> {
 fn call_ctx<'a, 'b>(
     tools: &'a [Box<dyn tools::Tool>],
     cwd: &'b std::path::Path,
-    approval: &'b mut approval::ApprovalConfig,
     on_approval: &'b mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     on_update: &'b mut dyn FnMut(AgentUpdate),
     hooks: &'b crate::agent::ext::Extensions,
@@ -1496,7 +1463,6 @@ fn call_ctx<'a, 'b>(
     CallCtx {
         tools,
         cwd,
-        approval,
         on_approval,
         on_update,
         hooks,
@@ -1515,37 +1481,15 @@ fn prepare_call<'a>(
     let tools = ctx.tools;
     let cwd = ctx.cwd;
     let hooks = ctx.hooks;
-    let approval = &mut *ctx.approval;
     let on_approval = &mut *ctx.on_approval;
     let on_update = &mut *ctx.on_update;
-    // extension gate: a subscribed tool_call may deny, rewrite the
-    // arguments, or allow (skip the built-in approval) before the matrix
-    // even sees them; a deny is the Err that becomes an error tool result
-    let denied = |reason: String| CallRefusal {
-        kind: crate::providers::ToolError::Denied,
-        message: reason,
-    };
-    let (extension_allowed, rewritten) = hooks
-        .gate_tool_call(&json!({"tool": call.name, "args": call.arguments}))
-        .map_err(denied)?;
-    if let Some(rewritten) = rewritten {
-        call.arguments = rewritten;
-    }
     // the tool may salvage the shape it was sent, which runs ahead of
     // validation: the edit tool parses a stringified `edits` array and the
     // legacy flat single-edit shape
     if let Some(tool) = tools.iter().find(|t| t.name() == call.name) {
         call.arguments = tool.prepare_arguments(&call.arguments);
     }
-    let cleared = gate_call(
-        call,
-        tools,
-        cwd,
-        approval,
-        on_approval,
-        hooks,
-        extension_allowed,
-    )?;
+    let cleared = gate_call(call, tools, cwd, on_approval, hooks)?;
     on_update(AgentUpdate::ToolStart {
         name: call.name.clone(),
         preview: cleared.preview.clone(),

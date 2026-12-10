@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::agent::approval::{self, ApprovalConfig};
+use crate::agent::approval;
 use crate::agent::compact::CompactConfig;
 use crate::agent::{
     AgentOptions, AgentUpdate, ApprovalRequest, ApprovalResponse, RunCallbacks, RunRequest,
@@ -15,7 +15,7 @@ use crate::providers::{Msg, ResolvedModel};
 /// The one builder for the [`AgentOptions`] both `run_task` paths share.
 /// It takes fields, not the session: a `&Session` borrow would live as
 /// long as the returned hooks reference and lock out the `&mut self.seed`
-/// and `&mut self.approval` the same call still needs, while disjoint
+/// the same call still needs, while disjoint field borrows coexist with it.
 /// field borrows coexist with them.
 #[allow(clippy::too_many_arguments)] // the fields are AgentOptions' own
 fn agent_opts<'a>(
@@ -45,7 +45,7 @@ fn agent_opts<'a>(
 }
 
 /// Everything one agent task needs; the interactive REPL reuses this across
-/// tasks, evolving `seed`/`conversation_id`/`approval` as it goes.
+/// tasks, evolving `seed`/`conversation_id` as it goes.
 pub struct Session {
     /// The active model. None until `/login` or `/model` sets one: a fresh
     /// install has no stored default, and the REPL still has to open so those
@@ -65,7 +65,6 @@ pub struct Session {
     /// None when --no-session was asked: the flag's whole effect is that no
     /// store exists to write to
     pub store: Option<threads::Store>,
-    pub approval: ApprovalConfig,
     pub conversation_id: Option<String>,
     /// opaque id sent as `prompt_cache_key` so a gateway keeps this
     /// conversation on one cache replica; distinct from `conversation_id`,
@@ -699,12 +698,20 @@ impl Session {
         prompt: &str,
         attachments: Vec<crate::providers::Attachment>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
-        // --approval allow answers the ask-list prompt instead of failing
+        // --approval allow answers an approval prompt instead of failing
         // closed: a subagent child runs with stdin closed, and a hard deny
         // would just send the model looking for unlisted ways to do the same
-        // thing. The hardcoded refusals never consult an approval prompt at
-        // all, so they still deny under this flag.
+        // thing. Every ask still passes through the approval gate's tool_call
+        // hook first, so its deny/ask verdicts hold under this flag too.
         let unattended_allow = self.unattended_allow;
+        if unattended_allow && !self.extensions.has_gate() {
+            eprintln!(
+                "{}--approval allow with no gate plugin installed: every tool call runs \
+                 unchecked. Install the approval example to gate commands.{}",
+                crate::theme::err().dim,
+                crate::theme::err().reset
+            );
+        }
         let mut wire = |event: &serde_json::Value| emit_event(event);
         let mut on_approval = move |req: ApprovalRequest| {
             if unattended_allow {
@@ -881,7 +888,6 @@ impl Session {
                 seed: std::mem::take(&mut self.seed),
                 opts: &opts,
             },
-            &mut self.approval,
             RunCallbacks {
                 on_update: &mut record_update,
                 on_round_end: &mut on_round_end,

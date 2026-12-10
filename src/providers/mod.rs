@@ -272,7 +272,7 @@ pub fn resolve_run_model(
 
 /// The project-tier model override: `models.default` off the nearest
 /// `<project>/.yak/config.json` walking up from cwd (bounded by the git
-/// root, the same walk project memory and the project blacklist use). It
+/// root, the same walk the approval gate's project rules use). It
 /// sits between the session's own model and the user's global default: an
 /// ongoing conversation keeps its model, and `-m`/`YAK_MODEL` still beat
 /// everything. A file that fails to parse is a loud warning, not a silent
