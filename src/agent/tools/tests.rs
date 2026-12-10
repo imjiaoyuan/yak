@@ -398,6 +398,157 @@ fn edit_salvages_stringified_and_flat_legacy_arguments() {
 }
 
 #[test]
+fn edit_rejects_an_exact_hit_that_is_a_fuzzy_duplicate() {
+    let dir = crate::core::testutil::scratch_dir("edit-fuzzy-duplicate");
+    let file = dir.join("a.txt");
+    let original = "target\nmiddle\ntarget \n";
+    assert_eq!(original.matches("target\n").count(), 1);
+    std::fs::write(&file, original).unwrap();
+
+    // the exact spelling occurs once, but the trailing-space copy is the same
+    // region in fuzzy space, so the model cannot distinguish them
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(), "edits": [
+            {"oldText": "target\n", "newText": "X\n"}
+        ]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(out.is_error(), "{}", out.content);
+    assert!(
+        out.content.contains("Found 2 occurrences"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("lines 1, 3"), "{}", out.content);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_mixes_exact_and_fuzzy_edits_and_keeps_untouched_bytes() {
+    let dir = crate::core::testutil::scratch_dir("edit-mixed");
+    let file = dir.join("mixed.txt");
+    std::fs::write(
+        &file,
+        "\u{feff}alpha\r\nsay \u{201c}hi\u{201d}\r\nkeep me   \r\nomega\r\n",
+    )
+    .unwrap();
+
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(), "edits": [
+            {"oldText": "alpha", "newText": "ALPHA"},
+            {"oldText": "say \"hi\"", "newText": "speak"},
+            {"oldText": "omega", "newText": "OMEGA"}
+        ]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    // the exact edits are re-located after the fuzzy line's trailing-space
+    // trim; the untouched line keeps its trailing spaces, and the BOM/CRLF
+    // endings survive
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "\u{feff}ALPHA\r\nspeak\r\nkeep me   \r\nOMEGA\r\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_fuzzy_hit_still_prefers_the_raw_old_spelling_in_fuzzy_space() {
+    let dir = crate::core::testutil::scratch_dir("edit-fuzzy-precedence");
+    let file = dir.join("wide.txt");
+    // the fullwidth line normalizes to "foo bar\n"; the raw "foo " is present
+    // there, so the replacement must consume the trailing space too
+    std::fs::write(&file, "\u{ff46}\u{ff4f}\u{ff4f} bar\n").unwrap();
+
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(), "edits": [
+            {"oldText": "foo ", "newText": "X"}
+        ]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "Xbar\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "manual edit-planning benchmark"]
+fn benchmark_plan_edits_large_file() {
+    let mut content = String::with_capacity(2 << 20);
+    for i in 0..40_000u32 {
+        if i == 20_000 {
+            content.push_str("fn handler_20000() { let note = 'x'; } // fuzzy target\n");
+        } else {
+            content.push_str(&format!("fn handler_{i}() {{ let value = {i}; }}\n"));
+        }
+    }
+    let exact_olds: Vec<String> = [0u32, 9_999, 19_999, 29_999, 39_999]
+        .into_iter()
+        .map(|i| format!("let value = {i};"))
+        .collect();
+    let exact_news: Vec<String> = (0..exact_olds.len())
+        .map(|i| format!("let value = 1_{i};"))
+        .collect();
+    let exact_pairs: Vec<(&str, &str)> = exact_olds
+        .iter()
+        .zip(&exact_news)
+        .map(|(o, n)| (o.as_str(), n.as_str()))
+        .collect();
+    let mut mixed_olds = exact_olds.clone();
+    mixed_olds.push("let note = \u{2018}x\u{2019};".to_string());
+    let mut mixed_news = exact_news.clone();
+    mixed_news.push("let note = \"y\";".to_string());
+    let mixed_pairs: Vec<(&str, &str)> = mixed_olds
+        .iter()
+        .zip(&mixed_news)
+        .map(|(o, n)| (o.as_str(), n.as_str()))
+        .collect();
+    let all_fuzzy_olds: Vec<String> = exact_olds
+        .iter()
+        .map(|o| o.replace("let", "\u{ff4c}\u{ff45}\u{ff54}"))
+        .collect();
+    assert!(
+        all_fuzzy_olds
+            .iter()
+            .all(|old| !content.contains(old.as_str())),
+        "an all-fuzzy needle must miss exact matching"
+    );
+    let all_fuzzy_pairs: Vec<(&str, &str)> = all_fuzzy_olds
+        .iter()
+        .zip(&exact_news)
+        .map(|(o, n)| (o.as_str(), n.as_str()))
+        .collect();
+
+    let path = Path::new("bench.txt");
+    println!("file bytes: {}", content.len());
+    for (label, pairs) in [
+        ("exact", exact_pairs),
+        ("mixed-fuzzy", mixed_pairs),
+        ("all-fuzzy", all_fuzzy_pairs),
+    ] {
+        let mut samples: Vec<std::time::Duration> = (0..15)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let planned = plan_edits(&content, &pairs, path).is_ok();
+                let elapsed = started.elapsed();
+                assert!(planned);
+                elapsed
+            })
+            .collect();
+        samples.sort_unstable();
+        println!(
+            "{label:>12}: min={:?} p50={:?}",
+            samples[0],
+            samples[samples.len() / 2]
+        );
+    }
+}
+
+#[test]
 fn bash_output_beyond_pipe_buffer_does_not_deadlock() {
     // ~108KB of output used to fill the 64KiB pipe and hang until timeout
     let out = BashTool.execute(
