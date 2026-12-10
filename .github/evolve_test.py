@@ -320,7 +320,9 @@ class ResidentTests(Fixture):
         self.assertIn("--no-session", argv)
         self.assertNotIn("--fork", argv)
         self.assertNotIn("--session", argv)
-        self.assertIn("evolve-turn-001.md", argv[-1])
+        # the transcript file carries the reviewer pid: two windows reviewing
+        # the same turn never share one path
+        self.assertRegex(argv[-1], r"evolve-turn-001-\d+\.md")
         self.assertEqual(calls[0]["marker"], "1")
         self.end()
         time.sleep(0.1)
@@ -330,7 +332,7 @@ class ResidentTests(Fixture):
         wait_for(lambda: len(self.calls()) == 2)
         wait_for(lambda: self.entry("ok") and self.entry("ok")["last_key"] == "turn-002")
         # the transcript is evidence for the review only: gone once it ends
-        self.assertFalse((self.user / "tmp" / "evolve-turn-002.md").exists())
+        self.assertFalse(list((self.user / "tmp").glob("evolve-turn-002*.md")))
 
     def test_window_zero_restores_the_full_history_fork(self):
         self.start(env_extra={"YAK_EVOLVE_WINDOW": "0"})

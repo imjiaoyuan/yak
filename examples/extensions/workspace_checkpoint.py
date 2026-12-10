@@ -242,7 +242,8 @@ def restore(cwd, dropped_count):
             shutil.copy2(src, path)
             staged[dst] = path
         for dst, path in staged.items():
-            with open(path, "rb") as f:
+            # rb+ : fsync needs a writable fd on windows (EBADF on "rb")
+            with open(path, "rb+") as f:
                 os.fsync(f.fileno())
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if os.path.commonpath((os.path.realpath(os.path.dirname(dst)),
@@ -372,7 +373,8 @@ def undo(cwd, count):
             else:
                 removed.append(rel)
         for dst, path in staged.items():
-            with open(path, "rb") as f:
+            # rb+ : fsync needs a writable fd on windows (EBADF on "rb")
+            with open(path, "rb+") as f:
                 os.fsync(f.fileno())
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.replace(path, dst)

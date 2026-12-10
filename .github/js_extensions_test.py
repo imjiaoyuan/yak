@@ -206,10 +206,12 @@ class WebsearchJsTests(NodeExtensionCase):
         self.script = EXT / "websearch-js.js"
         super().setUp()
 
-    def test_mounts_a_read_tier_web_search_tool(self):
+    def test_mounts_an_exec_tier_web_search_tool(self):
         tools = self.initialize()["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["web_search"])
-        self.assertEqual(tools[0]["tier"], "read")
+        # a web tool rides exec-tier: the read-only parallel batch is for
+        # local reads, never network access
+        self.assertEqual(tools[0]["tier"], "exec")
 
     def test_unknown_tool_is_a_named_error(self):
         reply = self.call("nope", {})

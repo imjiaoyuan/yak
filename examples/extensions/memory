@@ -623,6 +623,25 @@ def run_tool(args):
     )
 
 
+def remember_at(path, line):
+    """One dated deduped line into a memory file. Returns (wrote, error):
+    wrote is False when the line dedups or trims away, error carries the
+    failure (a read that is more than FileNotFoundError is not silently
+    treated as an empty file)."""
+    line = rust_trim(line.strip()) if isinstance(line, str) else ""
+    if not line:
+        return False, None
+    path = os.path.abspath(path)
+    scope = "project" if os.path.abspath(project_memory_path() or "") == path else "memory"
+    try:
+        receipt = append_fact(path, line, scope=scope, source=source_metadata("add", scope))
+    except MemoryFailure as error:
+        return None, f"{error.code}: {error}"
+    except OSError as error:
+        return None, f"{type(error).__name__}: {error}"
+    return (False, None) if receipt is None else (True, None)
+
+
 def main():
     for line in sys.stdin:
         try:

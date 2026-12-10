@@ -229,7 +229,16 @@ class McpResourceTests(unittest.TestCase):
         path = self.root / "fake_mcp.py"
         path.write_text(
             "import json, sys\n"
-            f"open({str(spawns)!r}, 'a').write('spawn\\n')\n"
+            # windows: the previous child's handle can linger a moment after
+            # its exit, so an append open may lose a PermissionError race —
+            # retry briefly instead of dying before the handshake
+            "import time\n"
+            "for _ in range(20):\n"
+            "    try:\n"
+            f"        open({str(spawns)!r}, 'a').write('spawn\\n')\n"
+            "        break\n"
+            "    except PermissionError:\n"
+            "        time.sleep(0.05)\n"
             "calls = 0\n"
             "for line in sys.stdin:\n"
             "    msg = json.loads(line)\n"
@@ -261,7 +270,12 @@ class McpResourceTests(unittest.TestCase):
         first, second, third = self.drive(frames)
         self.assertEqual(first["result"]["tools"][0]["name"], "fake__ping")
         self.assertEqual(second["result"], "call 1")
-        self.assertEqual(third["result"], "call 1")  # a fresh child: its own first call
+        # a fresh child: its own first call; carry the whole reply in the
+        # failure so a respawn failure names its reason instead of a KeyError
+        self.assertIn("result", third, json.dumps(third, indent=1) + "\nspawns log:\n"
+                      + (spawns.read_text() if spawns.exists() else "(missing)")
+                      + "\nbridge stderr:\n" + self.bridge_stderr[-2000:])
+        print("SPAWNS LOG:", spawns.read_text().replace("\n", " | "), flush=True)
         self.assertEqual(spawns.read_text().count("spawn"), 2)
 
     def test_tools_changed_notification_refreshes_the_cache(self):

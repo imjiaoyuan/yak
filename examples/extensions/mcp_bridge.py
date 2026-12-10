@@ -161,6 +161,8 @@ class StdioTransport:
         self.pending = {}          # jsonrpc id -> (Event, reply-slot)
         self.plock = threading.Lock()
         self.list_changed = False  # a notifications/tools/list_changed arrived
+        self.saw_eof = False       # the child's stdout closed: no reply is
+                                   # ever coming, whatever poll() still claims
 
     # lifecycle
 
@@ -178,13 +180,17 @@ class StdioTransport:
             raise RuntimeError(f"'{cmd}' not found")
         except OSError as e:
             raise RuntimeError(f"spawn failed: {e}")
+        log(f"{self.name}: spawned pid {self.proc.pid}")
         threading.Thread(target=self._read_loop, daemon=True).start()
         threading.Thread(target=self._drain_stderr, daemon=True).start()
 
     def is_dead(self):
         """Whether the child has exited: the caller restarts the server
-        on its next call instead of failing forever."""
-        return self.proc is None or self.proc.poll() is not None
+        on its next call instead of failing forever. A closed stdout means
+        gone for good — on windows poll() can still say alive for a while
+        after the pipe EOF arrives, so the flag, not the exit code, is
+        what counts."""
+        return self.saw_eof or self.proc is None or self.proc.poll() is not None
 
     def take_list_changed(self):
         """Consume a pending tools-changed announcement."""
@@ -243,6 +249,8 @@ class StdioTransport:
                                  else {"__error__": msg.get("error")})
                 waiter[2].set()
         # stdout closed: fail everything still waiting
+        self.saw_eof = True
+        log(f"{self.name}: child stdout closed, exit={self.proc.poll()}")
         self._fail_pending()
 
     def request(self, method, params, timeout):
@@ -591,19 +599,27 @@ class Server:
     def request_retrying(self, method, params, timeout):
         """One request; when the round failed because the child died or
         the HTTP session expired — not when the server was merely slow —
-        revive the server and try once more, so a reply racing a crash
-        does not cost the call."""
-        result = self.request(method, params, timeout)
-        transport = self.transport
-        if result is not None or transport is None:
-            return result
-        kind = getattr(transport, "last_error_kind", "error")
-        if kind not in ("dead", "session_expired"):
-            return result
-        log(f"server '{self.name}' {kind}; reviving for a retry of {method}")
-        if not self.ensure():
-            return None
-        return self.request(method, params, timeout)
+        revive the server and try again, so a reply racing a crash does
+        not cost the call. Two revives: a child that dies inside the
+        revive window itself (seen on windows, where a freshly respawned
+        child can lose the race against its parent's handle teardown) gets
+        one more spawn before the call errors loudly."""
+        for attempt in range(3):
+            result = self.request(method, params, timeout)
+            transport = self.transport
+            if result is not None or transport is None:
+                return result
+            kind = getattr(transport, "last_error_kind", "error")
+            if kind not in ("dead", "session_expired"):
+                return result
+            log(f"server '{self.name}' retry {attempt + 1} of {method} gave up: "
+                f"{kind}")
+            if attempt == 2:
+                return result
+            log(f"server '{self.name}' {kind}; reviving for a retry of {method}")
+            if not self.ensure():
+                return None
+        return None
 
     def poll_changed(self):
         """A live server that announced tools/list_changed: re-read the
