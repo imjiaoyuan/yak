@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# The approval mode gate as a plugin: a stateless, fail-closed `tool_call`
+# subscriber driven entirely by config.json — no rule files, no migration,
+# no session spares (whole-tool "always" answers change nothing here: the
+# mode is the policy, so re-asking per call is the point).
+#
+# Two config knobs, both under `agent`:
+#
+# - `agent.tools`: per-tool policies. `deny` refuses, `prompt` asks, and
+#   `allow` answers allow — which in the core's independent-gate merge
+#   means fall through to the other gates, not an override of them.
+# - `agent.approval`: the mode string, applied to the call frame's `tier`
+#   (`read` / `write` / `exec`) when no per-tool policy names the tool:
+#   - `off` (the default, and an unset key): everything allows;
+#   - `exec`: every exec-tier call asks;
+#   - `write`: write-tier and exec-tier calls ask.
+#
+# An unknown mode string warns on stderr and behaves like `off`.
+#
+# Hard refusals and the command ask-list are separate gates — install the
+# `blacklist` example beside this one; the core merges the verdicts
+# (any deny wins, else any ask prompts).
+#
+# `/approval` prints the effective mode and the per-tool policies.
+#
+# Install into ~/.yak/extensions/approval/ (main.yak.json naming
+# `"entry": "approval"`). /reload to mount.
+
+import json
+import os
+import sys
+
+MODES = ("off", "exec", "write")
+
+
+def read_config(user_dir):
+    """The `agent` section of config.json: per-tool policies and the
+    approval mode. Read on every gate call, so a config edit takes effect
+    without /reload; a missing or malformed file is no policy and `off`."""
+    path = os.path.join(user_dir, "config.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return (json.load(f).get("agent") or {}) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_policies(agent):
+    """Per-tool policies from `agent.tools`: deny/prompt/allow; anything
+    else is not a policy and is ignored."""
+    tools = agent.get("tools") or {}
+    return {
+        name: pol
+        for name, pol in tools.items()
+        if pol in ("allow", "deny", "prompt")
+    }
+
+
+def load_mode(agent):
+    """`agent.approval`: off (default) / exec / write. An unknown value
+    warns loudly and behaves like off."""
+    mode = agent.get("approval")
+    if mode is None or mode == "off":
+        return "off"
+    if mode in MODES:
+        return mode
+    sys.stderr.write(
+        f"approval: unknown agent.approval mode {mode!r} — "
+        f"expected one of {', '.join(MODES)}; behaving as 'off'\n"
+    )
+    return "off"
+
+
+# The user-dir root, learned from the initialize params (event frames do
+# not carry it). Kept across calls, but nothing else is: no rule files, no
+# session spares.
+USER_DIR = None
+
+
+def gate(params, agent):
+    """The authoritative tool_call reply for one call."""
+    tool = params.get("tool") or ""
+    tier = params.get("tier") or ""
+    # per-tool policies first: deny refuses, prompt asks, allow answers
+    # allow (falling through to any other installed gate)
+    policy = load_policies(agent).get(tool)
+    if policy == "deny":
+        return {"decision": "deny", "reason": f"tool '{tool}' is denied by configuration"}
+    if policy == "prompt":
+        return {"decision": "ask", "reason": f"tool '{tool}' is set to prompt"}
+    # then the mode, on the frame's tier
+    mode = load_mode(agent)
+    if mode == "exec" and tier == "exec":
+        return {"decision": "ask", "reason": f"approval mode is exec: '{tool}' is exec-tier"}
+    if mode == "write" and tier in ("write", "exec"):
+        return {"decision": "ask", "reason": f"approval mode is write: '{tool}' is {tier or 'exec'}-tier"}
+    return {"decision": "allow"}
+
+
+def approval_summary():
+    agent = read_config(USER_DIR or os.path.expanduser("~/.yak"))
+    mode = load_mode(agent)
+    policies = load_policies(agent)
+    lines = [f"approval gate — mode: {mode} (ask thresholds: "
+             f"off = nothing, exec = exec-tier, write = write and exec tier)"]
+    denied = [t for t, p in policies.items() if p == "deny"]
+    prompted = [t for t, p in policies.items() if p == "prompt"]
+    allowed = [t for t, p in policies.items() if p == "allow"]
+    if denied:
+        lines.append(f"  config deny   : {', '.join(denied)}")
+    if prompted:
+        lines.append(f"  config prompt : {', '.join(prompted)}")
+    if allowed:
+        lines.append(f"  config allow  : {', '.join(allowed)}")
+    if not policies:
+        lines.append("  no per-tool policies configured")
+    return "\n".join(lines)
+
+
+def reply(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def run():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        kind = req.get("type")
+        if kind == "shutdown":
+            return
+        try:
+            result = handle(req)
+        except Exception as e:
+            sys.stderr.write(f"approval: {req.get('type')} handler failed: {e}\n")
+            result = None
+        mid = req.get("id")
+        if mid is not None:
+            reply({"id": mid, "result": result})
+
+
+def handle(req):
+    kind = req.get("type")
+    if kind == "initialize":
+        global USER_DIR
+        params = req.get("params") or {}
+        USER_DIR = params.get("user_dir") or os.path.expanduser("~/.yak")
+        return {
+            "tools": [],
+            "commands": ["approval"],
+            "events": ["tool_call"],
+            "gate": True,
+            "system": (
+                "Approval mode gate: tools denied or set to prompt in "
+                "config.json `agent.tools`, and — depending on the "
+                "`agent.approval` mode (off / exec / write) — exec-tier "
+                "(and write-tier) tool calls ask for approval first; "
+                "everything else runs. Run /approval to review the "
+                "effective mode and policies."
+            ),
+        }
+    if kind == "event":
+        if req.get("name") == "tool_call":
+            return gate(req.get("params") or {}, read_config(USER_DIR or os.path.expanduser("~/.yak")))
+        return None
+    if kind == "run_command" and req.get("name") == "approval":
+        return approval_summary()
+    return None
+
+
+if __name__ == "__main__":
+    run()

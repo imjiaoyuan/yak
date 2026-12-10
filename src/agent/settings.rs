@@ -20,7 +20,6 @@ pub struct AgentSettings {
     /// entries, as the file spells it (`5m` or `1h`); `cache_ttl()` is the
     /// typed read and `load` refuses a spelling neither of them knows
     pub cache_ttl: Option<String>,
-    pub tool_policies: std::collections::BTreeMap<String, String>,
     /// `models.thinking` off the same bytes: `settings::load` reads this
     /// file once, and the agent entry then never re-reads it for the
     /// stored reasoning level
@@ -96,13 +95,6 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
         .get("cache_ttl")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    if let Some(tools) = agent.get("tools").and_then(|v| v.as_object()) {
-        for (name, policy) in tools {
-            if let Some(p) = policy.as_str() {
-                s.tool_policies.insert(name.clone(), p.to_string());
-            }
-        }
-    }
     s.default_thinking = value
         .get("models")
         .and_then(|m| m.get("thinking"))
@@ -166,10 +158,6 @@ mod agent_settings_tests {
         let s = parse(raw);
         assert_eq!(s.compact_at_tokens, Some(250_000));
         assert_eq!(s.keep_recent_tokens, Some(100));
-        assert_eq!(
-            s.tool_policies.get("bash").map(String::as_str),
-            Some("prompt")
-        );
     }
 
     #[test]

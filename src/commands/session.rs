@@ -2,8 +2,6 @@
 
 use std::path::PathBuf;
 
-use crate::agent::approval::{ApprovalConfig, Policy};
-use crate::agent::blacklist;
 use crate::agent::session::Session;
 use crate::agent::settings::AgentSettings;
 use crate::core::args::ParsedArgs;
@@ -166,23 +164,6 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         }
     };
 
-    // approval config: per-tool policies from [agent] settings, plus the
-    // command blacklist. There is no ask mode — calls run unless a policy or
-    // the blacklist says otherwise.
-    let mut approval_cfg = ApprovalConfig::default();
-    for (tool, policy) in &settings.tool_policies {
-        match Policy::parse(policy) {
-            Some(p) => {
-                approval_cfg.tool_policies.insert(tool.clone(), p);
-            }
-            None => eprintln!("Warning: invalid policy '{policy}' for tool '{tool}' in config"),
-        }
-    }
-    // command blacklist: ship the default file on first start, then load
-    // user + project homes (an empty file allows everything)
-    blacklist::Blacklist::ensure_default();
-    approval_cfg.blacklist = blacklist::Blacklist::load(&cwd);
-
     // --approval allow: the unattended answer for approval prompts (a
     // subagent child has no terminal to answer one). Only the ask layer is
     // answered — the hardcoded refusals in `forbidden_command` still deny,
@@ -265,7 +246,6 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         cwd,
         stream: !args.flag(&["no-stream"]),
         store,
-        approval: approval_cfg,
         cache_key: conversation_id
             .clone()
             .unwrap_or_else(crate::core::db::ulid),

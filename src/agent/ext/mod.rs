@@ -94,6 +94,25 @@ pub struct ExtState {
     skills: Vec<SkillMeta>,
     /// how long tool calls wait before the extension is dropped
     tool_timeout: Duration,
+    /// an approval gate: its tool_call reply is authoritative and
+    /// fail-closed — a timeout, crash or malformed reply denies the call
+    /// instead of letting it run
+    gate: bool,
+}
+
+/// What the tool_call gate decided about one call. `Allow` carries the last
+/// argument rewrite; `Ask` carries the prompt reason and, when the gate
+/// matched a rule, the pattern (shown in the prompt, reusable by the gate
+/// when the user answers "always").
+pub enum GateVerdict {
+    Deny(String),
+    Ask {
+        reason: String,
+        pattern: Option<String>,
+    },
+    Allow {
+        args: Option<Value>,
+    },
 }
 
 /// Request-id → waiter map: the reader thread delivers replies here.
@@ -1217,37 +1236,88 @@ impl Extensions {
         Ok(())
     }
 
-    /// The `tool_call` gate across every subscriber: `Err` carries the deny
-    /// reason (the call does not run; the model reads the reason as an
-    /// error result), `Ok((pre_allowed, rewritten_args))` reports whether an
-    /// extension pre-allowed the call (skipping the approval prompt) and
-    /// the last argument rewrite, if any. The first deny wins.
-    pub fn gate_tool_call(&self, params: &Value) -> Result<(bool, Option<Value>), String> {
-        let mut pre_allowed = false;
+    /// The `tool_call` gate across every subscriber. `Err` carries the deny
+    /// reason (the call does not run; the model reads the reason as an error
+    /// result). `Ok(verdict)` is [`GateVerdict`]: a gate extension's reply is
+    /// authoritative — `deny` refuses, `ask` prompts with its reason and
+    /// optional `pattern`, `allow` runs the call; a gate's timeout, crash or
+    /// malformed reply is a deny (fail closed), never a pass. Plain
+    /// subscribers keep the observational semantics: a deny wins, an allow
+    /// skips the prompt, and the last argument rewrite rides along. No
+    /// subscriber at all runs the call — the pass-everything default.
+    pub fn gate_tool_call(&self, params: &Value) -> Result<GateVerdict, String> {
+        // gates are independent layers (the `approval` mode gate and the
+        // `blacklist` pattern gate): every one hears the call and the
+        // verdicts merge — any deny wins, else any ask prompts, else the
+        // call runs. Each gate is fail-closed on its own: its timeout,
+        // crash or malformed reply denies, naming the gate.
+        let mut ask: Option<(String, Option<String>)> = None;
         let mut args: Option<Value> = None;
         for ext in &self.exts {
-            match ext.fire("tool_call", params) {
-                Ok(Some(reply)) => {
-                    let decision = reply.get("decision").and_then(Value::as_str);
-                    if decision == Some("deny") {
-                        let reason = reply
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("denied by extension");
-                        return Err(reason.to_string());
-                    }
-                    if decision == Some("allow") {
-                        pre_allowed = true;
-                    }
-                    if let Some(rewritten) = reply.get("args") {
-                        args = Some(rewritten.clone());
-                    }
+            let gate = crate::core::sync::lock(&ext.state)
+                .as_ref()
+                .is_ok_and(|s| s.gate);
+            let reply = match ext.fire("tool_call", params) {
+                Ok(reply) => reply,
+                Err(e) if gate => {
+                    return Ok(GateVerdict::Deny(format!(
+                        "approval gate '{}' unavailable: {e}",
+                        ext.name
+                    )));
                 }
-                Ok(None) => {}
-                Err(e) => ext.note(e),
+                Err(e) => {
+                    ext.note(e);
+                    continue;
+                }
+            };
+            let Some(reply) = reply else { continue };
+            let decision = reply.get("decision").and_then(Value::as_str);
+            if decision == Some("deny") {
+                let reason = reply
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("denied by extension");
+                return Ok(GateVerdict::Deny(reason.to_string()));
+            }
+            if decision == Some("ask") {
+                let reason = reply
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the approval gate asked")
+                    .to_string();
+                let pattern = reply
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                if gate {
+                    // a gate's ask is authoritative over a plain
+                    // subscriber's allow, and survives later gates
+                    if ask.is_none() {
+                        ask = Some((reason, pattern));
+                    }
+                    continue;
+                }
+                ask = Some((reason, pattern));
+                continue;
+            }
+            if let Some(rewritten) = reply.get("args") {
+                args = Some(rewritten.clone());
             }
         }
-        Ok((pre_allowed, args))
+        if let Some((reason, pattern)) = ask {
+            return Ok(GateVerdict::Ask { reason, pattern });
+        }
+        Ok(GateVerdict::Allow { args })
+    }
+
+    /// Whether any connected extension is an approval gate.
+    pub fn has_gate(&self) -> bool {
+        self.exts.iter().any(|ext| {
+            crate::core::sync::lock(&ext.state)
+                .as_ref()
+                .is_ok_and(|s| s.gate)
+        })
     }
 
     /// The extension that registered a slash command, if any.
@@ -1469,6 +1539,7 @@ impl Ext {
             // stays the default for extensions that do not
             let tool_timeout = parse_tool_timeout(result)
                 .unwrap_or_else(crate::core::config::extension_tool_timeout);
+            let gate = result.get("gate").and_then(Value::as_bool).unwrap_or(false);
             *crate::core::sync::lock(&self.state) = Ok(ExtState {
                 tools,
                 commands,
@@ -1476,6 +1547,7 @@ impl Ext {
                 system_section,
                 skills,
                 tool_timeout,
+                gate,
             });
             Ok(())
         })();

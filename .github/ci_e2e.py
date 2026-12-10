@@ -1526,8 +1526,12 @@ def check_rpc(binary):
                 "models": ["m", "other"]}}, "models": {"default": "mock/m",
                 "options": {"mock/m": {"context_window": 100000},
                             "mock/other": {"context_window": 200000}}}}, f)
-        # one ask-list pattern so the bash call raises a remote approval
-        with open(os.path.join(user, "blacklist"), "w") as f:
+        # the blacklist gate plugin plus one ask-list pattern so the bash
+        # call raises a remote approval
+        ext = os.path.join(user, "extensions", "blacklist")
+        shutil.copytree(os.path.join(os.path.dirname(__file__), "..", "examples", "extensions", "blacklist"),
+                        ext)
+        with open(os.path.join(ext, "blacklist"), "w") as f:
             f.write("echo\n")
         env = {**os.environ, "YAK_USER_PATH": user}
         # start_new_session would isolate the child; stdin is the protocol
