@@ -76,7 +76,7 @@ Reuse these handwritten helpers:
 | `core/db.rs`, `jsonfmt.rs` | monotonic ULIDs/turn timestamps, reference-style JSON |
 | `core/fsx.rs` | atomic same-directory replace and 0600 private writes for state, config and transcripts |
 | `core/sync.rs` | the one mutex poisoning policy, `lock`, used across the tree |
-| `core/text.rs`, `core/paths.rs` | character boundaries, truncation, ANSI stripping; `ancestors`/`nearest_dir_up` walks shared by discovery
+| `core/text.rs`, `core/paths.rs` | character boundaries, truncation, ANSI stripping; `ancestors`/`nearest_dir_up` walks shared by discovery |
 | `core/render_md/` | streaming/replay Markdown with CJK widths and setext lookahead |
 | `term/render.rs`, `term/lineedit.rs` | shared TaskView/chrome wrapping, raw-mode editor and pickers |
 | `theme.rs` | ANSI rendering, cursor controls and cached per-stream palettes |
