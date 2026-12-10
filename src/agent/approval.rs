@@ -41,7 +41,7 @@ pub fn prompt_approval(req: &ApprovalRequest) -> ApprovalResponse {
     if !req.reason.is_empty() {
         let p = crate::theme::err();
         if let Some(pattern) = req.pattern {
-            // the matched ask-list pattern is the thing to read: bold on red
+            // the matched gate rule is the thing to read: bold on red
             eprintln!(
                 "{}  gate hit:{} {}{}{pattern}{}{} — asks every time; a spares it for the session{}",
                 p.dim, p.reset, p.bold, p.red, p.reset, p.dim, p.reset
