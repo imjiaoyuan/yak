@@ -128,13 +128,18 @@ Every conversation is saved, so you can always come back to it:
 ```bash
 yak -c "and in python?"                    # continue the newest session here
 yak -r                                     # browse and resume past sessions
+yak -S 01ABC...                            # resume that one and keep talking
+yak --sess 01ABC...                        # the same, spelled short of the long name
 yak --session 01ABC... "..."               # pick an exact one (a short prefix works)
-yak threads                                # list this directory's sessions
-yak threads -a --json                      # every directory, as JSON for a script
+yak -l                                     # list this directory's sessions
+yak threads                                # the same list, spelled out
+yak -l -a --json                           # every directory, as JSON for a script
 yak --no-session "..."                     # this run only, don't save it
 yak --fork "..."                           # branch this session onto a new thread
 yak export notes.md                        # write the newest session here as markdown
 ```
+
+`-S <id>` is `--session <id>` with the prompt omitted, so the conversation opens where it stopped; `--sess` is the same option spelled short of its long name (`--cid` is the older alias). The short is uppercase because `-s` already means `--system-prompt`. `-l` is `yak threads` without the subcommand (`--list` too) and takes that command's flags, so `-l -a --json` reads exactly like `yak threads -a --json`.
 
 `-c` looks in the current directory first and falls back to the newest session anywhere, telling you which directory it used. `-r` opens one filterable list, newest first; typing filters across the preview and the id. Selecting a conversation enters it directly and replays its history once. `/resume` inside the session opens the same list, and `/resume <id|prefix>` loads one without the picker — the shape a script or a remote client drives (an ambiguous prefix is an error listing the candidates, never a guess). `/export [PATH]` writes the conversation you are in (tool calls and results included) as markdown, `yak-<id>.md` in the working directory by default (the same renderer backs `yak export`).
 

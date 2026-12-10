@@ -92,6 +92,7 @@ const SPECS: &[OptSpec] = &[
         "ID"
     ),
     value_spec!("cid", None, "(alias of --session)", "ID"),
+    value_spec!("sess", None, "(alias of --session)", "ID"),
     flag_spec!(
         "fork",
         None,
