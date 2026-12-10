@@ -226,7 +226,7 @@ Plumbing details:
 
 ## Platform command execution
 
-`platform/` owns terminal, shell, editor, pager and clipboard integration plus the cooperative interrupt flag, re-exported through core. The PowerShell command payload forces UTF-8 output and appends an explicit exit so a native command's exit code reaches the caller. This stays handwritten and synchronous, like the rest of the harness.
+`platform/` owns terminal, shell, editor, pager and clipboard integration plus the cooperative interrupt flag, re-exported through core. Shell and script-tool completion checks back off from 1 ms to the existing 50 ms idle cadence; pipe readers wake the waiting thread on stdout data or either pipe's EOF, avoiding a fixed polling delay for short commands without increasing the steady idle polling rate. The bounded pipe-EOF grace still handles background descendants, and timeout/interrupt process-tree cleanup is unchanged. The PowerShell command payload forces UTF-8 output and appends an explicit exit so a native command's exit code reaches the caller. This stays handwritten and synchronous, like the rest of the harness.
 
 ## REPL and session surfaces
 
