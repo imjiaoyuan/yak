@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""compact — the manual fold command as a yak extension.
+
+The `/compact [focus]` surface lives here, not in the core REPL: the core
+owns the fold engine (trigger, keep-tail, persistence, replay) because the
+thread files are core-owned and the transcript is append-only; the command
+that asks for a fold is policy, so it is a plain command plugin. The reply
+is interpreted by the host: `{"action": "compact", "focus": "..."}` folds
+the context now, the optional focus text steering what the summary keeps.
+
+Install: copy to ~/.yak/extensions/compact (or .yak/extensions/), /reload.
+
+Protocol: newline-delimited JSON on stdio (docs/extensions.md).
+"""
+
+import json
+import sys
+
+
+def reply(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+COMMANDS = {}
+
+
+def run():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            continue
+        rid = frame.get("id")
+        kind = frame.get("type")
+        if kind == "initialize":
+            reply({"id": rid, "result": {"commands": ["compact"]}})
+        elif kind == "run_command" and frame.get("name") == "compact":
+            focus = (frame.get("args") or "").strip()
+            result = {"action": "compact"}
+            if focus:
+                result["focus"] = focus
+            reply({"id": rid, "result": result})
+        elif rid is not None:
+            reply({"id": rid, "result": None})
+
+
+if __name__ == "__main__":
+    run()

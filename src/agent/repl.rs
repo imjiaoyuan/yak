@@ -217,7 +217,7 @@ fn existing_file_prefix(token: &str) -> Option<&str> {
     // A plain word cannot be a glued path. For path-like tokens, probe only
     // boundaries after common attachment extensions instead of stat-ing every
     // UTF-8 character prefix.
-    let extensions = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".pdf"];
+    let extensions = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"];
     let mut ends = Vec::new();
     for (start, _) in token.char_indices() {
         for ext in extensions {
@@ -441,18 +441,7 @@ fn compact_surface(names: &[String]) -> String {
 }
 
 const SLASH_COMMANDS: &[&str] = &[
-    "/help",
-    "/clear",
-    "/compact",
-    "/exit",
-    "/model",
-    "/thinking",
-    "/login",
-    "/logout",
-    "/resume",
-    "/tree",
-    "/export",
-    "/name",
+    "/help", "/clear", "/exit", "/model", "/login", "/logout", "/resume", "/tree", "/export",
     "/reload",
 ];
 
@@ -909,15 +898,12 @@ fn repl_command(
         "/help" => {
             // one command per line, scannable while the picker is open
             for line in [
-                "/model         switch model and save the global default",
-                "/thinking      reasoning effort",
+                "/model         switch model and thinking effort, saved as the global default",
                 "/login         add a provider (or /login NAME to skip the list)",
                 "/logout        remove one",
                 "/resume [ID]   load a past session (id/prefix, or pick)",
                 "/tree          jump between branches of this session",
                 "/export [PATH] write this conversation to markdown",
-                "/name [TEXT]   show, set or clear this session's title",
-                "/compact [TEXT] fold the context now, with optional focus",
                 "/clear         fresh session",
                 "/reload        reload skills/extensions",
                 "/exit          quit",
@@ -984,23 +970,6 @@ fn repl_command(
             // Save the global default; directory memory belongs to extensions.
             if let Err(e) = crate::core::config::try_set_default_model(&choice.model) {
                 eprintln!("Warning: could not save the default: {e}");
-            }
-        }
-        "/thinking" => {
-            if let Some(level) =
-                crate::commands::models::thinking_picker(session.thinking.as_deref())
-            {
-                session.thinking = level.clone();
-                session.refresh_extension_context();
-                if let Err(e) = crate::core::config::try_set_default_thinking(level.as_deref()) {
-                    eprintln!("Warning: could not save thinking: {e}");
-                }
-                eprintln!(
-                    "{}thinking → {}{}",
-                    crate::theme::err().dim,
-                    session.thinking.as_deref().unwrap_or("(model default)"),
-                    crate::theme::err().reset
-                );
             }
         }
         "/login" => {
@@ -1083,11 +1052,6 @@ fn repl_command(
             let _ = std::io::stderr().flush();
             print_banner(session);
         }
-        "/compact" => {
-            if let Err(e) = session.compact_manual((!arg.is_empty()).then_some(arg)) {
-                eprintln!("Error: {e}");
-            }
-        }
         "/resume" => {
             if let Err(e) = resume(session, arg) {
                 eprintln!("Error: {e}");
@@ -1117,44 +1081,6 @@ fn repl_command(
                 crate::theme::err().reset
             ),
         },
-        "/name" => match session.conversation_id.clone() {
-            // the hand-set title the lists show instead of the preview
-            // quote; `/name` with no argument shows (or clears with `off`)
-            Some(cid) => {
-                if arg.is_empty() {
-                    let current = crate::agent::names::thread_name(Some(&cid))
-                        .unwrap_or_else(|| "(none)".to_string());
-                    eprintln!(
-                        "{}{current} — /name TEXT sets it, /name off clears it{}",
-                        crate::theme::err().dim,
-                        crate::theme::err().reset
-                    );
-                } else {
-                    let clear = arg == "off";
-                    match crate::agent::names::set_thread_name(
-                        &cid,
-                        if clear { None } else { Some(arg) },
-                    ) {
-                        Ok(()) => eprintln!(
-                            "{}{}{}",
-                            crate::theme::err().dim,
-                            if clear {
-                                "name cleared".to_string()
-                            } else {
-                                format!("named \"{arg}\"")
-                            },
-                            crate::theme::err().reset
-                        ),
-                        Err(e) => eprintln!("Error: {e}"),
-                    }
-                }
-            }
-            None => eprintln!(
-                "{}no session yet — the first task creates one{}",
-                crate::theme::err().dim,
-                crate::theme::err().reset
-            ),
-        },
         "/reload" => {
             // incremental: residents whose files did not change keep running
             // (state, live progress and children survive), only new, changed
@@ -1177,16 +1103,30 @@ fn repl_command(
         other => {
             let name = other.strip_prefix('/').unwrap_or(other);
             // an extension-registered command runs out-of-process; its
-            // reply either prints (`result`) or submits as one agent task
+            // reply either prints (`result`), submits as one agent task
             // (`task` — the /skill:<name> shape: a command whose answer is
-            // work for the model, not text for the terminal)
+            // work for the model, not text for the terminal) or asks the
+            // host to fold the context (`action: "compact"` — the manual
+            // compaction surface is an extension; the fold engine stays)
             if other.starts_with('/')
                 && let Some(ext) = session.extensions.command_owner(name)
             {
                 let context = command_context(session);
                 match ext.run_command(name, arg, Some(&context)) {
                     Ok(reply) => {
-                        if let Some(task) = reply.get("task").and_then(serde_json::Value::as_str)
+                        if reply.get("action").and_then(serde_json::Value::as_str)
+                            == Some("compact")
+                        {
+                            let focus = reply
+                                .get("focus")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string);
+                            if let Err(e) = session.compact_manual(focus.as_deref()) {
+                                eprintln!("Error: {e}");
+                            }
+                        } else if let Some(task) =
+                            reply.get("task").and_then(serde_json::Value::as_str)
                             && !task.trim().is_empty()
                         {
                             let base = session.system.clone();
@@ -1546,13 +1486,14 @@ mod tests {
             .map(|c| c.strip_prefix('/').unwrap())
             .collect();
         for gone in [
-            "memory", "init", "settings", "tools", "ask", "quit", "mcp", "skills",
+            "memory", "init", "settings", "tools", "ask", "quit", "mcp", "skills", "name",
+            "thinking", "compact",
         ] {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
         for kept in [
-            "model", "thinking", "login", "logout", "resume", "clear", "reload", "tree", "export",
-            "compact", "name", "help", "exit",
+            "model", "login", "logout", "resume", "clear", "reload", "tree", "export", "help",
+            "exit",
         ] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }
