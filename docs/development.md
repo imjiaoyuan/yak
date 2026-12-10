@@ -25,6 +25,16 @@ python .github/ci_e2e.py target/debug/yak
 
 Use a fresh temporary state directory for ad-hoc tests rather than sharing an old `/tmp/x` between unrelated runs. Also run model tasks in an isolated temporary working directory: `YAK_USER_PATH` isolates global state, not project-local extensions or their databases. The [environment reference](usage.md#environment-variables) lists the remaining overrides; model HTTP traffic also honors proxy variables, so keep test endpoints local.
 
+### Short-process latency benchmark
+
+The ignored platform benchmark runs a no-op command and 10 ms / 40 ms sleeps through the normal shell runner, with 60 samples per command. It reports p50/p95 wall time, including process startup and pipe collection, using the platform's default shell rather than `YAK_SHELL`:
+
+```bash
+cargo test --release benchmark_short_process_completion_latency -- --ignored --nocapture --test-threads=1
+```
+
+Run it without other builds or tests competing for the machine, and compare the same shell, build profile and host. It does not call a model or load extensions. These numbers measure local tool overhead, not end-to-end model latency; do not enforce timing thresholds in CI.
+
 ### CI and platform coverage
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. Its main matrix runs on Ubuntu, macOS and Windows: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests. A separate Ubuntu job checks the bioinformatics extension with Python 3.10; the matrix uses Python 3.12.

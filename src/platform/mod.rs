@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -312,7 +313,9 @@ pub(crate) fn run_with_progress(
     }
     let deadline = Instant::now() + Duration::from_secs(timeout);
 
+    let mut wait = COMPLETION_POLL_MIN;
     let status = loop {
+        let woke = pipes.take_activity();
         pipes.drain(on_stdout_line);
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -337,7 +340,14 @@ pub(crate) fn run_with_progress(
                         timed_out: !interrupted,
                     };
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                // a pipe notification means output or EOF just arrived;
+                // re-check at the minimum interval instead of sleeping out
+                // a backoff that predates it
+                if woke {
+                    wait = COMPLETION_POLL_MIN;
+                }
+                std::thread::park_timeout(wait);
+                wait = next_poll(wait, COMPLETION_POLL_MAX);
             }
             Err(e) => {
                 kill_process_tree(child.id());
@@ -381,6 +391,22 @@ pub(crate) fn run_with_progress(
 /// would let a chatty command eat all memory.
 const PIPE_TAIL_CAP: usize = 512 * 1024;
 
+/// Completion polling starts at a scheduler tick and doubles up to the old
+/// 50 ms cadence: checks land at 1, 3, 7 and 15 ms after launch, then settle
+/// at 20 wake-ups per second for a long-running command. A pipe reader
+/// unparks the waiting loop on output or EOF, so a short silent command is
+/// noticed when its pipe closes, not when the next backoff slice expires.
+const COMPLETION_POLL_MIN: Duration = Duration::from_millis(1);
+const COMPLETION_POLL_MAX: Duration = Duration::from_millis(50);
+
+/// Pipe-EOF polling keeps the old 10 ms ceiling; the one-second grace still
+/// bounds a grandchild that inherited the write end.
+const PIPE_POLL_MAX: Duration = Duration::from_millis(10);
+
+fn next_poll(wait: Duration, max: Duration) -> Duration {
+    (wait * 2).min(max)
+}
+
 /// How long to wait for pipe EOF after the child exited before killing its
 /// process group (a backgrounded grandchild still holds the write end).
 const PIPE_EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -392,6 +418,9 @@ struct Pipes {
     out_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     err_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    /// set by a reader thread whenever it produced data or reached EOF; the
+    /// waiting loop checks it to reset its backoff to the minimum
+    activity: Arc<AtomicBool>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     /// trailing partial stdout line, flushed when its newline arrives; kept
@@ -415,9 +444,11 @@ impl Pipes {
         use std::sync::mpsc;
         let (out_tx, out_rx) = mpsc::channel();
         let (err_tx, err_rx) = mpsc::channel();
+        let wake = std::thread::current();
+        let activity = Arc::new(AtomicBool::new(false));
         let handles = vec![
-            stdout.map(|r| spawn_pipe_sender(r, out_tx)),
-            stderr.map(|r| spawn_pipe_sender(r, err_tx)),
+            stdout.map(|r| spawn_pipe_sender(r, out_tx, wake.clone(), Arc::clone(&activity), true)),
+            stderr.map(|r| spawn_pipe_sender(r, err_tx, wake, Arc::clone(&activity), false)),
         ]
         .into_iter()
         .flatten()
@@ -426,10 +457,16 @@ impl Pipes {
             out_rx: Some(out_rx),
             err_rx: Some(err_rx),
             handles,
+            activity,
             stdout: Vec::new(),
             stderr: Vec::new(),
             residue: Vec::new(),
         }
+    }
+
+    /// Take the readers' "something arrived" flag, clearing it.
+    fn take_activity(&self) -> bool {
+        self.activity.swap(false, Ordering::Relaxed)
     }
 
     fn drain(&mut self, on_stdout_line: &mut dyn FnMut(&str)) {
@@ -473,7 +510,9 @@ impl Pipes {
     ) {
         let t0 = std::time::Instant::now();
         let mut kill = Some(kill);
+        let mut wait = COMPLETION_POLL_MIN;
         while !self.handles.iter().all(|h| h.is_finished()) {
+            let woke = self.take_activity();
             self.drain(on_stdout_line);
             let elapsed = t0.elapsed();
             if elapsed >= grace
@@ -484,7 +523,11 @@ impl Pipes {
             if kill.is_none() && elapsed >= grace * 2 {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            if woke {
+                wait = COMPLETION_POLL_MIN;
+            }
+            std::thread::park_timeout(wait);
+            wait = next_poll(wait, PIPE_POLL_MAX);
         }
         // join what finished; abandoned handles detach when dropped
         for h in self.handles.drain(..) {
@@ -502,10 +545,14 @@ impl Pipes {
 }
 
 /// Pipe reader thread: forwards each chunk through the channel; the channel
-/// closing (receiver dropped) ends the read early.
+/// closing (receiver dropped) ends the read early. A short read or EOF also
+/// unparks the caller, which may be in a poll backoff.
 fn spawn_pipe_sender<R: std::io::Read + Send + 'static>(
     mut r: R,
     tx: std::sync::mpsc::Sender<Vec<u8>>,
+    wake: std::thread::Thread,
+    activity: Arc<AtomicBool>,
+    wake_on_data: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -516,15 +563,156 @@ fn spawn_pipe_sender<R: std::io::Read + Send + 'static>(
                     if tx.send(buf[..n].to_vec()).is_err() {
                         break;
                     }
+                    // stderr has no live consumer; only EOF needs to wake
+                    // the loop, so a chatty stderr does not cause wakeups
+                    if wake_on_data {
+                        notify(&wake, &activity);
+                    }
                 }
             }
         }
+        notify(&wake, &activity);
     })
+}
+
+/// Flag an arrival and unpark the caller once; a flag already set means the
+/// caller is already awake or has not consumed the previous unpark token.
+fn notify(wake: &std::thread::Thread, activity: &AtomicBool) {
+    if !activity.swap(true, Ordering::Relaxed) {
+        wake.unpark();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_default(cmd: &str) -> ShellOutcome {
+        run_shell_prepared(
+            &ShellSpec::platform_default(),
+            cmd,
+            Path::new("."),
+            None,
+            30,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    #[ignore = "manual completion-latency benchmark"]
+    fn benchmark_short_process_completion_latency() {
+        let commands = if cfg!(windows) {
+            [
+                "exit 0",
+                "Start-Sleep -Milliseconds 10",
+                "Start-Sleep -Milliseconds 40",
+            ]
+        } else {
+            ["true", "sleep 0.01", "sleep 0.04"]
+        };
+        println!("completion latency (event-assisted adaptive poll)");
+        for cmd in commands {
+            let mut samples: Vec<Duration> = (0..60)
+                .map(|_| {
+                    let started = Instant::now();
+                    let outcome = run_default(cmd);
+                    assert_eq!(outcome.code, 0);
+                    started.elapsed()
+                })
+                .collect();
+            samples.sort_unstable();
+            let percentile =
+                |q: f64| samples[((samples.len() as f64 * q) as usize).min(samples.len() - 1)];
+            println!(
+                "{cmd:>28}: p50={:?} p95={:?}",
+                percentile(0.50),
+                percentile(0.95)
+            );
+        }
+    }
+
+    #[test]
+    fn completion_poll_backs_off_to_the_long_command_cadence() {
+        let mut wait = COMPLETION_POLL_MIN;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(wait);
+            wait = next_poll(wait, COMPLETION_POLL_MAX);
+        }
+        assert_eq!(
+            seen,
+            vec![1, 2, 4, 8, 16, 32, 50, 50]
+                .into_iter()
+                .map(Duration::from_millis)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pipe_poll_backs_off_to_the_pipe_eof_cadence() {
+        let mut wait = COMPLETION_POLL_MIN;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            seen.push(wait);
+            wait = next_poll(wait, PIPE_POLL_MAX);
+        }
+        assert_eq!(
+            seen,
+            vec![1, 2, 4, 8, 10, 10, 10]
+                .into_iter()
+                .map(Duration::from_millis)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pipe_reader_flags_activity_on_eof_without_output() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let activity = Arc::new(AtomicBool::new(false));
+        let handle = spawn_pipe_sender(
+            std::io::empty(),
+            tx,
+            std::thread::current(),
+            Arc::clone(&activity),
+            false,
+        );
+        handle.join().unwrap();
+        assert!(activity.load(Ordering::Relaxed));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn notify_coalesces_repeated_arrivals_until_taken() {
+        let activity = AtomicBool::new(false);
+        let wake = std::thread::current();
+        notify(&wake, &activity);
+        notify(&wake, &activity);
+        assert!(activity.swap(false, Ordering::Relaxed));
+        assert!(!activity.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn run_shell_stream_completes_a_silent_command_without_output() {
+        let cmd = if cfg!(windows) { "exit 0" } else { "true" };
+        let outcome = run_default(cmd);
+        assert_eq!(outcome.code, 0);
+        assert!(outcome.stdout.is_empty());
+        assert!(outcome.stderr.is_empty());
+    }
+
+    #[test]
+    fn run_shell_stream_captures_stdout_and_stderr() {
+        let cmd = if cfg!(windows) {
+            "[Console]::Out.Write('out'); [Console]::Error.Write('err')"
+        } else {
+            "printf out; printf err >&2"
+        };
+        let outcome = run_default(cmd);
+        assert_eq!(outcome.code, 0);
+        assert_eq!(String::from_utf8_lossy(&outcome.stdout), "out");
+        assert_eq!(String::from_utf8_lossy(&outcome.stderr), "err");
+    }
 
     #[test]
     fn shell_spec_recognizes_builtin_names() {
