@@ -251,21 +251,14 @@ impl LineEditor {
                             match crate::core::attachments::sniff_mime(&bytes) {
                                 Some(mime) => {
                                     let paste = if mime == "image/bmp" {
-                                        // the APIs take png, not bmp: decode
-                                        // and re-encode losslessly before the
-                                        // paste ever lands on disk
-                                        match crate::core::bmp::decode(&bytes).and_then(|img| {
-                                            crate::core::pngenc::encode_rgba(
-                                                img.width, img.height, &img.rgba,
-                                            )
-                                        }) {
-                                            Ok(png) => Some(("png", png)),
-                                            Err(e) => {
-                                                notice =
-                                                    Some(format!("clipboard bmp rejected: {e}"));
-                                                None
-                                            }
-                                        }
+                                        // bmp is refused, not re-encoded: the
+                                        // known formats ride as their bytes
+                                        notice = Some(
+                                            "clipboard image is bmp — copy it as png \
+                                             (or save it and paste the file)"
+                                                .into(),
+                                        );
+                                        None
                                     } else {
                                         let ext = match mime {
                                             "image/jpeg" => "jpg",
