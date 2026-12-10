@@ -360,9 +360,8 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 _ => ("", &[]),
             };
         let has_pending = pending.is_some();
-        // Context pressure, priced once per round to serve the compaction
-        // check below; under real pressure the stale prefix is
-        // rewritten here too (see `price_and_rewrite`).
+        // Under real pressure rewrite the stale prefix before the compaction
+        // check (see `price_and_rewrite`).
         // Every image in the request is billed every round, so only the newest
         // image turns keep their pixels — including anything a tool result
         // added mid-run.
@@ -784,24 +783,22 @@ fn stream_round(
     }
 }
 
-/// Price the conversation once per round and, under real pressure, rewrite its
+/// Price the rewrite gate and, under real pressure, rewrite the conversation's
 /// stale prefix: attachment blocks older than the last few messages become
 /// notes, and an oversized tool result far from the tail is projected down
 /// rather than waited for until compaction. Rewriting history in the middle
 /// invalidates the provider's cached prefix from that point on, so both passes
 /// run only past the rewrite gate — below it the tokens they would save cost
 /// less than the cache they would break — and stay unconditional when
-/// compaction is off, since then nothing else guards the window. Returns the
-/// estimate the compaction gate price, or None when no
-/// compaction is configured.
+/// compaction is off, since then nothing else guards the window.
 fn price_and_rewrite(
     history: &mut [Msg],
     usage_marker: Option<(usize, Usage)>,
     cfg: Option<&compact::CompactConfig>,
     window: Option<u64>,
     on_update: &mut dyn FnMut(AgentUpdate),
-) -> Option<u64> {
-    let mut used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
+) {
+    let used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
     let rewrite = match (cfg, used_tokens) {
         (Some(c), Some(used)) => {
             compact::rewrite_prefix(used, compact::effective_trigger(c.trigger_tokens, window))
@@ -815,11 +812,7 @@ fn price_and_rewrite(
         if stale.count > 0 {
             on_update(AgentUpdate::ToolResultsPruned { count: stale.count });
         }
-        // the passes edited the prefix: re-price rather than hand the pre-trim
-        // number to the compaction gate
-        used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
     }
-    used_tokens
 }
 
 /// What a compaction check reports back: a rebuild moves every index, so the
