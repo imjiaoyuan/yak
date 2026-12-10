@@ -35,6 +35,16 @@ cargo test --release benchmark_short_process_completion_latency -- --ignored --n
 
 Run it without other builds or tests competing for the machine, and compare the same shell, build profile and host. It does not call a model or load extensions. These numbers measure local tool overhead, not end-to-end model latency; do not enforce timing thresholds in CI.
 
+### Compaction cut-search benchmark
+
+Compare the retained-suffix search with the previous full suffix-table algorithm on synthetic 1000-message ASCII and mixed Chinese/ASCII histories, keeping 20k tokens. The benchmark alternates old/new execution order across 30 samples per algorithm and checks identical cuts:
+
+```bash
+cargo test --release benchmark_compaction_cut_search -- --ignored --nocapture --test-threads=1
+```
+
+This measures the cut search only, not a summarizer request. A window that requires the entire history still needs a full scan; gains come from not pricing the dropped prefix when the recent window fits.
+
 ### CI and platform coverage
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. Its main matrix runs on Ubuntu, macOS and Windows: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests. A separate Ubuntu job checks the bioinformatics extension with Python 3.10; the matrix uses Python 3.12.

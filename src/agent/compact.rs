@@ -166,17 +166,14 @@ pub fn rewrite_prefix(estimate: u64, trigger: u64) -> bool {
 /// ToolResult (that would orphan it from its assistant). Returns None when
 /// nothing can be dropped.
 pub fn find_cut(history: &[Msg], keep_recent: u64) -> Option<usize> {
-    let n = history.len();
-    let mut suffix = vec![0u64; n + 1];
-    for i in (0..n).rev() {
-        suffix[i] = suffix[i + 1] + msg_tokens(&history[i]);
-    }
-    for i in (0..n).rev() {
+    let mut kept = 0u64;
+    for i in (1..history.len()).rev() {
+        kept += msg_tokens(&history[i]);
         let boundary = matches!(
             history[i],
             Msg::User { .. } | Msg::Summary { .. } | Msg::Assistant { .. }
         );
-        if boundary && suffix[i] >= keep_recent && i > 0 {
+        if boundary && kept >= keep_recent {
             return Some(i);
         }
     }
@@ -641,6 +638,98 @@ mod tests {
         assert!(matches!(history[cut], Msg::Assistant { .. }));
         // its result at index 4 stays in the kept tail
         assert!(matches!(history[cut + 1], Msg::ToolResult { .. }));
+    }
+
+    fn suffix_reference_cut(history: &[Msg], keep_recent: u64) -> Option<usize> {
+        let mut suffix = vec![0u64; history.len() + 1];
+        for i in (0..history.len()).rev() {
+            suffix[i] = suffix[i + 1] + msg_tokens(&history[i]);
+        }
+        (1..history.len())
+            .rev()
+            .find(|&i| !matches!(history[i], Msg::ToolResult { .. }) && suffix[i] >= keep_recent)
+    }
+
+    #[test]
+    fn reverse_cut_matches_the_suffix_reference_at_every_token_boundary() {
+        let variants = [
+            Msg::user("a user turn"),
+            Msg::assistant("回复与 reasoning boundary"),
+            Msg::tool_result("call", "read", "tool output"),
+            Msg::Summary {
+                text: "summary".into(),
+            },
+        ];
+        assert_eq!(find_cut(&[], 0), None);
+        for len in 1..=5 {
+            for mut shape in 0..4usize.pow(len) {
+                let history: Vec<_> = (0..len)
+                    .map(|_| {
+                        let msg = variants[shape % 4].clone();
+                        shape /= 4;
+                        msg
+                    })
+                    .collect();
+                let mut keeps = vec![0, 1, u64::MAX];
+                let mut tokens = 0u64;
+                for msg in history.iter().rev() {
+                    tokens += msg_tokens(msg);
+                    keeps.extend([tokens - 1, tokens, tokens + 1]);
+                }
+                for keep in keeps {
+                    assert_eq!(
+                        find_cut(&history, keep),
+                        suffix_reference_cut(&history, keep),
+                        "length={len}, keep={keep}, history={history:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual history-cut benchmark"]
+    fn benchmark_compaction_cut_search() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for (label, text) in [
+            ("ascii", "x".repeat(4096)),
+            ("mixed", "source line 中\n".repeat(256)),
+        ] {
+            let history: Vec<_> = (0..1000).map(|_| Msg::user(text.clone())).collect();
+            let keep = 20_000;
+            assert_eq!(
+                find_cut(&history, keep),
+                suffix_reference_cut(&history, keep)
+            );
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for sample in 0..30 {
+                let mut measure = |reference| {
+                    let started = Instant::now();
+                    let cut = if reference {
+                        suffix_reference_cut(black_box(&history), black_box(keep))
+                    } else {
+                        find_cut(black_box(&history), black_box(keep))
+                    };
+                    black_box(cut);
+                    let elapsed = started.elapsed();
+                    if reference {
+                        old.push(elapsed);
+                    } else {
+                        new.push(elapsed);
+                    }
+                };
+                measure(sample % 2 == 0);
+                measure(sample % 2 != 0);
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            println!(
+                "{label}, 1000 messages, keep 20k: suffix p50={:?} p95={:?}; reverse p50={:?} p95={:?}",
+                old[15], old[28], new[15], new[28]
+            );
+        }
     }
 
     #[test]
