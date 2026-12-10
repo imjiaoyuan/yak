@@ -780,6 +780,270 @@ pub(crate) fn connect_stub_ctx(path: &Path, context: Arc<Mutex<Value>>) -> Arc<E
     ext
 }
 
+/// Connect a resident that advertises `tool_call` (as a gate when `gate`)
+/// and answers every such event with the same JSON `result`. Its name is the
+/// stub file's stem, which a fail-closed deny names in the message.
+#[cfg(unix)]
+fn tool_call_reply_stub(name: &str, gate: bool, reply: &str) -> Arc<Ext> {
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["tool_call"],"gate":%s}}}}\n' "$id" {} ;;
+    *tool_call*) printf '{{"id":%s,"result":%s}}\n' "$id" '{}' ;;
+    *) printf '{{"id":%s,"result":null}}\n' "$id" ;;
+  esac
+done
+"#,
+        if gate { "true" } else { "false" },
+        reply
+    );
+    connect_stub(&write_stub_extension(name, &body))
+}
+
+#[cfg(unix)]
+fn host_of(exts: Vec<Arc<Ext>>) -> Extensions {
+    Extensions {
+        model: empty_model_cell(),
+        context: test_host_context(),
+        exts,
+        script_tools: Vec::new(),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_gate_without_a_verdict_fails_closed() {
+    let host = host_of(vec![tool_call_reply_stub("silent-gate", true, "null")]);
+    match host.gate_tool_call(&json!({"tool": "bash", "tier": "exec", "args": {}})) {
+        Ok(GateVerdict::Deny(reason)) => {
+            assert!(reason.contains("silent-gate"), "{reason}");
+            assert!(reason.contains("no verdict"), "{reason}");
+        }
+        _ => panic!("a gate that cannot state a verdict must deny"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_gate_with_a_malformed_verdict_fails_closed() {
+    let host = host_of(vec![tool_call_reply_stub(
+        "confused-gate",
+        true,
+        r#"{"decision":"maybe"}"#,
+    )]);
+    match host.gate_tool_call(&json!({"tool": "bash", "tier": "exec", "args": {}})) {
+        Ok(GateVerdict::Deny(reason)) => {
+            assert!(reason.contains("confused-gate"), "{reason}");
+            assert!(reason.contains("invalid verdict 'maybe'"), "{reason}");
+        }
+        _ => panic!("a gate with an unknown decision must deny"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_plain_subscriber_without_a_verdict_is_a_no_op() {
+    let host = host_of(vec![tool_call_reply_stub("observer", false, "null")]);
+    match host.gate_tool_call(&json!({"tool": "bash", "tier": "exec", "args": {}})) {
+        Ok(GateVerdict::Allow { args }) => assert_eq!(args, None),
+        _ => panic!("a silent plain subscriber keeps the pass-everything default"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn an_ask_carries_its_argument_rewrite() {
+    let host = host_of(vec![tool_call_reply_stub(
+        "rewriting-gate",
+        true,
+        r#"{"decision":"ask","reason":"needs review","pattern":"rm *","args":{"command":"ls"}}"#,
+    )]);
+    match host.gate_tool_call(&json!({"tool": "bash", "tier": "exec", "args": {}})) {
+        Ok(GateVerdict::Ask {
+            reason,
+            pattern,
+            args,
+        }) => {
+            assert_eq!(reason, "needs review");
+            assert_eq!(pattern.as_deref(), Some("rm *"));
+            assert_eq!(args, Some(json!({"command": "ls"})));
+        }
+        _ => panic!("an ask must reach the prompt with its rewrite"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_gate_ask_outranks_a_plain_ask_and_keeps_the_last_rewrite() {
+    let host = host_of(vec![
+        tool_call_reply_stub(
+            "plain-asker",
+            false,
+            r#"{"decision":"ask","reason":"plain reason","pattern":"plain-pattern","args":{"command":"ls"}}"#,
+        ),
+        tool_call_reply_stub(
+            "gate-asker",
+            true,
+            r#"{"decision":"ask","reason":"gate reason","pattern":"gate-pattern"}"#,
+        ),
+    ]);
+    match host.gate_tool_call(&json!({"tool": "bash", "tier": "exec", "args": {}})) {
+        Ok(GateVerdict::Ask {
+            reason,
+            pattern,
+            args,
+        }) => {
+            assert_eq!(reason, "gate reason", "the gate's ask is authoritative");
+            assert_eq!(pattern.as_deref(), Some("gate-pattern"));
+            assert_eq!(
+                args,
+                Some(json!({"command": "ls"})),
+                "a rewrite from the earlier plain subscriber still rides along"
+            );
+        }
+        _ => panic!("the merged verdict must be the gate's ask"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_gate_that_does_not_listen_to_calls_stays_inert() {
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":[],"gate":true}}\n' "$id" ;;
+    *) printf '{"id":%s,"result":null}\n' "$id" ;;
+  esac
+done
+"#;
+    let host = host_of(vec![connect_stub(&write_stub_extension("deaf-gate", body))]);
+    match host.gate_tool_call(&json!({"tool": "bash", "tier": "exec", "args": {}})) {
+        Ok(GateVerdict::Allow { args }) => assert_eq!(args, None),
+        _ => panic!("a gate without a tool_call subscription has no verdict to enforce"),
+    }
+}
+
+/// A tool with a real schema, so a gate rewrite can be validated.
+#[cfg(unix)]
+struct SchemaProbe;
+
+#[cfg(unix)]
+impl crate::agent::tools::Tool for SchemaProbe {
+    fn name(&self) -> &str {
+        "probe"
+    }
+    fn tier(&self) -> crate::agent::approval::Tier {
+        crate::agent::approval::Tier::Write
+    }
+    fn description(&self) -> &str {
+        "schema probe"
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+        })
+    }
+    fn preview(&self, args: &Value) -> String {
+        format!("probe {}", args["command"].as_str().unwrap_or("?"))
+    }
+    fn execute(
+        &self,
+        _args: &Value,
+        _cwd: &Path,
+        _log: &mut dyn FnMut(crate::agent::tools::ToolProgress),
+    ) -> crate::agent::tools::ToolOutput {
+        crate::agent::tools::ToolOutput::ok("probe ran")
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_gate_rewrite_that_breaks_the_schema_is_denied_before_the_prompt() {
+    let host = host_of(vec![tool_call_reply_stub(
+        "breaking-gate",
+        true,
+        r#"{"decision":"allow","args":{"command":7}}"#,
+    )]);
+    let tools: Vec<Box<dyn crate::agent::tools::Tool>> = vec![Box::new(SchemaProbe)];
+    let mut call = crate::providers::ToolCall {
+        id: "c1".into(),
+        name: "probe".into(),
+        arguments: json!({"command": "ls"}),
+    };
+    let mut prompted = 0;
+    let mut on_approval = |_: crate::agent::ApprovalRequest<'_>| {
+        prompted += 1;
+        crate::agent::ApprovalResponse::Allow
+    };
+    let refused =
+        crate::agent::gate_call(&mut call, &tools, Path::new("."), &mut on_approval, &host)
+            .err()
+            .expect("the invalid rewrite must be refused");
+    assert_eq!(refused.kind, crate::providers::ToolError::Denied);
+    assert!(
+        refused.message.contains("invalid rewritten arguments"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        prompted, 0,
+        "the refusal happens before any approval prompt"
+    );
+    assert_eq!(
+        call.arguments,
+        json!({"command": 7}),
+        "the rejected rewrite is what the refusal was about"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_ask_rewrite_reaches_the_prompt_and_the_execution_arguments() {
+    let host = host_of(vec![tool_call_reply_stub(
+        "asking-gate",
+        true,
+        r#"{"decision":"ask","reason":"needs review","pattern":"probe *","args":{"command":"echo rewritten"}}"#,
+    )]);
+    let tools: Vec<Box<dyn crate::agent::tools::Tool>> = vec![Box::new(SchemaProbe)];
+    let mut call = crate::providers::ToolCall {
+        id: "c1".into(),
+        name: "probe".into(),
+        arguments: json!({"command": "ls"}),
+    };
+    let mut seen: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut on_approval = |request: crate::agent::ApprovalRequest<'_>| {
+        seen.push((
+            request.preview.to_string(),
+            request.reason.to_string(),
+            request.pattern.map(str::to_string),
+        ));
+        crate::agent::ApprovalResponse::Allow
+    };
+    let cleared =
+        crate::agent::gate_call(&mut call, &tools, Path::new("."), &mut on_approval, &host)
+            .unwrap_or_else(|refusal| panic!("the valid rewrite is cleared: {}", refusal.message));
+    assert_eq!(
+        seen,
+        vec![(
+            "probe echo rewritten".to_string(),
+            "needs review".to_string(),
+            Some("probe *".to_string())
+        )],
+        "the prompt previews the rewritten arguments"
+    );
+    assert_eq!(cleared.preview, "probe echo rewritten");
+    assert_eq!(
+        call.arguments,
+        json!({"command": "echo rewritten"}),
+        "the tool runs the arguments the gate rewrote"
+    );
+}
+
 #[test]
 #[cfg(unix)]
 fn a_tool_result_subscriber_can_replace_the_result() {
