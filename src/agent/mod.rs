@@ -249,8 +249,8 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // round (O(n²) over a long task). Reset to None wherever history is
     // rebuilt (a compaction) so indices stay honest.
     let mut usage_marker: Option<(usize, Usage)> = None;
-    // one compaction-stalled notice per run (see `maybe_compact`)
-    let mut compact_stalled = false;
+    // Automatic compaction cooldown and the once-per-run stall notice.
+    let mut compact_stalled = CompactRetry::default();
     // how many times a refused request was answered with a fresh compaction:
     // bounded, so a provider that refuses everything ends the run
     const MAX_OVERFLOW_COMPACTIONS: usize = 2;
@@ -873,7 +873,7 @@ fn maybe_compact(
             });
         }
     }
-    if compact::should_compact(estimate, trigger) {
+    if compact::should_compact(estimate, trigger) && sink.retry.ready() {
         // the summarize call below replays the whole dropped prefix to the
         // model and is the task's own work (not a provider prefill the next
         // round waits out): say so before it starts, or a long fold reads
@@ -888,7 +888,7 @@ fn maybe_compact(
             &mut *sink.on_update,
             ch,
         ) {
-            Ok(()) => {}
+            Ok(()) => sink.retry.succeeded(),
             // The history is untouched either way: the run continues, but a
             // session that keeps growing past the trigger has to say why
             Err(reason) => sink.stalled(reason),
@@ -897,20 +897,48 @@ fn maybe_compact(
     after
 }
 
-/// Where a stalled compaction reports through. The notice is said once per run
-/// — a summarizer that keeps failing would otherwise repeat itself every round
-/// — while the attempt itself keeps happening every round.
+/// Per-run automatic retry budget. Failed folds skip 1, 2, 4, then at most
+/// 8 pressure checks; forced overflow recovery never consults this cooldown.
+#[derive(Default)]
+pub struct CompactRetry {
+    warned: bool,
+    failures: u8,
+    remaining: u8,
+}
+
+impl CompactRetry {
+    fn ready(&mut self) -> bool {
+        if self.remaining == 0 {
+            true
+        } else {
+            self.remaining -= 1;
+            false
+        }
+    }
+
+    fn failed(&mut self) {
+        self.remaining = 1 << self.failures.min(3);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.remaining = 0;
+    }
+}
+
+/// A stalled compaction reports once per run, independently of retry cooldown.
 pub struct StallSink<'a> {
-    warned: &'a mut bool,
+    retry: &'a mut CompactRetry,
     on_update: &'a mut dyn FnMut(AgentUpdate),
 }
 
 impl StallSink<'_> {
     pub fn new<'a>(
-        warned: &'a mut bool,
+        retry: &'a mut CompactRetry,
         on_update: &'a mut dyn FnMut(AgentUpdate),
     ) -> StallSink<'a> {
-        StallSink { warned, on_update }
+        StallSink { retry, on_update }
     }
 
     fn stalled(&mut self, reason: String) {
@@ -921,8 +949,9 @@ impl StallSink<'_> {
         if crate::core::http::interrupted() {
             return;
         }
-        if !*self.warned {
-            *self.warned = true;
+        self.retry.failed();
+        if !self.retry.warned {
+            self.retry.warned = true;
             (self.on_update)(AgentUpdate::CompactStalled { reason });
         }
     }
@@ -1107,6 +1136,7 @@ fn force_compact(
         ch,
     ) {
         Ok(()) => {
+            sink.retry.succeeded();
             *usage_marker = after.usage_marker;
             *cache_stable = after.cache_stable;
             true
