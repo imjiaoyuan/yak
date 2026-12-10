@@ -221,6 +221,10 @@ def fetch(url):
         raise Exception(f"Failed to fetch {url}: {e.reason}") from None
     except socket.timeout:
         raise Exception(f"Failed to fetch {url}: timed out") from None
+    except OSError as e:
+        # generic transport failures (connection reset, DNS, timeouts not
+        # surfacing as URLError) keep the built-in's error wording
+        raise Exception(f"Failed to fetch {url}: {e}") from None
     if status >= 400:
         raise Exception(f"Failed to fetch {url}: HTTP {status}")
     if len(data) > DOWNLOAD_MAX_BYTES:
@@ -398,9 +402,17 @@ def ds_fetch(url):
         },
     )
     try:
-        d = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
+        with urllib.request.urlopen(req, timeout=60) as r:
+            # the same byte cap the direct GET path enforces
+            data = r.read(DOWNLOAD_MAX_BYTES + 1)
     except urllib.error.HTTPError as e:
         raise Exception(f"DeepSeek fetch: HTTP {e.code}") from None
+    except OSError as e:
+        raise Exception(f"DeepSeek fetch: {e}") from None
+    if len(data) > DOWNLOAD_MAX_BYTES:
+        raise Exception(
+            f"DeepSeek fetch: body exceeds {human_bytes(DOWNLOAD_MAX_BYTES)} (got more)")
+    d = json.loads(data.decode("utf-8", "replace"))
     title = (d.get("title") or "").strip()
     content = ds_unescape(d.get("content") or "")
     s = (title + "\n\n" if title else "") + content.strip()

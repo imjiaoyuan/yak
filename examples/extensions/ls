@@ -30,13 +30,15 @@ def ls(args):
     limit = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 0 else 500
     raw = args.get("path") or "."
     # the host spawned us in the session's cwd; ~ expands like resolve_path
-    if raw.startswith("~/"):
+    if raw == "~":
+        raw = os.path.expanduser("~")
+    elif raw.startswith("~/"):
         raw = os.path.join(os.path.expanduser("~"), raw[2:])
     directory = raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
     try:
         entries = os.listdir(directory)
-    except OSError:
-        return {"error": f"cannot list {directory}"}
+    except OSError as e:
+        return {"error": f"cannot list {directory}: {e.strerror or e}"}
     names = [e + "/" if os.path.isdir(os.path.join(directory, e)) else e
              for e in entries]
     names.sort()

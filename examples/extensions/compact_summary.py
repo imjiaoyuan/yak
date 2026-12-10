@@ -63,7 +63,8 @@ def preserved_blocks(params):
 def handle(msg):
     if msg.get("type") != "event" or msg.get("name") != "compact":
         return None
-    return {"preserved": preserved_blocks(msg.get("params") or {})}
+    blocks = preserved_blocks(msg.get("params") or {})
+    return {"preserved": blocks} if blocks else {}
 
 
 def main():

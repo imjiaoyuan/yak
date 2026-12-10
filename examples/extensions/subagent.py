@@ -964,7 +964,7 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
             kill_child(child)
             status = -9
             error = error or "the child did not exit when it was killed"
-        pump.join(timeout=1)
+        pump.join()
     finally:
         with _children_lock:
             _children.discard(child)
@@ -1047,6 +1047,23 @@ _TEAM_LOCK = threading.RLock()
 _TEAM_SEQ = [0]
 _TEAM_IO = threading.Lock()  # one stdin write at a time, across teammates
 
+if os.name == "nt":
+    import msvcrt
+
+    def _board_lock(f):
+        msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+
+    def _board_unlock(f):
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _board_lock(f):
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+
+    def _board_unlock(f):
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
 
 def team_key(session_thread):
     """The team's board identity, the same rule team_board.py applies."""
@@ -1067,13 +1084,19 @@ def team_register(session_thread, name, entry):
             data = {}
         data.setdefault("lead", session_thread or ("cwd:" + os.getcwd()))
         data.setdefault("members", {})[name] = entry
-        tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(data, indent=1).encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        with open(os.path.join(os.path.dirname(path), team_key(session_thread) + ".json.lock"), "a+") as lf:
+            _board_lock(lf)
+            try:
+                tmp = "%s.%d.tmp" % (path, os.getpid())
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, json.dumps(data, indent=1).encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(tmp, path)
+            finally:
+                _board_unlock(lf)
     except OSError as e:
         note("[subagent] warning: could not write the members registry: %s" % e)
 
@@ -1082,8 +1105,8 @@ def _mate_send(mate, message):
     """One steer frame to a teammate; returns (accepted, was_idle, why_not)."""
     with _TEAM_LOCK:
         idle = not mate["busy"]
-    frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "steer", "message": message})
-    _TEAM_SEQ[0] += 1
+        frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "steer", "message": message})
+        _TEAM_SEQ[0] += 1
     try:
         with _TEAM_IO:
             mate["proc"].stdin.write(frame + "\n")
@@ -1291,8 +1314,9 @@ def team_interrupt(args):
             _reap(mate)
     if mate is None or not mate["alive"]:
         return "error: no teammate named %s" % name
-    frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "abort"})
-    _TEAM_SEQ[0] += 1
+    with _TEAM_LOCK:
+        frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "abort"})
+        _TEAM_SEQ[0] += 1
     try:
         with _TEAM_IO:
             mate["proc"].stdin.write(frame + "\n")
@@ -1599,7 +1623,10 @@ def main():
                 )
             except Exception as e:  # a tool error is a result, never a crash
                 out = "error: subagent extension failed: %s" % e
-            reply({"id": request["id"], "result": out})
+            if isinstance(out, str) and out.startswith("error: "):
+                reply({"id": request["id"], "error": out})
+            else:
+                reply({"id": request["id"], "result": out})
         elif kind == "run_command":
             try:
                 out = agents_report() if request.get("name") == "agents" else "unknown command"

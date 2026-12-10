@@ -178,17 +178,29 @@ def take_snapshot(cwd, stamp):
         raise
 
 
+# a restore runs inside the session_before_tree hook, which the host gives a
+# few seconds: the fold-back is capped so a big tree cannot blow the hook
+# deadline and abort the jump; files past the budget are skipped and reported
+RESTORE_MAX_FILES = 500
+RESTORE_MAX_BYTES = 256 * 1024 * 1024
+
+
 def restore(cwd, dropped_count):
     """Fold the last `dropped_count` snapshots back into the working tree,
     oldest winning per file. The dropped turns are the active branch's tail,
     so their begin-of-turn snapshots are the newest ones on disk for the
     project; the oldest of them is the state the first dropped turn found,
-    which is the state the jump returns the workspace to."""
+    which is the state the jump returns the workspace to. Returns a summary
+    naming anything skipped by the budget."""
     root = turns_root(cwd)
     stamps = sorted(s for s in os.listdir(root) if is_stamp(s))
     if dropped_count > len(stamps):
-        raise FileNotFoundError(
-            f"cannot restore {dropped_count} turns: only {len(stamps)} checkpoints remain")
+        # transcripts and checkpoints are maintained by different mechanisms
+        # and can drift; restoring what is on disk beats aborting every jump
+        sys.stderr.write(
+            "checkpoint: %d dropped turns but only %d checkpoints remain; "
+            "restoring the %d available\n" % (dropped_count, len(stamps), len(stamps)))
+        dropped_count = len(stamps)
     selected = stamps[-dropped_count:] if dropped_count > 0 else []
     merged = {}
     for stamp in selected:
@@ -207,14 +219,31 @@ def restore(cwd, dropped_count):
             dst = os.path.join(cwd, rel)
             if dst not in merged:
                 merged[dst] = src
+    # merged is built oldest stamp first, so once the budget is hit the
+    # leftover entries are the newest layers: skipping them still leaves the
+    # workspace at some earlier consistent prefix, never a half-copied file
+    ordered = list(merged.items())
+    budget_files, budget_bytes = RESTORE_MAX_FILES, RESTORE_MAX_BYTES
+    skipped = []
     staging = tempfile.mkdtemp(prefix=".restore-", dir=cwd)
     try:
         staged = {}
-        for dst, src in merged.items():
+        for dst, src in ordered:
+            try:
+                size = os.path.getsize(src)
+            except OSError:
+                raise FileNotFoundError(f"checkpoint file missing: {src}")
+            if budget_files <= 0 or budget_bytes - size < 0:
+                skipped.append(os.path.relpath(dst, cwd))
+                continue
+            budget_files -= 1
+            budget_bytes -= size
             path = os.path.join(staging, str(len(staged)))
             shutil.copy2(src, path)
             staged[dst] = path
         for dst, path in staged.items():
+            with open(path, "rb") as f:
+                os.fsync(f.fileno())
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if os.path.commonpath((os.path.realpath(os.path.dirname(dst)),
                                    os.path.realpath(cwd))) != os.path.realpath(cwd):
@@ -222,6 +251,11 @@ def restore(cwd, dropped_count):
             os.replace(path, dst)
     finally:
         shutil.rmtree(staging)
+    summary = "restored %d file(s) from %d checkpoint(s)" % (len(staged), len(selected))
+    if skipped:
+        summary += "; skipped %d beyond the restore budget: %s" % (
+            len(skipped), ", ".join(skipped[:20]) + ("…" if len(skipped) > 20 else ""))
+    return summary
 
 
 PRE_MANIFEST = ".yak-pretool.json"
@@ -338,6 +372,8 @@ def undo(cwd, count):
             else:
                 removed.append(rel)
         for dst, path in staged.items():
+            with open(path, "rb") as f:
+                os.fsync(f.fileno())
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.replace(path, dst)
         for rel in removed:
@@ -392,8 +428,8 @@ def handle(msg):
         # where the oldest of them began. `dropped_turns` is the payload's
         # own count (the ids only identify the turns, and the snapshots are
         # keyed on time, not ids)
-        restore(cwd, params.get("dropped_turns",
-                                len(params.get("dropped_ids", []))))
+        return restore(cwd, params.get("dropped_turns",
+                                       len(params.get("dropped_ids", []))))
     return None
 
 
@@ -401,7 +437,11 @@ for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
-    msg = json.loads(line)
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError as e:
+        sys.stderr.write("checkpoint: dropping malformed host line: %s\n" % e)
+        continue
     if msg.get("type") == "shutdown":
         break
     try:

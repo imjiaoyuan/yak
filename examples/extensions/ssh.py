@@ -64,6 +64,8 @@ _live_lock = threading.Lock()
 _abandoned = threading.Event()
 _out_lock = threading.RLock()
 
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+
 
 def note(text):
     sys.stderr.write(f"ssh: {text}\n")
@@ -223,10 +225,21 @@ def run_ssh(name, remote_command, timeout=0, stdin_text=None):
     def pump():
         """Collect output and mirror its lines to stderr as live progress:
         the first ten lines while the command runs, then a counter — a
-        long build reports instead of looking wedged."""
+        long build reports instead of looking wedged. Collected bytes are
+        capped like the built-in tools' output caps."""
         buf = b""
+        total = 0
+        truncated = False
         for chunk in iter(lambda: proc.stdout.read(65536), b""):
+            if total >= MAX_OUTPUT_BYTES:
+                truncated = True
+                continue
+            room = MAX_OUTPUT_BYTES - total
+            if len(chunk) > room:
+                chunk = chunk[:room]
+                truncated = True
             out.append(chunk)
+            total += len(chunk)
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
@@ -235,6 +248,8 @@ def run_ssh(name, remote_command, timeout=0, stdin_text=None):
                     note(line.decode("utf-8", "replace")[:200])
         if live_lines[0] > 10:
             note(f"[+{live_lines[0] - 10} more lines streaming]")
+        if truncated:
+            out.append(f"\n[output truncated at {MAX_OUTPUT_BYTES} bytes]".encode())
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
@@ -275,15 +290,40 @@ def run_ssh(name, remote_command, timeout=0, stdin_text=None):
                  "(then verify the fingerprint out of band), or set "
                  f'"known_hosts": "accept-new" for this host]')
     if proc.returncode != 0 and control_socket(name):
-        # a refused connection through a stale master: prune the socket so
-        # the next call builds a fresh one instead of failing forever
+        # a refused connection through a stale master: retire the old
+        # master first (it may still be alive on the remote side), then
+        # prune the socket so the next call builds a fresh one
         low = text.lower()
         if "control socket" in low or "mux" in low:
+            stop_master(name)
             try:
                 os.unlink(control_socket(name))
             except OSError:
                 pass
     return proc.returncode, text, False
+
+
+def stop_master(name):
+    """Best-effort `ssh -O exit` against a host's control socket: asks the
+    running ControlMaster to shut down instead of leaving it to linger for
+    ControlPersist after yak exits."""
+    sock = control_socket(name)
+    entry = HOSTS.get(name) or {}
+    if not sock or not os.path.exists(sock) or not entry.get("host"):
+        return
+    try:
+        subprocess.run(
+            ["ssh", "-O", "exit", "-o", f"ControlPath={sock}", entry["host"]],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def close_masters():
+    """Shutdown: retire every live ControlMaster so connections do not
+    outlive the session up to ControlPersist."""
+    for name in sorted(HOSTS):
+        stop_master(name)
 
 
 def sh_quote(text):
@@ -380,7 +420,7 @@ def status():
         entry = HOSTS[name]
         where = f"{entry.get('user', '')}@{entry.get('host', '')}" \
             if entry.get("user") else entry.get("host", "")
-        code, text, _ = run_ssh(name, "true", 10)
+        code, text, _ = run_ssh(name, "true", 5)
         lines = text.strip().splitlines()
         state = "ok" if code == 0 else "unreachable: " + (lines[-1][:80] if lines else f"exit {code}")
         rows.append(f"  {name:12} {where:24} {state}")
@@ -436,6 +476,7 @@ def main():
                     except OSError:
                         pass
         elif kind == "shutdown":
+            close_masters()
             break
 
 

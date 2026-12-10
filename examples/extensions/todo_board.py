@@ -81,6 +81,8 @@ def handle(msg, state):
     kind = msg.get("type")
     if kind == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
+        persisted = load(state.get("user_dir"))
+        state.setdefault("by_cwd", {}).update(persisted.get("by_cwd") or {})
         schema = {
             "type": "object",
             "properties": {
@@ -184,7 +186,9 @@ def main():
         except Exception as e:
             sys.stderr.write(f"todo_board: {e}\n")
             reply = {"error": str(e)} if kind == "call_tool" else None
-        if kind in ("call_tool", "run_command", "initialize"):
+        if isinstance(reply, dict) and "error" in reply:
+            print(json.dumps({"id": mid, "error": reply["error"]}), flush=True)
+        elif kind in ("call_tool", "run_command", "initialize"):
             print(json.dumps({"id": mid, "result": reply}), flush=True)
 
 

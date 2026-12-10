@@ -232,8 +232,10 @@ def truthy(v):
     return not (v is None or v is False)
 
 
-def eval_stage(stage, v, out):
+def eval_stage(stage, v, out, cap=None):
     kind = stage[0]
+    if cap is not None and len(out) >= cap:
+        return
     if kind == "identity":
         out.append(v)
     elif kind == "keys":
@@ -247,11 +249,14 @@ def eval_stage(stage, v, out):
         out.append(v)
     elif kind == "iterate":
         if isinstance(v, list):
-            out.extend(v)
+            vals = v
         elif isinstance(v, dict):
-            out.extend(v.values())
+            vals = list(v.values())
         else:
             raise ValueError(f"Cannot iterate over {type_name(v)}")
+        if cap is not None:
+            vals = vals[:cap - len(out)]
+        out.extend(vals)
     elif kind == "index":
         if isinstance(v, list):
             out.append(v[stage[1]] if stage[1] < len(v) else None)
@@ -261,7 +266,7 @@ def eval_stage(stage, v, out):
             raise ValueError(f"Cannot index {type_name(v)} with number")
     elif kind == "collect":
         collected = []
-        eval_filter(stage[1], v, collected)
+        eval_filter(stage[1], v, collected, cap)
         out.append(collected)
     elif kind == "keys":
         if isinstance(v, dict):
@@ -279,28 +284,30 @@ def eval_stage(stage, v, out):
         out.append(type_name(v))
     elif kind == "select":
         results = []
-        eval_filter(stage[1], v, results)
+        eval_filter(stage[1], v, results, cap)
         if any(truthy(r) for r in results):
             out.append(v)
     elif kind == "pair":
         mid = []
         eval_stage(stage[1], v, mid)
         for m in mid:
-            eval_stage(stage[2], m, out)
+            eval_stage(stage[2], m, out, cap)
     elif kind == "try":
         # the errors of the wrapped stage become no output (jq's `?`)
         try:
-            eval_stage(stage[1], v, out)
+            eval_stage(stage[1], v, out, cap)
         except ValueError:
             pass
 
 
-def eval_filter(f, v, out):
+def eval_filter(f, v, out, cap=None):
     current = [v]
     for stage in f[1]:
         nxt = []
         for c in current:
-            eval_stage(stage, c, nxt)
+            eval_stage(stage, c, nxt, cap)
+        if cap is not None and len(nxt) > cap:
+            nxt = nxt[:cap]
         current = nxt
     out.extend(current)
 
@@ -334,10 +341,14 @@ def run(path, raw_path, query, args):
     except (OSError, UnicodeDecodeError) as e:
         return None, f"cannot read {path} ({e})"
 
-    # JSONL first: every non-blank line must parse on its own. A mixed file
-    # (some lines JSON, some not) is not JSONL; try whole-file JSON then.
+    # JSONL first: every non-blank line must parse on its own. A file whose
+    # head parses line-wise but fails later is likely whole-file JSON whose
+    # text just happens to be line-splittable, so fall back to the whole-file
+    # parse before calling it corrupt; only a file that parses neither way
+    # fails loudly, naming the first broken line.
     lines = [l for l in text.splitlines() if l.strip()]
     inputs = None
+    line_error = None
     if len(lines) > 1 and all(_parses(l) for l in lines[:4]):
         inputs = []
         for idx, line in enumerate(text.splitlines()):
@@ -346,28 +357,35 @@ def run(path, raw_path, query, args):
             try:
                 inputs.append(json.loads(line))
             except json.JSONDecodeError as e:
-                # the head parsed as JSONL and this line does not: a corrupt
-                # file fails loudly rather than skipping the line
-                return None, f"{path}:{idx + 1}: invalid JSON ({e})"
+                line_error = (idx + 1, e)
+                inputs = None
+                break
     if inputs is None:
         try:
             inputs = [json.loads(text)]
         except json.JSONDecodeError as e:
+            if line_error is not None:
+                idx, e = line_error
+                return None, f"{path}:{idx}: invalid JSON ({e})"
             return None, f"{path}: not valid JSON or JSONL ({e}); read it without a filter"
+
+    # cap collection at offset + limit so a larger asked limit actually
+    # reaches its page and offset= continuation stays consistent
+    offset = max(1, _as_int(args.get("offset"), 1))
+    limit = max(1, min(_as_int(args.get("limit"), QUERY_RESULT_LIMIT), 1000))
+    cap = offset + limit
 
     results = []
     for v in inputs:
         try:
-            eval_filter(f, v, results)
+            eval_filter(f, v, results, cap)
         except ValueError as e:
             return None, f"{raw_path}: {e}"
-        if len(results) > QUERY_RESULT_LIMIT:
+        if len(results) >= cap:
             break
     if not results:
         return "(no results)", None
 
-    offset = max(1, _as_int(args.get("offset"), 1))
-    limit = max(1, min(_as_int(args.get("limit"), QUERY_RESULT_LIMIT), 1000))
     total = len(results)
     shown = results[offset - 1:offset - 1 + limit]
     last = offset + len(shown) - 1

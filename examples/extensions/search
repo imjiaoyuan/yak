@@ -21,6 +21,7 @@ import subprocess
 import sys
 
 GREP_LINE_LIMIT = 500
+RG_TIMEOUT = 30
 
 TOOLS = [
     {
@@ -143,19 +144,23 @@ def resolve_path(cwd, arg):
 
 def run_rg(cmd_args, cwd):
     try:
-        p = subprocess.run(
+        return subprocess.run(
             ["rg"] + cmd_args,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            timeout=RG_TIMEOUT,
         )
+    except subprocess.TimeoutExpired:
+        raise Exception(f"rg timed out after {RG_TIMEOUT}s")
     except OSError:
         return None
-    return p
 
 
 def do_grep(args, cwd):
-    pattern = args.get("pattern") if isinstance(args.get("pattern"), str) else ""
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        return None, "pattern is required"
     limit = as_u64(args.get("limit"))
     limit = 100 if limit is None else limit
     path = args.get("path") if isinstance(args.get("path"), str) else "."
@@ -170,7 +175,9 @@ def do_grep(args, cwd):
     if c is not None and c > 0:
         cmd += ["-C", str(c)]
     g = args.get("glob")
-    if isinstance(g, str) and g:
+    if g is not None:
+        if not isinstance(g, str) or not g:
+            return None, "glob must be a non-empty string"
         cmd += ["-g", g]
     cmd += ["--", pattern, root]
     p = run_rg(cmd, cwd)
@@ -194,7 +201,9 @@ def do_grep(args, cwd):
 
 
 def do_glob(args, cwd):
-    pattern = args.get("pattern") if isinstance(args.get("pattern"), str) else ""
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        return None, "pattern is required"
     limit = as_u64(args.get("limit"))
     limit = 1000 if limit is None else limit
     path = args.get("path") if isinstance(args.get("path"), str) else "."

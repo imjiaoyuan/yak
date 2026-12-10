@@ -95,7 +95,13 @@ def user_dir():
     home = os.environ.get("HOME") or (
         os.environ.get("USERPROFILE") if os.name == "nt" else None
     )
-    return os.path.join(home, ".yak") if home else os.path.join(".yak")
+    if not home:
+        raise MemoryFailure(
+            "MEMORY_NO_HOME",
+            "cannot locate the yak user dir: set HOME (USERPROFILE on Windows) "
+            "or YAK_USER_PATH",
+        )
+    return os.path.join(home, ".yak")
 
 
 def _walk_project(cwd=None):
@@ -615,25 +621,6 @@ def run_tool(args):
         f"{action} applied to {label} (change {receipt['id']}, "
         f"sha256 {receipt['after_hash']})"
     )
-
-
-def remember_at(path, line):
-    """One dated deduped line into a memory file. Returns (wrote, error):
-    wrote is False when the line dedups or trims away, error carries the
-    failure (a read that is more than FileNotFoundError is not silently
-    treated as an empty file)."""
-    line = rust_trim(line.strip()) if isinstance(line, str) else ""
-    if not line:
-        return False, None
-    path = os.path.abspath(path)
-    scope = "project" if os.path.abspath(project_memory_path() or "") == path else "memory"
-    try:
-        receipt = append_fact(path, line, scope=scope, source=source_metadata("add", scope))
-    except MemoryFailure as error:
-        return None, f"{error.code}: {error}"
-    except OSError as error:
-        return None, f"{type(error).__name__}: {error}"
-    return (False, None) if receipt is None else (True, None)
 
 
 def main():

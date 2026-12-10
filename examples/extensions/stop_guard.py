@@ -42,10 +42,18 @@ def state_path(user_dir):
 
 
 def load(user_dir):
+    path = state_path(user_dir)
     try:
-        with open(state_path(user_dir), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except OSError:
+        return {}
+    except json.JSONDecodeError as e:
+        sys.stderr.write(
+            f"stop_guard: corrupt {path}: {e} — refusing to overwrite, "
+            f"moved aside to {path}.corrupt\n"
+        )
+        os.replace(path, path + ".corrupt")
         return {}
 
 
@@ -73,6 +81,8 @@ def handle(msg, state):
     kind = msg.get("type")
     if kind == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
+        if "by_cwd" not in state:
+            state.update(load(state["user_dir"]))
         return {"events": ["agent_end"], "commands": ["goal", "go"]}
     if kind == "event" and msg.get("name") == "agent_end":
         params = msg.get("params") or {}
@@ -107,6 +117,7 @@ def handle(msg, state):
                     save(state.get("user_dir"), state)
                 except OSError as e:
                     sys.stderr.write(f"stop_guard: {e}\n")
+                    return f"goal cleared in memory, but saving failed: {e}"
                 return "goal cleared"
             goals[cwd] = {"goal": args, "last": goals.get(cwd, {}).get("last", "")}
             try:
@@ -141,7 +152,7 @@ def main():
             reply = handle(msg, state)
         except Exception as e:
             sys.stderr.write(f"stop_guard: {e}\n")
-            reply = None
+            reply = f"error: {e}" if kind == "run_command" else None
         if kind == "run_command":
             print(json.dumps({"id": mid, "result": reply}), flush=True)
         elif kind == "initialize":

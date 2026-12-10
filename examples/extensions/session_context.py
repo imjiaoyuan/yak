@@ -68,7 +68,21 @@ def git_line(cwd):
 
 def rules(cwd):
     """The project's `.yak/rules/*.md`, smallest first, hard-capped."""
-    home = os.path.join(cwd, ".yak", "rules")
+    path = os.path.abspath(cwd)
+    home = None
+    while True:
+        candidate = os.path.join(path, ".yak", "rules")
+        if os.path.isdir(candidate):
+            home = candidate
+            break
+        if os.path.exists(os.path.join(path, ".git")):
+            break
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not home:
+        return []
     try:
         names = sorted(
             (n for n in os.listdir(home) if n.endswith(".md")),

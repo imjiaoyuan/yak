@@ -73,10 +73,14 @@ def lint(path):
         except (OSError, subprocess.SubprocessError) as e:
             return f"{tool} failed: {e}"
         diag = (out.stderr or "").strip() or (out.stdout or "").strip()
-        if out.returncode != 0 and diag:
+        if out.returncode != 0:
             if AUTO_FIX:
-                return f"{tool} failed:\n{diag[:MAX_DIAG_CHARS]}"
-            return f"{tool} would reformat — diagnostics:\n{diag[:MAX_DIAG_CHARS]}"
+                # a nonzero exit is a failed run, never a clean reformat
+                return (f"{tool} failed (exit {out.returncode}):\n{diag[:MAX_DIAG_CHARS]}"
+                        if diag else f"{tool} failed (exit {out.returncode})")
+            if diag:
+                return f"{tool} would reformat — diagnostics:\n{diag[:MAX_DIAG_CHARS]}"
+            return f"{tool} exited {out.returncode}"
         if AUTO_FIX:
             if diag:
                 return f"{tool} reformatted {path}; notes:\n{diag[:MAX_DIAG_CHARS]}"

@@ -48,6 +48,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -80,6 +81,37 @@ _OUT_LOCK = threading.RLock()
 _CHILDREN = set()
 _CHILDREN_LOCK = threading.Lock()
 _ABANDONED = threading.Event()
+
+# node children lead their own process group so a kill reaches what they
+# spawned: a grandchild holding the stdout pipe would block the reader below
+_CHILD_GROUP = (
+    {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    if os.name == "nt"
+    else {"start_new_session": True}
+)
+
+
+def kill_child(child):
+    """Kill one child and everything it spawned; never raises."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(child.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        child.kill()
+    except OSError:
+        pass
 
 
 def reply(obj):
@@ -560,12 +592,13 @@ def validate_graph(graph, graphs=None):
                     raise WorkflowError("%s outputs %s, which the state does not declare" % (where, field))
 
     # every cycle must pass a bounded router: no implicit infinite loops
-    for nid in cyclic_nodes(graph):
+    cycles = cyclic_nodes(graph)
+    for nid in cycles:
         node = nodes[nid]
         if node.get("kind") == "router" and node.get("max_iterations") is None:
             raise WorkflowError("%s.%s routes a cycle without max_iterations" % (name, nid))
-    if cyclic_nodes(graph) and not any(
-        nodes[n].get("kind") == "router" for n in cyclic_nodes(graph)
+    if cycles and not any(
+        nodes[n].get("kind") == "router" for n in cycles
     ):
         raise WorkflowError("%s: a cycle carries no router with max_iterations" % name)
     return decl
@@ -823,7 +856,13 @@ def run_child(run, node_id, node, state):
     `result` text becomes the state patch. Returns (text, usage)."""
     where = node_id
     model = run.models.get(node_id) or {}
-    cmd = [yak_binary(), "--json", "--no-session"]
+    binary = yak_binary()
+    if not binary:
+        raise WorkflowError(
+            "cannot find the yak binary; set YAK_BIN to its path "
+            "(e.g. YAK_BIN=/path/to/target/release/yak)"
+        )
+    cmd = [binary, "--json", "--no-session"]
     if model.get("model"):
         cmd += ["-m", model["model"]]
     if model.get("thinking"):
@@ -855,6 +894,7 @@ def run_child(run, node_id, node, state):
             encoding="utf-8",
             errors="replace",
             cwd=os.getcwd(),
+            **_CHILD_GROUP,
         )
     except OSError as e:
         raise WorkflowError("cannot start the node child (%s); is yak on PATH or YAK_BIN set?" % e)
@@ -874,15 +914,11 @@ def run_child(run, node_id, node, state):
     threading.Thread(target=pump_stderr, daemon=True).start()
 
     def deadline_kill():
-        time.sleep(STEP_TIMEOUT)
         with _CHILDREN_LOCK:
             gone = child not in _CHILDREN
         if not gone and child.poll() is None:
             note("%s timed out after %ds: killing the child" % (node_id, STEP_TIMEOUT))
-            try:
-                child.kill()
-            except OSError:
-                pass
+            kill_child(child)
 
     watchdog = threading.Timer(STEP_TIMEOUT, deadline_kill)
     watchdog.daemon = True
@@ -914,7 +950,7 @@ def run_child(run, node_id, node, state):
         try:
             child.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            child.kill()
+            kill_child(child)
     finally:
         watchdog.cancel()
         with _CHILDREN_LOCK:
@@ -1406,7 +1442,7 @@ def handle_tool(args):
     graphs = load_graphs()
     graph = graphs.get(name)
     if graph is None:
-        return "graph %r not found; the graphs command lists them" % name
+        return "error: graph %r not found; the graphs command lists them" % name
     outcome = run_to_completion(graph, graphs, args.get("input") or {})
     return json.dumps(outcome, ensure_ascii=False, indent=2)
 
@@ -1450,7 +1486,7 @@ def handle_command(argstr):
         return run_report(rest[0])
     if sub == "resume":
         if not rest:
-            return "usage: /workflow resume <run-id> [retry|skip|answer]"
+            return "usage: /workflow resume <run-id> [retry|skip|<answer text>]"
         outcome = resume_run(rest[0], " ".join(rest[1:]) or None)
         if outcome.get("status") == "completed":
             return "run %s completed\n%s" % (outcome["run_id"], json.dumps(outcome.get("state") or {}, ensure_ascii=False, indent=2))
@@ -1519,7 +1555,10 @@ def main():
                 out = "error: %s" % e
             except Exception as e:  # a tool error is a result, never a crash
                 out = "error: workflow extension failed: %s" % e
-            reply({"id": req["id"], "result": out})
+            if isinstance(out, str) and out.startswith("error: "):
+                reply({"id": req["id"], "error": out})
+            else:
+                reply({"id": req["id"], "result": out})
         elif kind == "run_command":
             try:
                 out = handle_command(req.get("args") or "")
@@ -1535,10 +1574,7 @@ def main():
             with _CHILDREN_LOCK:
                 running = list(_CHILDREN)
             for child in running:
-                try:
-                    child.kill()
-                except OSError:
-                    pass
+                kill_child(child)
         elif kind == "shutdown":
             break
 

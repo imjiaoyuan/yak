@@ -157,12 +157,9 @@ class Resident:
                 if kind == "shutdown":
                     break
                 if kind == "interrupt":
-                    cancelled = frame.get("cancelled")
-                    if isinstance(cancelled, bool) or not isinstance(cancelled, int):
-                        print("bioinformatics: interrupt id must be an integer", file=sys.stderr, flush=True)
-                        continue
-                    task = self.pending.get(cancelled)
-                    if task is not None:
+                    # "cancelled" is a count, not a request id: the host
+                    # abandoned the turn, so every in-flight task is dead
+                    for task in list(self.pending.values()):
                         task.cancel()
                     continue
                 request_id = frame.get("id")

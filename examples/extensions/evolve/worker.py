@@ -18,6 +18,9 @@ import review  # noqa: E402
 MAX_THREADS = 64
 MAX_ROUNDS = 16
 MAX_INPUT_TOKENS = 120_000
+# a running claim older than this is a crash leftover (main.py's
+# BACKGROUND_TIMEOUT * 2) and may be stolen
+STALE_RUNNING = 600
 
 
 class ReviewState:
@@ -65,12 +68,20 @@ class ReviewState:
 
     def claim(self, thread, turn):
         """Atomically take this turn: False when it is already reviewed or
-        running (this process or another one)."""
+        freshly running (this process or another one). A running entry older
+        than STALE_RUNNING is a crash leftover and is stolen."""
         with self.transaction(), self._lock:
             entries = self._load()["threads"]
             entry = entries.get(thread)
-            if entry and (entry.get("last_key") == turn or entry.get("status") == "running"):
-                return False
+            if entry:
+                if entry.get("last_key") == turn:
+                    return False
+                if entry.get("status") == "running":
+                    if time.time() - entry.get("updated", 0) <= STALE_RUNNING:
+                        return False
+                    print("evolve: stealing stale running claim on %s (age %.0fs)"
+                          % (thread, time.time() - entry.get("updated", 0)),
+                          file=sys.stderr, flush=True)
             entries[thread] = self._entry(turn, "running")
             self._prune(entries)
             self._save({"version": self.VERSION, "threads": entries})
