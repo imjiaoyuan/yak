@@ -30,6 +30,10 @@ TOOL = {
     },
 }
 
+# at most this many bytes of changed transcripts are re-indexed per sync;
+# leftovers wait for the next call instead of blowing the tool timeout
+SYNC_BUDGET_BYTES = 32 * 1024 * 1024
+
 
 def bounded(value, low, high, name):
     if type(value) is not int or not low <= value <= high:
@@ -166,19 +170,30 @@ class SessionSearch:
         """)
 
     def sync(self, force=False):
+        # per-file incremental sync under a per-call budget: each changed
+        # source is fully re-validated and committed in its own transaction,
+        # and once the budget is exhausted the remaining sources stay stale
+        # (their signature still differs, so the next call picks them up)
         warnings = []
         paths = sorted(self.threads.glob("*.jsonl"))
         current = {p.stem for p in paths}
         changed = 0
+        pending = 0
+        budget = SYNC_BUDGET_BYTES
         with self.db:
             for row in self.db.execute("SELECT thread FROM sources").fetchall():
                 if row[0] not in current:
                     self.remove(row[0])
-            for path in paths:
-                old = self.db.execute("SELECT signature, warnings FROM sources WHERE thread=?", (path.stem,)).fetchone()
-                if not force and old and old[0] == signature(path):
-                    warnings.extend(json.loads(old[1]))
-                    continue
+        for path in paths:
+            old = self.db.execute("SELECT signature, warnings FROM sources WHERE thread=?", (path.stem,)).fetchone()
+            if not force and old and old[0] == signature(path):
+                warnings.extend(json.loads(old[1]))
+                continue
+            if budget <= 0:
+                pending += 1
+                continue
+            self.db.execute("BEGIN")
+            try:
                 turns, active, notes, stamp = load_source(path)
                 self.remove(path.stem)
                 previous = None
@@ -188,8 +203,16 @@ class SessionSearch:
                         self.db.execute("INSERT INTO docs(text,thread,turn,role,part) VALUES(?,?,?,?,?)", (body, path.stem, turn["id"], role, part))
                     previous = turn["id"]
                 self.db.execute("INSERT INTO sources VALUES(?,?,?)", (path.stem, stamp, json.dumps(notes)))
-                warnings.extend(notes)
-                changed += 1
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            warnings.extend(notes)
+            budget -= path.stat().st_size
+            changed += 1
+        if pending:
+            warnings.append(
+                "sync budget reached: %d source(s) not yet re-indexed; search again to continue" % pending)
         return changed, warnings
 
     def remove(self, thread):
@@ -257,7 +280,11 @@ class SessionSearch:
 def main():
     plugin = None
     for line in sys.stdin:
-        frame = json.loads(line)
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write("session_search: dropping malformed host line: %s\n" % exc)
+            continue
         try:
             if frame.get("type") == "shutdown":
                 break

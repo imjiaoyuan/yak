@@ -206,6 +206,8 @@ class Store:
         os.close(descriptor)
         if os.name != "nt":
             os.chmod(path, 0o600)
+        # the restrictive umask must cover connect: SQLite creates the -wal
+        # and -shm siblings lazily, so they would otherwise appear 0644
         old_umask = os.umask(0o077) if os.name != "nt" else None
         try:
             self.conn = sqlite3.connect(
@@ -216,12 +218,12 @@ class Store:
             self.conn.execute("PRAGMA synchronous=FULL")
             self.conn.executescript(SCHEMA)
             self.conn.execute(f"PRAGMA busy_timeout={int(DB_TIMEOUT * 1000)}")
+            self._private()
         except sqlite3.Error as exc:
             raise CollabError(f"cannot open collaboration database {path}: {exc}") from None
         finally:
             if old_umask is not None:
                 os.umask(old_umask)
-        self._private()
 
     def _private(self):
         if os.name == "nt":
@@ -1222,7 +1224,7 @@ def run():
                         request.get("context") or {},
                     )
                 elif kind == "interrupt":
-                    result = None
+                    continue
                 else:
                     continue
                 reply({"id": identifier, "result": result})

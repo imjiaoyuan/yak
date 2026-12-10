@@ -85,17 +85,20 @@ def read_records(user_dir):
 
 
 def cost_of(record, prices):
-    """Estimated USD, or None when this model has no known price."""
+    """Estimated USD, or None when this model has no known price or a
+    consumed slot has no rate — a missing rate is never priced as zero."""
     model = record.get("model") or ""
     for key, price in prices.items():
         if key in model:
-            rate = lambda slot: float(price.get(slot, 0.0))  # noqa: E731
-            return (
-                record.get("input", 0) * rate("input")
-                + record.get("output", 0) * rate("output")
-                + record.get("cached", 0) * rate("cached")
-                + record.get("cached_write", 0) * rate("cached_write")
-            ) / 1e6
+            cost = 0.0
+            for slot in ("input", "output", "cached", "cached_write"):
+                tokens = record.get(slot, 0)
+                if not tokens:
+                    continue
+                if slot not in price:
+                    return None
+                cost += tokens * float(price[slot])
+            return cost / 1e6
     return None
 
 
@@ -201,7 +204,7 @@ def handle(msg, state):
         prices = load_prices()
         scope = (msg.get("args") or "").strip() or "today"
         records = read_records(state.get("user_dir"))
-        chosen, label = select(records, scope, datetime.now())
+        chosen, label = select(records, scope, datetime.now(timezone.utc))
         return report(chosen, prices, label)
 
 
@@ -219,7 +222,7 @@ def main():
             reply = handle(msg, state)
         except Exception as e:  # accounting must never break a session
             sys.stderr.write(f"usage_tracker: {e}\n")
-            reply = None
+            reply = f"error: {e}" if kind == "run_command" else None
         if kind == "run_command":
             print(json.dumps({"id": mid, "result": reply}), flush=True)
         elif kind == "initialize":

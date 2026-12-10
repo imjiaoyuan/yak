@@ -133,7 +133,7 @@ def main():
             reply = handle(msg, state)
         except Exception as e:
             sys.stderr.write(f"review_gate: {e}\n")
-            reply = None
+            reply = f"error: {e}" if kind == "run_command" else None
         if kind in ("run_command", "initialize"):
             print(json.dumps({"id": mid, "result": reply}), flush=True)
         elif kind == "event":

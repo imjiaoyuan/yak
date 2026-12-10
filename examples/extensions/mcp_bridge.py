@@ -675,9 +675,13 @@ def load_config():
     try:
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+    except OSError as e:
         log(f"cannot read {CONFIG_NAME}: {e}")
         return {}
+    except json.JSONDecodeError as e:
+        log(f"{CONFIG_NAME} is not valid JSON and no MCP tools will be "
+            f"mounted this session: {e}")
+        raise SystemExit(2)
     if not isinstance(cfg, dict):
         log(f"{CONFIG_NAME} must be an object of server entries")
         return {}
@@ -1044,9 +1048,9 @@ def main():
                     except RuntimeError as e:
                         reply({"id": mid, "error": str(e)})
                         continue
-                    lines = [f"{r.get('uri', '?')} — {(r.get('name') or r.get('description') or '').splitlines()[0][:160]}"
+                    lines = [f"{r.get('uri', '?')} — {((r.get('name') or r.get('description') or '').splitlines() or ['?'])[0][:160]}"
                              for r in found if isinstance(r, dict)]
-                    lines += [f"{t.get('uriTemplate', '?')} — template: {(t.get('name') or t.get('description') or '').splitlines()[0][:160]}"
+                    lines += [f"{t.get('uriTemplate', '?')} — template: {((t.get('name') or t.get('description') or '').splitlines() or ['?'])[0][:160]}"
                               for t in templates if isinstance(t, dict)]
                     if not lines:
                         lines = [f"the {sname} server exposes no resources"]
@@ -1129,7 +1133,8 @@ def main():
                 if isinstance(entry, dict) and entry.get("tools") != srv.listing:
                     entry["tools"] = srv.listing
                     save_cache(cache)
-                entry["resources"] = srv.has_resources
+                if isinstance(entry, dict):
+                    entry["resources"] = srv.has_resources
                 srv.listing = None
             result = srv.request_retrying(
                 "tools/call",
@@ -1147,12 +1152,11 @@ def main():
                 log(f"{sname}__{tname} reported an error")
         elif kind == "interrupt":
             # the host abandoned a call: the transport has already sent
-            # notifications/cancelled on its own timeout, so all that is
-            # left here is answering the frame and keeping the protocol tidy
-            if mid is not None:
-                reply({"id": mid, "result": None})
-        elif mid is not None:
-            reply({"id": mid, "result": None})
+            # notifications/cancelled on its own timeout, so the protocol
+            # sends no reply for an interrupt
+            pass
+        # unknown request types stay silently ignored: the protocol has no
+        # reply shape for them
         # a server that announced tools/list_changed between calls: catch
         # the cache up while the server is still warm
         for s in servers.values():

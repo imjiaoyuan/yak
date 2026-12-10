@@ -198,7 +198,7 @@ class Evolve:
                 return
             try:
                 self.background_review(context)
-            except (ValueError, OSError, RuntimeError) as error:
+            except Exception as error:
                 # a review that cannot even start (unreadable thread, no
                 # transcript) is recorded and reported, never a protocol
                 # frame left unanswered
@@ -287,7 +287,7 @@ class Evolve:
         text = render_transcript(self.task, self.final_text, chosen, window_chars())
         tmp_dir = os.path.join(self.user_dir, "tmp")
         os.makedirs(tmp_dir, exist_ok=True)
-        out = os.path.join(tmp_dir, "evolve-%s.md" % turn)
+        out = os.path.join(tmp_dir, "evolve-%s-%d.md" % (turn, os.getpid()))
         handle = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(text)
@@ -375,8 +375,8 @@ def run_command(evolve, message):
             raise ValueError("unknown command")
         result = evolve.refine(message.get("args") or "", message.get("context") or {})
         reply({"id": message["id"], "result": result})
-    except (ValueError, OSError, RuntimeError) as error:
-        reply({"id": message["id"], "error": str(error)})
+    except Exception as error:
+        reply({"id": message["id"], "error": str(error) or repr(error)})
 
 
 def main():
@@ -399,11 +399,15 @@ def main():
                     # Keep reading shutdown/interrupt while /refine waits.
                     threading.Thread(target=run_command, args=(evolve, message), daemon=True).start()
                 elif kind == "event":
-                    evolve.handle_event(message.get("name"), message.get("params") or {}, message.get("context") or {})
+                    try:
+                        evolve.handle_event(message.get("name"), message.get("params") or {}, message.get("context") or {})
+                    except Exception as error:
+                        # one bad event must not kill the resident mid-loop
+                        note("event %s failed: %r" % (message.get("name"), error))
                     reply({"id": message["id"], "result": None})
                 elif kind == "interrupt":
                     evolve.workers.cancel_all("interrupted")
-            except (ValueError, OSError, RuntimeError) as error:
+            except Exception as error:
                 note(str(error))
     finally:
         if evolve:

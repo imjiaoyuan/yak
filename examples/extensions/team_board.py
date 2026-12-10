@@ -119,14 +119,26 @@ def is_lead():
 
 
 def load(path):
+    """The board state, or an empty board when none exists yet. A file that
+    exists but cannot be parsed is quarantined as <path>.bad and refused:
+    fail loudly rather than reset tasks the file may still hold."""
+    empty = {"v": 1, "next": 1, "tasks": {}}
     try:
         with open(path, encoding="utf-8") as f:
             state = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        state = {}
+    except FileNotFoundError:
+        return empty
+    except (OSError, json.JSONDecodeError) as exc:
+        _quarantine(path)
+        raise BoardError("TEAM_BOARD_CORRUPT", "board file %s is unreadable (%s); moved to %s.bad — fix or remove it before any mutation" % (path, exc, path)) from None
     if state.get("v") != 1 or not isinstance(state.get("tasks"), dict):
-        state = {"v": 1, "next": 1, "tasks": {}}
+        _quarantine(path)
+        raise BoardError("TEAM_BOARD_CORRUPT", "board file %s has an invalid shape; moved to %s.bad — fix or remove it before any mutation" % (path, path))
     return state
+
+
+def _quarantine(path):
+    os.replace(path, path + ".bad")
 
 
 def save(path, state):
@@ -260,7 +272,9 @@ def update(context, args):
     if not task_id or action not in ACTIONS:
         return "error: pass task_id and action (one of %s)" % ", ".join(ACTIONS)
     try:
-        expected = int(args.get("expected_revision"))
+        expected = args.get("expected_revision")
+        if type(expected) is not int:
+            raise TypeError
     except (TypeError, ValueError):
         return "error: expected_revision must be the integer revision team_task_list/team_task_get showed"
 
@@ -485,6 +499,15 @@ def reply(obj):
     sys.stdout.flush()
 
 
+def respond(request, out):
+    """A tool/command outcome: "error: ..." strings become typed error
+    replies, everything else a result."""
+    if isinstance(out, str) and out.startswith("error: "):
+        reply({"id": request["id"], "error": out[len("error: "):]})
+    else:
+        reply({"id": request["id"], "result": out})
+
+
 def main():
     while True:
         line = sys.stdin.readline()
@@ -527,15 +550,15 @@ def main():
                     out = "error: unknown tool %s" % name
             except BoardError as e:
                 out = "error: %s — %s" % (e.code, e)
-            except Exception as e:  # a tool error is a result, never a crash
+            except Exception as e:  # a tool error is a reply, never a crash
                 out = "error: team_board failed: %r" % e
-            reply({"id": request["id"], "result": out})
+            respond(request, out)
         elif kind == "run_command":
             try:
                 out = render(request.get("context")) if request.get("name") == "team" else "unknown command"
             except Exception as e:
                 out = "error: %r" % e
-            reply({"id": request["id"], "result": out})
+            respond(request, out)
         elif kind == "shutdown":
             break
 

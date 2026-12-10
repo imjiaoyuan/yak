@@ -75,6 +75,8 @@ class Scheduler(threading.Thread):
         self.user_dir = user_dir
         self.enabled = True
         self.next = {}      # name → datetime of the next fire
+        self.config = {}    # name → entry signature at the time next was set
+        self.children = []  # live fired processes, reaped in the loop
         self.lock = threading.Lock()
         self.run_now = []   # names requested via /schedule run
 
@@ -98,11 +100,12 @@ class Scheduler(threading.Thread):
         if entry.get("model"):
             argv += ["-m", entry["model"]]
         try:
-            subprocess.Popen(
+            child = subprocess.Popen(
                 argv, cwd=cwd if os.path.isdir(cwd) else None,
                 stdout=fd, stderr=fd, stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            self.children.append(child)
             self.log(f"{name} fired ({reason}); transcript → {log_path}")
         except OSError as e:
             self.log(f"{name} failed to start: {e}")
@@ -112,24 +115,34 @@ class Scheduler(threading.Thread):
     def run(self):
         while True:
             time.sleep(POLL_SECS)
-            now = datetime.now()
-            entries = load_schedules(self.user_dir)
-            if not self.enabled:
-                continue
-            with self.lock:
-                due_now, self.run_now = self.run_now, []
-            for name in due_now:
-                for entry in entries:
-                    if entry.get("name") == name:
-                        self.fire(entry, "manual")
-            for entry in entries:
-                name = entry.get("name") or "unnamed"
-                if name not in self.next:
-                    self.next[name] = first_due(entry, now)
+            try:
+                self.children = [p for p in self.children if p.poll() is None]
+                now = datetime.now()
+                entries = load_schedules(self.user_dir)
+                if not self.enabled:
                     continue
-                if self.next[name] <= now:
-                    self.fire(entry, "scheduled")
-                    self.next[name] = next_due(entry, self.next[name])
+                with self.lock:
+                    due_now, self.run_now = self.run_now, []
+                for name in due_now:
+                    for entry in entries:
+                        if entry.get("name") == name:
+                            self.fire(entry, "manual")
+                seen = set()
+                for entry in entries:
+                    name = entry.get("name") or "unnamed"
+                    seen.add(name)
+                    sig = json.dumps(entry, sort_keys=True)
+                    if name not in self.next or self.config.get(name) != sig:
+                        self.next[name] = first_due(entry, now)
+                        self.config[name] = sig
+                        continue
+                    if self.next[name] <= now:
+                        self.fire(entry, "scheduled")
+                        self.next[name] = next_due(entry, self.next[name])
+                for name in set(self.next) - seen:
+                    del self.next[name], self.config[name]
+            except Exception as e:
+                self.log(f"poll failed, continuing: {e}")
 
     def schedule_now(self, name):
         with self.lock:

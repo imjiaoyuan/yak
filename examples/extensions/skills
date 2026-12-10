@@ -1028,6 +1028,7 @@ class Skills:
         self._context = {}
         self._pending_reads = {}
         self._counted_reads = set()
+        self._pending_usage = {}
         self._pending_lock = threading.Lock()
         self._curator_stop = threading.Event()
         self._curator_thread = None
@@ -1248,7 +1249,7 @@ class Skills:
         if scope == "global":
             ensure_private_dir(str(root))
         ensure_private_tree(root, str(target.parent))
-        with target_lock(target):
+        with target_lock(target.parent):
             reject_symlinks(root, target)
             snapshot = Path(str(target) + ".bak")
             if os.path.islink(snapshot):
@@ -1471,7 +1472,7 @@ class Skills:
                 return scope, part
         return None, None
 
-    def _record_usage(self, scope, name, source):
+    def _record_usage(self, scope, name, source, count=1):
         if review_mode():
             return None
         if not name:
@@ -1488,7 +1489,7 @@ class Skills:
                 entry["path"] = str(path)
                 entry["description"] = _skill_description(path)
                 data["skills"][name] = entry
-            entry["uses"] = int(entry.get("uses") or 0) + 1
+            entry["uses"] = int(entry.get("uses") or 0) + count
             entry["usage"] = entry["uses"]
             entry["last_used"] = now_epoch()
             entry["last_source"] = source
@@ -1548,10 +1549,19 @@ class Skills:
         scope, name = self._scope_of_skill_path(resolved)
         if not name:
             return False
-        self._record_usage(
-            scope, name, self._set_source(tool="read", reason="model_read", action="read")
-        )
+        source = self._set_source(tool="read", reason="model_read", action="read")
+        with self._pending_lock:
+            pending = self._pending_usage.setdefault((scope, name), [0, source])
+            pending[0] += 1
+            pending[1] = source
         return True
+
+    def _flush_usage(self):
+        with self._pending_lock:
+            pending = self._pending_usage
+            self._pending_usage = {}
+        for (scope, name), (count, source) in pending.items():
+            self._record_usage(scope, name, source, count)
 
     def handle_event(self, event, params, context=None):
         params = params or {}
@@ -1610,6 +1620,7 @@ class Skills:
         if event == "agent_end":
             if review_mode() or os.environ.get("YAK_SUBAGENT_DEPTH", "0") not in ("", "0"):
                 return None
+            self._flush_usage()
             self.schedule_curator()
             return None
         return None
@@ -1913,8 +1924,6 @@ class Skills:
             )
         storage.private_dir(str(base))
         with target_lock(archived):
-            os.replace(archived, str(destination))
-
             def mutate(data):
                 current = data["skills"].setdefault(name, _new_entry(name, scope, now_epoch()))
                 current["status"] = "active"
@@ -1926,6 +1935,23 @@ class Skills:
                 current["present"] = True
                 return current
             store.update(mutate)
+            try:
+                os.replace(archived, str(destination))
+            except OSError as e:
+                def rollback(data):
+                    current = data["skills"].get(name)
+                    if current is not None:
+                        current["status"] = "archived"
+                        current["path"] = entry.get("path")
+                        current["archived_at"] = entry.get("archived_at")
+                        current["archived_path"] = str(archived)
+                        current["archived_reason"] = entry.get("archived_reason")
+                        current["duplicate_of"] = entry.get("duplicate_of")
+                        current["present"] = False
+                store.update(rollback)
+                raise ManageError(
+                    "SKILL_RESTORE", f"cannot move {archived} to {destination}: {e}"
+                ) from None
         return {"scope": scope, "name": name, "action": "restore", "path": str(destination)}
 
     def _cross_scope_duplicates(self, scope, dry_run=False):
@@ -2212,7 +2238,7 @@ def curator_command(skills, args):
             skills.curator_set(scope or "project", name, field, value)
         except ManageError as e:
             return f"{e.code}: {e}"
-        return f"{action}ned {name} in {scope or 'project'}" if value else f"{action}ned {name} in {scope or 'project'}"
+        return f"{action}ned {name} in {scope or 'project'}"
     if action in ("archive", "restore"):
         if not name:
             return CURATOR_HELP

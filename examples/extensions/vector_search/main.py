@@ -252,7 +252,9 @@ class VectorSearch:
             raise ValueError("collection exceeds exact-search bound of 10000 items")
         ranked = []
         for row in self.db.execute("SELECT * FROM items WHERE collection=?", (collection,)):
-            stored = normalize(json.loads(row["vector"], parse_constant=reject_constant), identity["dimension"])
+            stored = json.loads(row["vector"], parse_constant=reject_constant)
+            if not isinstance(stored, list) or len(stored) != identity["dimension"]:
+                raise ValueError(f"stored vector for item {row['id']} is corrupt")
             score = max(-1.0, min(1.0, math.fsum(a * b for a, b in zip(vector, stored))))
             ranked.append((score, row))
         ranked.sort(key=lambda entry: (-entry[0], entry[1]["id"]))
@@ -262,7 +264,13 @@ class VectorSearch:
 def main():
     plugin = None
     for line in sys.stdin:
-        frame = json.loads(line)
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write("vector_search: dropping malformed host line: %s\n" % exc)
+            continue
+        if frame.get("type") == "interrupt":
+            continue
         try:
             if frame.get("type") == "shutdown":
                 break

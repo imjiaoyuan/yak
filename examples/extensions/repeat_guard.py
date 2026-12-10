@@ -75,6 +75,7 @@ def main():
                               f"({preview}) — the result will not change: analyze what you "
                               f"already have, change approach, or finish (repeat-guard)",
                 }})
+                last, count = None, 0
             else:
                 reply({"id": mid, "result": None})
         elif kind == "shutdown":

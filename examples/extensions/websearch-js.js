@@ -19,6 +19,8 @@
 // `websearch-js__web_search` — the documented collision shape, not a bug.
 
 const UA = "yak-websearch-js/1 (https://github.com/imjiaoyuan/yak)";
+const FETCH_TIMEOUT_MS = 15000;
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 const TOOLS = [
   {
@@ -35,14 +37,30 @@ const TOOLS = [
       },
       required: ["query"],
     },
-    tier: "read",
+    tier: "exec",
   },
 ];
 
 async function fetchText(url, headers = {}) {
-  const r = await fetch(url, { headers: { "User-Agent": UA, ...headers } });
+  const r = await fetch(url, {
+    headers: { "User-Agent": UA, ...headers },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return r.text();
+  const reader = r.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MAX_BODY_BYTES) {
+      reader.cancel();
+      throw new Error(`body exceeds the ${MAX_BODY_BYTES} byte read cap`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 async function brave(query, limit) {
@@ -171,7 +189,7 @@ function dispatch(line) {
     }
     webSearch(req.args || {})
       .then((out) => reply({ id: req.id, result: out }))
-      .catch((e) => reply({ id: req.id, result: `error: ${e.message}` }));
+      .catch((e) => reply({ id: req.id, error: e.message }));
   } else if (req.type === "shutdown") {
     setTimeout(() => process.exit(0), 100);
   }

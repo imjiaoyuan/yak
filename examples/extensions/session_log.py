@@ -197,23 +197,29 @@ def resolve_range(turns, args):
     return (start, end), None
 
 
+class ToolError(Exception):
+    """Typed failure reply: the host renders it as a tool error, not output."""
+
+
 def handle(args, thread, user_dir):
     action = args.get("action")
     if action not in ("list", "show"):
-        return "error: action must be \"list\" or \"show\""
+        raise ToolError("action must be \"list\" or \"show\"")
     if not thread:
-        return (
-            "error: no session thread yet — the first persisted round creates "
+        raise ToolError(
+            "no session thread yet — the first persisted round creates "
             "one (--no-session runs never have one)"
         )
     path = os.path.join(user_dir, "threads", "%s.jsonl" % thread)
     try:
         turns = load_turns(path)
     except OSError:
-        return "error: thread %s has no file at %s (not persisted yet?)" % (thread, path)
+        raise ToolError("thread %s has no file at %s (not persisted yet?)" % (thread, path))
+    except ValueError as e:
+        raise ToolError("thread file is corrupt: %s" % e)
     rng, problem = resolve_range(turns, dict(args, action=action))
     if problem:
-        return "error: %s" % problem
+        raise ToolError(problem)
     start, end = rng
     window = turns[start - 1 : end]
     if action == "list":
@@ -229,8 +235,8 @@ def handle(args, thread, user_dir):
             return head + "\n" + "\n".join(rows)
         return "turns #%d–#%d of #%d\n%s" % (start, end, len(turns), "\n".join(rows))
     if end - start + 1 > MAX_SHOW_TURNS:
-        return (
-            "error: %d turns exceed the %d-turn show window — narrow `from`/`to` "
+        raise ToolError(
+            "%d turns exceed the %d-turn show window — narrow `from`/`to` "
             "(list first to find the round you want)" % (end - start + 1, MAX_SHOW_TURNS)
         )
     return "\n\n".join(render_turn(pos, turn) for pos, turn in window)
@@ -268,7 +274,7 @@ def main():
                                         "round (positions to target with `show`); `show` "
                                         "replays full rounds from/to."
                                     ),
-                                    "input_schema": {
+                                    "parameters": {
                                         "type": "object",
                                         "properties": {
                                             "action": {
@@ -309,8 +315,14 @@ def main():
             thread = (msg.get("context") or {}).get("thread")
             try:
                 out = handle(msg.get("args") or {}, thread, user_dir)
+            except ToolError as e:
+                print(json.dumps({"id": msg.get("id"), "error": str(e)}), flush=True)
+                continue
             except Exception as e:
-                out = "error: session_log failed: %s" % e
+                print(json.dumps(
+                    {"id": msg.get("id"), "error": "session_log failed: %s" % e}),
+                    flush=True)
+                continue
             print(json.dumps({"id": msg.get("id"), "result": out}), flush=True)
 
 

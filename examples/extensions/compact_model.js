@@ -165,7 +165,21 @@ async function summarize(params, context) {
       .readFileSync(path, "utf8")
       .split("\n")
       .filter((l) => l.trim());
-    const turns = lines.map((l) => JSON.parse(l));
+    // the host's one bounded torn-tail repair: a trailing unparseable line
+    // is an interrupted final write — drop it and read the rest; a broken
+    // line earlier is a real corruption and fails loudly
+    const turns = [];
+    for (let i = 0; i < lines.length; i++) {
+      try {
+        turns.push(JSON.parse(lines[i]));
+      } catch {
+        if (i === lines.length - 1) {
+          process.stderr.write(`compact_model: dropping torn tail line in ${path}\n`);
+          break;
+        }
+        throw new Error(`${path}:${i + 1}: invalid JSON`);
+      }
+    }
     parts.push(`<conversation>\n${turnsToText(activeChain(turns))}\n</conversation>`);
   }
   const dropped = params.dropped_tool_results || [];
@@ -220,6 +234,19 @@ function dispatch(line) {
   }
   if (frame.type === "initialize") {
     userDir = (frame.params || {}).user_dir || null;
+    // the script alone is inert: without its sibling manifest's "model":
+    // true the host never lets the model_request frame through, so a
+    // copy-the-script-only install must be named, not silent
+    try {
+      require("fs").accessSync(
+        require("path").join(__dirname, "compact_model.yak.json")
+      );
+    } catch {
+      process.stderr.write(
+        "compact_model: compact_model.yak.json is missing beside this script — " +
+          "without its \"model\": true the extension never receives a model round\n"
+      );
+    }
     reply({ id: frame.id, result: { tools: [], commands: [], events: ["compact"] } });
   } else if (frame.type === "event" && frame.name === "compact") {
     onCompact(frame.params || {}, frame.context || {}).then((r) =>

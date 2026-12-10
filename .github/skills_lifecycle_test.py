@@ -252,6 +252,10 @@ class UsageAndLifecycleTests(TempProject):
              "tool_call_id": "c1", "is_error": False},
             context,
         )
+        # reads buffer per turn; the flush rides agent_end (direct call:
+        # handle_event would also schedule the background curator, which
+        # races the temp-dir teardown)
+        self.skills._flush_usage()
         record = self.read_state("global")["skills"]["alpha"]
         self.assertEqual(record["uses"], 1)
         self.assertIsNotNone(record["last_used"])
@@ -269,6 +273,7 @@ class UsageAndLifecycleTests(TempProject):
                 {"tool": "read", "args": {"path": str(target)}, "is_error": False},
                 {"thread": "thread-2", "cwd": str(self.cwd), "turn": 2},
             )
+            self.skills._flush_usage()
             self.skills.record_command_usage({"path": str(target)})
         self.assertEqual(self.read_state("global")["skills"]["alpha"]["uses"], 2)
 
@@ -278,10 +283,12 @@ class UsageAndLifecycleTests(TempProject):
         context = {"thread": "thread-1", "cwd": str(self.cwd), "turn": 1}
         params = {"tool": "read", "args": {"path": str(target)}, "tool_call_id": "c9"}
         self.skills.handle_event("tool_call", params, context)
+        self.skills._flush_usage()
         self.assertEqual(self.read_state("global")["skills"]["alpha"]["uses"], 1)
         self.skills.handle_event(
             "tool_result", dict(params, is_error=False), context
         )
+        self.skills._flush_usage()
         self.assertEqual(self.read_state("global")["skills"]["alpha"]["uses"], 1)
 
     def test_curator_indexes_first_then_archives_only_managed_unpinned_unlocked(self):
