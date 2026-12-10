@@ -45,6 +45,16 @@ cargo test --release benchmark_compaction_cut_search -- --ignored --nocapture --
 
 This measures the cut search only, not a summarizer request. A window that requires the entire history still needs a full scan; gains come from not pricing the dropped prefix when the recent window fits.
 
+### Edit-planning benchmark
+
+Measure planning on a synthetic 40,000-line source file with exact-only, mixed exact/fuzzy and all-fuzzy replacement batches:
+
+```bash
+cargo test --release benchmark_plan_edits_large_file -- --ignored --nocapture --test-threads=1
+```
+
+The benchmark reports minimum and median planning time; file reads, approval, diff rendering and writes are excluded. Use identical fixtures when comparing revisions, and retain the ambiguity and mixed-fuzzy regression tests alongside performance changes.
+
 ### CI and platform coverage
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. Its main matrix runs on Ubuntu, macOS and Windows: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests. A separate Ubuntu job checks the bioinformatics extension with Python 3.10; the matrix uses Python 3.12.
