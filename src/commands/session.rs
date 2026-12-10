@@ -166,8 +166,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
 
     // --approval allow: the unattended answer for approval prompts (a
     // subagent child has no terminal to answer one). Only the ask layer is
-    // answered — the hardcoded refusals in `forbidden_command` still deny,
-    // whatever this flag says
+    // answered — the gate plugins run first and their deny/ask verdicts
+    // hold whatever this flag says
     let unattended_allow = match args.opt(&["approval"]) {
         None => false,
         Some("allow") => true,

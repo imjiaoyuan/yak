@@ -46,7 +46,7 @@ const SPECS: &[OptSpec] = &[
     value_spec!(
         "approval",
         None,
-        "Unattended approval answer: allow (hardcoded refusals still deny)",
+        "Unattended approval answer: allow (installed gates still decide)",
         "MODE"
     ),
     flag_spec!(

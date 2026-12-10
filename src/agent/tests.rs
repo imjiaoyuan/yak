@@ -1100,7 +1100,7 @@ done
 }
 
 /// A model that batches one read (auto-allowed) with one bash `rm` call
-/// (a seeded ask-list hit, so an ask) in round one, then answers "done".
+/// (a gate ask, so a prompt) in round one, then answers "done".
 #[cfg(unix)]
 fn serve_read_then_rm_then_done(listener: std::net::TcpListener) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
