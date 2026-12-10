@@ -59,7 +59,7 @@ All paths below are relative to `src/`.
 | `providers/` | wire adapters, ChatGPT OAuth, catalog, unified `Msg`/`ToolDef`/`ToolCall` |
 | `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
 | `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
-| `agent/` | loop, session, REPL, approval/blacklist, compaction, context, names, settings, system prompt |
+| `agent/` | loop, session, REPL, approval ask UI, compaction, context, names, settings, system prompt |
 | `agent/ext/` | extension discovery, manifests, resident protocol, script tools and event hooks |
 | `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, registry and shared execution helpers |
 | `term/` | line editor, picker, TaskView/rendering, ticker |
@@ -76,9 +76,8 @@ Reuse these handwritten helpers:
 | `core/db.rs`, `jsonfmt.rs` | monotonic ULIDs/turn timestamps, reference-style JSON |
 | `core/fsx.rs` | atomic same-directory replace and 0600 private writes for state, config and transcripts |
 | `core/sync.rs` | the one mutex poisoning policy, `lock`, used across the tree |
-| `core/text.rs`, `core/paths.rs` | character boundaries, truncation, ANSI stripping; `ancestors`/`nearest_dir_up`/`nearest_project_dir` walks shared by discovery |
+| `core/text.rs`, `core/paths.rs` | character boundaries, truncation, ANSI stripping; `ancestors`/`nearest_dir_up` walks shared by discovery
 | `core/render_md/` | streaming/replay Markdown with CJK widths and setext lookahead |
-| `core/bmp.rs`, `core/pngenc.rs` | clipboard BMP-to-PNG encoding |
 | `term/render.rs`, `term/lineedit.rs` | shared TaskView/chrome wrapping, raw-mode editor and pickers |
 | `theme.rs` | ANSI rendering, cursor controls and cached per-stream palettes |
 
@@ -91,13 +90,14 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | `threads/<ulid>.jsonl` | conversation transcript |
 | `threads/thread-names.json` | session display names |
 | `config.json`, `auth.json` | settings and OAuth credentials |
-| `history.jsonl`, `blacklist` | REPL history and command restrictions |
+| `history.jsonl` | REPL history |
+| `extensions/blacklist/blacklist` | command ask-list, owned by the `blacklist` plugin (a legacy root `blacklist` is migrated there; a project `.yak/blacklist` is read in place) |
 | `YAK.md` | global memory, injected by the memory extension |
 | `extensions/` | installed plugins and their owned content |
 | `extensions/model_pin/pins.json` | directory pins, written by the extension and read by core |
 | `tmp/` | pasted images, editor buffers, spilled output, Rust script cache |
 
-Project-local configuration, memory, blacklist and extensions live under `.yak/`; content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `subagent.py`/`team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
+Project-local configuration, memory, the ask-list and extensions live under `.yak/`; content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `subagent.py`/`team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
 
 ## Workflow
 

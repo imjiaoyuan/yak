@@ -18,6 +18,7 @@ Every runnable example in [`examples/extensions/`](../examples/extensions/), one
 | `commands` | resident | Markdown prompt-template commands from project and user directories; frontmatter `system` becomes task-local system text |
 | `export` | resident | `/export` command forwarding the current thread to the core `yak export --thread` implementation |
 | `status` | resident | `/status` command rendering the live session context supplied to `run_command` |
+| `compact` | resident | `/compact [focus]` command; its `{"action": "compact", "focus": ...}` reply asks the host to fold the context now — the fold engine stays core, only the command surface is the extension |
 | `webfetch` | resident | the page fetcher; the one way off the machine; exec-tier. On a deepseek-model session a failed or JS-hollow direct GET retries via DeepSeek's Fetch API (server-rendered Markdown, `markdown: true` forces it; key from `DEEPSEEK_API_KEY` or the deepseek provider in config.json) |
 | `template.py` / `template.rs` / `template.js` | templates | starter templates in the three languages; `template.js` runs as-is under node >= 23.6 (native type stripping), bun and deno work too; `template.rs` is compiled by the host with rustc, content-hash cached |
 | `r_stats/` | script tool, R | base-R numeric summary; `main.yak.json` selects `main.R` and launches `Rscript --vanilla`, no R packages required |
@@ -28,6 +29,8 @@ Every runnable example in [`examples/extensions/`](../examples/extensions/), one
 | `session_log.py` | resident | the `session_log` tool: a bounded read over this conversation's persisted thread file — `list` gives one row per round (positions), `show` replays full rounds from/to — so rounds and tool results the context projection dropped (compaction, output caps) can be recovered instead of lost; reads `context.thread` off the frame, never guesses it |
 | `skills` | resident | SKILL.md discovery as a plugin: the `<available_skills>` system-prompt section, the banner/`/help` skill list and every `/skill:<name>` command — the user namespace (`~/.yak/extensions/skills/`: real dirs are self-owned skills, symlinks are collection installs out of the unscanned `repos/` store, provenance in `registry.json`), `~/.agents/skills`, and project-level (nearest `.yak/skills`/`.agents/skills`/`.llm/skills`/`.yak/extensions/skills`; bounded by the git root) homes, project shadowing user by name; `skill_manage` maintains real-directory skills through guarded reads/writes (`references/` and `templates/` helpers included) and `/curator` indexes, dedupes, archives, installs and uninstalls them — see [automatic learning](usage.md#automatic-learning) |
 | `repeat_guard.py` | resident | a `tool_call` deny gate for stuck loops |
+| `approval/` | resident | the mode gate: config-driven asking with no rule files — per-tool `agent.tools` policies (`deny`/`prompt`/`allow`) and the optional `agent.approval` mode (`off` / `exec` / `write`, applied to the call frame's `tier`), behind `gate: true`; `/approval` prints the effective mode and policies |
+| `blacklist/` | resident | the command gate: hard refusals (sudo, `mkfs*`, `dd`, fork bombs, device writes, whole-filesystem `rm`) and the ask-list (`~/.yak/extensions/blacklist/blacklist` + the nearest project `.yak/blacklist`, `!` re-allows, `#` comments), behind `gate: true`; `/blacklist` prints the rules summary; `approval_granted` spares a matched pattern for the session. Independent of `approval` — both may be installed, and the core merges their verdicts |
 | `collab/` | resident, Python stdlib | project-local independent-window coordination: atomic file claims, window presence and durable messages, delivered through `before_request`; no Git or automatic task execution |
 | `session_search/` | resident, Python | the `session_search` tool over a disposable SQLite FTS5 index of the persisted transcripts (`search`, `read`, `reindex`); active branch by default, thread/turn/role provenance on every hit, transcripts never modified |
 | `vector_search/` | resident, Python | the `vector_search` tool: explicit `add`/`search`/`delete`/`list` over SQLite-stored embeddings with an exact cosine rank, no vector database; `vector_search/config.json` names the OpenAI-compatible embeddings endpoint, key (`${ENV}`) and model, and a collection is pinned to that identity |
@@ -147,7 +150,7 @@ Manifest fields (lines of `#` or `//` comments after the `--- yak-tool:` marker,
 | `arg-mode: argv` | exactly one declared argument (required); its value arrives as plain `argv[1]` instead of stdin JSON |
 | `interpreter: <prog>` | run the file through this program (`${ENV}` expanded); without it the file runs itself |
 | `timeout: <secs>` | per-call timeout; default `extensions.tool_timeout` (120s) |
-| `tier: read\|write\|exec` | trust tier the approval matrix sees; default `exec` |
+| `tier: read\|write\|exec` | trust tier the read-only parallel batch groups by; default `exec` |
 
 Invocation contract:
 
@@ -157,7 +160,7 @@ Invocation contract:
 - exit code `0` → normal result, anything else → error result (the exit code is appended)
 - timeout → the call is interrupted and returned as an error result
 - cwd is the agent's working directory
-- script tools are exec-tier unless the manifest declares otherwise: the approval matrix applies (see below)
+- script tools are exec-tier unless the manifest declares otherwise: a gate plugin sees them like any other call (see below)
 
 ### Rust script tools
 
@@ -245,7 +248,7 @@ The reply's `result` should be a string; a list lays out as **segments** — str
 
 The host unwraps the envelope's `result` once. A string result prints as text, line breaks and Unicode intact; any other value prints as its pretty JSON form unless it selects the task behavior below.
 
-`args` is everything after the command name, as one string. `context` carries the live session's thread id, cwd, model, usage, context estimate, tool count and mounted plugin rows; extensions that do not need it may ignore it. The reply prints dim in the session. A command whose answer is *work for the model* replies with a task instead of text — `{"result": {"task": "…", "system": "…"}}` — and the session submits that string as one agent task (the `/skill:<name>` shape: the `skills` example reads the SKILL.md off disk and hands back a `<skill name dir>` prompt). The optional `system` is appended only for this task and is restored afterwards. `task` wins over a printed `result` when both ride the reply.
+`args` is everything after the command name, as one string. `context` carries the live session's thread id, cwd, model, usage, context estimate, tool count and mounted plugin rows; extensions that do not need it may ignore it. The reply prints dim in the session. A command whose answer is *work for the model* replies with a task instead of text — `{"result": {"task": "…", "system": "…"}}` — and the session submits that string as one agent task (the `/skill:<name>` shape: the `skills` example reads the SKILL.md off disk and hands back a `<skill name dir>` prompt). The optional `system` is appended only for this task and is restored afterwards. A command may also ask the host to act — `{"result": {"action": "compact", "focus": "…"}}` folds the context now (the `compact` example's shape; the optional `focus` steers the summarizer); an `action` wins over `task` and a printed `result`.
 
 **`event`**: see the table below. Only `before_request`, `tool_call`, `tool_result`, `compact` and `session_before_tree` replies are interpreted, and only those five wait for one (deadline 5s). Every other event is fire-and-forget: the host delivers it and moves on, so a subscriber answers `null` (or nothing at all) and a slow/no answer costs the session nothing.
 
@@ -302,10 +305,11 @@ Every event frame also carries a top-level `context` with the same shape as `cal
 | `turn_start` | each agent loop turn | `{turn}` |
 | `before_request` | before context pressure checks and a new model input; overflow retries reuse collected context | `{turn}`: reply `null`, `{}`, or `{"context": "..."}`; see request context below |
 | `turn_end` | each completed model call | `{turn, usage: [in, out, cached] or null}` |
-| `tool_call` | **before** each tool runs: see gate semantics | `{tool, args}` |
+| `tool_call` | **before** each tool runs: see gate semantics | `{tool, tier, args}`: `tier` is `read`, `write` or `exec` — the call's approval tier, so a mode gate (the `approval` example's `agent.approval`) can ask by tier without inspecting arguments |
 | `tool_result` | after each tool call (once), before it enters the transcript | `{tool, args, tool_call_id, summary, is_error, error, content}`: reply `{"content": ..}` to replace it, see below |
 | `compact` | a compaction is due — the pre-request check, an overflow refusal, a silent overflow, or the manual `/compact` — before the built-in summarizer runs | `{reason: "trigger"\|"overflow"\|"stalled"\|"manual", trigger_tokens, keep_recent_tokens, instructions?, dropped_tool_results}`: `instructions` rides only a manual `/compact [text]`; `dropped_tool_results` lets an extension recover state after resume; reply `{"decision": "compact", "summary": .., "keep_recent_tokens": n}` to replace it, see below |
-| `approval` | an approval prompt is about to surface, before it blocks | `{cwd, tool, preview, pattern, focused?}`: `pattern` is the matched ask-list line for a bash ask, else null — the desktop-notification seam (see `notify.py`); fire-and-forget. Auto-allowed calls (read-tier, allow policies, `tool_call` pre-allow without a blacklist hit) never fire it |
+| `approval` | an approval prompt is about to surface, before it blocks | `{cwd, tool, preview, pattern, focused?}`: `pattern` is the matched ask-list line for a bash ask, else null — the desktop-notification seam (see `notify.py`); fire-and-forget. Auto-allowed calls (read-tier, allow policies, a gate's `allow`) never fire it |
+| `approval_granted` | the user answered "always" at an approval prompt | `{tool, pattern}`: `pattern` is the matched rule the gate reported with its `ask`, else null — null means the whole tool is spared. The pattern spare belongs to the `blacklist` gate: it keeps the pattern in memory for the session (nothing is persisted) so the spared pattern runs free until the process exits. The `approval` mode gate does not subscribe — the mode is the policy, so a whole-tool spare changes nothing there |
 | `agent_end` | task finished or interrupted | `{cwd, final_text, interrupted, focused?}`: `cwd` (on both events, and on `agent_start`) is the session's working directory — with more than one yak running it is what tells the notifications apart. `focused` (on both events) is present only when the terminal reports focus (`ESC[I`/`ESC[O`, the focus-report mode held while yak reads input): true means the window is focused, so the user is already looking and a notification is noise — `notify.py` stays quiet then (its `NOTIFY_WHEN = "always"` opts out); absent means focus is unknown, and a gate must not guess |
 | `session_before_tree` | `/tree` picked a turn, before the session moves to it | `{thread, kept_turns, dropped_turns, dropped_ids}`: the ids leaving the active branch (the active chain minus the chain the jump lands on; the turns stay in the file as a sibling branch — nothing is deleted) — restore the workspace here (see the checkpoint example); a hook error or timeout aborts the jump before the transcript moves |
 
@@ -321,16 +325,19 @@ Unlike observational and tool-result hooks, a timeout, crash, invalid reply or e
 
 ### The `tool_call` gate
 
-A `tool_call` reply may do nothing, deny, rewrite, or pre-allow:
+A `tool_call` reply may do nothing, deny, ask, rewrite, or pre-allow:
 
 | Reply `result` | Effect |
 |---|---|
-| `null` / no reply | no opinion; the built-in approval matrix decides |
+| `null` / no reply | no opinion; a later subscriber decides, and with no verdict the call runs |
 | `{"decision": "deny", "reason": ".."}` | the call does not run; the model receives the reason as an error result |
+| `{"decision": "ask", "reason": "..", "pattern": ".."}` | the approval prompt surfaces with your reason; `pattern` (optional) names the matched rule — it is shown in the prompt, and when the user answers "always" the host reports it back as an [`approval_granted`](#events) event so the gate can spare it for the session |
 | `{"args": {..}}` | the call runs with your rewritten arguments |
 | `{"decision": "allow"}` | skips the approval prompt for this one call |
 
-Multiple subscribed extensions fire in order; the first deny wins, and argument rewrites compose (last write wins). The gate runs **before** the approval matrix: denials never prompt.
+Multiple subscribed extensions fire in order and their verdicts merge: **any deny wins, else any ask prompts, else the call runs**, and argument rewrites compose (last write wins). Gates are independent layers — every installed gate hears every call and each one's verdict counts in the merge.
+
+An extension whose `initialize` reply carries `"gate": true` is an **approval gate**: it is authoritative and fail-closed. Authoritative means its verdict always counts in the merge — its `deny` refuses even when a plain subscriber allowed, its `ask` prompts even then, and it survives later subscribers; a gate's `allow` lets the other gates decide rather than overriding them. Fail-closed means the gate's timeout, crash or malformed reply is a deny (the model reads `approval gate '<name>' unavailable: ..`), never a silent pass. Plain (non-gate) subscribers keep the observational semantics above: a deny wins, an `ask` is remembered until the walk ends, and a missing or broken reply costs nothing. No subscriber at all runs the call — the pass-everything default. The shipped gate examples are independent layers you can mix: [`approval`](../examples/extensions/approval) asks by config-driven mode and per-tool policy, [`blacklist`](../examples/extensions/blacklist) refuses the never-allowed and asks on ask-list patterns; installing both merges deny over ask over allow per call.
 
 ### Replacing a tool result
 
@@ -365,13 +372,15 @@ A reply carrying `decision: "compact"` and a non-empty `summary` replaces the wh
 
 ## Approval, tiers and policies
 
-Every extension tool is **exec-tier** by default and runs free like `bash`. A tool may declare a lower tier (`# tier: write` in a script manifest, or `"tier": "read"` on a tool in the `initialize` reply) which groups it into the read-only parallel batch. There is no ask mode: a call runs unless a per-tool policy says otherwise, the hardcoded core refuses it, or the blacklist asks. A command in the hardcoded core (privilege escalation, filesystem or machine destruction, a fork bomb, a write into a device node) or one you added to `~/.yak/blacklist` or `.yak/blacklist` is refused or asks; the blacklist is matched against the `bash` tool's command line only: an extension tool is whatever its script does, so gate it with `tool_call` if it can do damage. The blacklist file only *adds* refusals; the core cannot be edited away. Explicit per-tool policies in config.json win over everything, in either direction:
+Approval is a plugin surface: the core never gates a call itself — with no gate extension installed, every call runs. The shipped gate examples are independent layers: [`approval`](../examples/extensions/approval) is the mode gate, stateless and config-driven — per-tool policies and the `agent.approval` mode (`off`/`exec`/`write`) applied to the frame's `tier`, `/approval` prints the effective settings. [`blacklist`](../examples/extensions/blacklist) is the command gate: hard refusals (privilege escalation, filesystem or machine destruction, a fork bomb, a write into a device node, an `rm` whose target word is the whole filesystem — refused, never promptable) and the ask-list. Its rules files live beside it: `~/.yak/extensions/blacklist/blacklist` (seeded with `rm` and `git push --force*` on first start; a legacy `~/.yak/blacklist` is migrated there once, original kept as `blacklist.migrated`) plus the nearest project `.yak/blacklist`, read in place, project lines winning by last match. Word patterns hit a command position anywhere in the line, segment patterns match the whole segment, globs (`*`, `?`, `[...]`) work within a word, `!` re-allows, `#` comments. A hit is an `ask` with the matched pattern in the reply, so the prompt highlights it and an "always" answer returns it via `approval_granted` — the gate spares the pattern for the session, in memory only. `/blacklist` prints the active rules. Both gates may be installed at once; the core merges their verdicts (deny over ask over allow).
+
+Every extension tool is **exec-tier** by default and runs free like `bash`. A tool may declare a lower tier (`# tier: write` in a script manifest, or `"tier": "read"` on a tool in the `initialize` reply) which groups it into the read-only parallel batch. Per-tool policies in config.json are read by the gate plugin:
 
 ```json
 {"agent": {"tools": {"deploy": "allow", "git_push": "deny"}}}
 ```
 
-`--tools name1,name2` selects a subset of the mounted registry at startup. For project-specific guardrails regardless of mode, write a `tool_call` gate.
+`deny` refuses and `prompt` asks; `allow` answers allow, which in the merge means fall through to the other gates — the `blacklist` gate still asks on a pattern, which is its point. `--tools name1,name2` selects a subset of the mounted registry at startup. For project-specific guardrails regardless of mode, write your own `tool_call` gate with `"gate": true`.
 
 ## Timeouts and limits
 
@@ -392,7 +401,7 @@ Every extension tool is **exec-tier** by default and runs free like `bash`. A to
 
 ## Mounting MCP servers: the `mcp_bridge.py` example
 
-The MCP support lives here rather than in the binary: `examples/extensions/mcp_bridge.py` is a resident extension that starts every server in a `config.json` beside its directory entry and mounts each of their tools as `<server>__<tool>`, exec-tier, so the approval matrix applies as usual. Entries pick their transport (`command` (stdio, `args`/`env`) or `url` (streamable HTTP, `headers`)) and `${VAR}` in any string value expands from the environment, so a token never has to sit in the file:
+The MCP support lives here rather than in the binary: `examples/extensions/mcp_bridge.py` is a resident extension that starts every server in a `config.json` beside its directory entry and mounts each of their tools as `<server>__<tool>`, exec-tier, so the approval gate sees them as usual. Entries pick their transport (`command` (stdio, `args`/`env`) or `url` (streamable HTTP, `headers`)) and `${VAR}` in any string value expands from the environment, so a token never has to sit in the file:
 
 ```json
 {
