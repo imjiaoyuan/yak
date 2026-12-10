@@ -7,6 +7,8 @@
 //! or overlapping edits fail with error texts a model can
 //! self-correct.
 
+use std::borrow::Cow;
+
 use super::*;
 
 pub(super) struct EditTool;
@@ -68,7 +70,7 @@ impl Tool for EditTool {
             .iter()
             .map(|s| (s.start, s.end, s.new_text.as_str()))
             .collect();
-        Some(change_hunks(&plan.match_base, &spans, 2, DIFF_MAX_LINES))
+        Some(change_hunks(plan.match_base(), &spans, 2, DIFF_MAX_LINES))
     }
     fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(ToolProgress)) -> ToolOutput {
         let path = resolve_path(cwd, args["path"].as_str().unwrap_or(""));
@@ -88,7 +90,7 @@ impl Tool for EditTool {
             Ok(m) => m,
             Err(e) => return ToolOutput::err(e),
         };
-        if merged == plan.normalized {
+        if merged == plan.normalized.as_ref() {
             return ToolOutput::err(no_change_error(&path, plan.spans.len()));
         }
         // write the file back the way it reads: its own dominant line ending
@@ -116,7 +118,7 @@ pub(super) struct LocatedEdit {
 }
 
 /// Everything `execute` and `diff` need to apply a batch of edits. Built by
-/// [`plan_edits`]; `spans` index into `match_base`.
+/// [`plan_edits`]; `spans` index into [`EditPlan::match_base`].
 pub(super) struct EditPlan<'a> {
     /// whether the raw file began with a BOM (re-attached on write)
     bom: &'a str,
@@ -124,14 +126,21 @@ pub(super) struct EditPlan<'a> {
     ending: &'static str,
     /// LF-normalized original (BOM stripped): the no-change baseline and the
     /// untouched-line source for a fuzzy write-back
-    normalized: String,
-    /// the text the spans index into: `normalized`, or its fuzzy-normalized
-    /// form when any edit needed the fallback
-    match_base: String,
+    normalized: Cow<'a, str>,
+    /// the fuzzy-normalized form when any edit needed the fallback; `None`
+    /// means the spans index `normalized` directly
+    fuzzy_base: Option<String>,
     /// located edits, sorted by position
     spans: Vec<LocatedEdit>,
-    /// whether any edit matched only after normalization
-    used_fuzzy: bool,
+}
+
+impl EditPlan<'_> {
+    /// the text the spans index into
+    fn match_base(&self) -> &str {
+        self.fuzzy_base
+            .as_deref()
+            .unwrap_or(self.normalized.as_ref())
+    }
 }
 
 /// Extract the edit pairs from prepared arguments. `None` when `edits` is
@@ -204,7 +213,7 @@ pub(super) fn plan_edits<'a>(
     let normalized = normalize_to_lf(content);
     // each oldText/newText is normalized to LF too: a model quoting a CRLF
     // file back still matches
-    let normalized_edits: Vec<(String, String)> = edits
+    let normalized_edits: Vec<(Cow<'_, str>, Cow<'_, str>)> = edits
         .iter()
         .enumerate()
         .map(|(i, (old, new))| {
@@ -215,51 +224,64 @@ pub(super) fn plan_edits<'a>(
             Ok((old, normalize_to_lf(new)))
         })
         .collect::<Result<_, _>>()?;
+    let edit_count = normalized_edits.len();
 
-    // first pass: does any edit need the fuzzy fallback? Then ALL matches run
-    // in fuzzy-normalized space and only touched lines are
-    // written back normalized.
+    // normalize each needle once: the fallback search and the ambiguity check
+    // both need the same string
+    let fuzzy_olds: Vec<String> = normalized_edits
+        .iter()
+        .map(|(old, _)| normalize_for_fuzzy_match(old).into_owned())
+        .collect();
+
+    // always needed: ambiguity is judged in fuzzy space even for exact hits
     let fuzzy_base = normalize_for_fuzzy_match(&normalized);
-    let used_fuzzy = normalized_edits.iter().any(|(old, _)| {
-        fuzzy_find(&normalized, old, &fuzzy_base).is_some_and(|(_, _, fuzzy)| fuzzy)
-    });
-    let match_base = if used_fuzzy {
-        fuzzy_base.clone()
-    } else {
-        normalized.clone()
-    };
 
-    // second pass: locate everything in the match space
+    // First pass: stop at the first edit that only matches fuzzily. When
+    // nothing stops it, every exact hit is cached so the all-exact batch never
+    // searches twice; a fuzzy batch runs the second pass below.
+    let mut exact_hits: Vec<Option<(usize, usize)>> = Vec::with_capacity(normalized_edits.len());
+    let mut used_fuzzy = false;
+    for (i, (old, _)) in normalized_edits.iter().enumerate() {
+        match normalized.find(old.as_ref()) {
+            Some(start) => exact_hits.push(Some((start, old.len()))),
+            None => {
+                exact_hits.push(None);
+                if fuzzy_base.find(fuzzy_olds[i].as_str()).is_some() {
+                    used_fuzzy = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // second pass: exact batches reuse the cached hits; a fuzzy batch locates
+    // every edit in fuzzy space with raw-old-first precedence, because an LF
+    // offset may shift under trimming/char folding.
     let mut spans: Vec<LocatedEdit> = Vec::with_capacity(normalized_edits.len());
-    for (i, (old, new)) in normalized_edits.iter().enumerate() {
-        let Some((start, len, _)) = fuzzy_find(&match_base, old, &fuzzy_base) else {
-            let hint = nearest_region_hint(&normalized, old);
-            return Err(not_found_error(
-                path,
-                i,
-                normalized_edits.len(),
-                hint.as_deref(),
-            ));
+    for (i, (old, new)) in normalized_edits.into_iter().enumerate() {
+        let fuzzy_old = fuzzy_olds[i].as_str();
+        let hit = if used_fuzzy {
+            find_fuzzy(&fuzzy_base, old.as_ref(), fuzzy_old)
+        } else {
+            exact_hits[i]
+        };
+        let Some((start, len)) = hit else {
+            let hint = nearest_region_hint(&normalized, old.as_ref());
+            return Err(not_found_error(path, i, edit_count, hint.as_deref()));
         };
         // ambiguity is judged in fuzzy space : two
         // occurrences differing only in trailing whitespace are already two
         // regions the model cannot tell apart
-        let occurrences = count_occurrences(&fuzzy_base, &normalize_for_fuzzy_match(old));
+        let occurrences = count_occurrences(&fuzzy_base, fuzzy_old);
         if occurrences > 1 {
-            let lines = occurrence_lines(&fuzzy_base, &normalize_for_fuzzy_match(old));
-            return Err(duplicate_error(
-                path,
-                i,
-                normalized_edits.len(),
-                occurrences,
-                &lines,
-            ));
+            let lines = occurrence_lines(&fuzzy_base, fuzzy_old);
+            return Err(duplicate_error(path, i, edit_count, occurrences, &lines));
         }
         spans.push(LocatedEdit {
             edit_index: i,
             start,
             end: start + len,
-            new_text: new.clone(),
+            new_text: new.into_owned(),
         });
     }
     spans.sort_by_key(|s| s.start);
@@ -275,13 +297,13 @@ pub(super) fn plan_edits<'a>(
             ));
         }
     }
+    let fuzzy_base = used_fuzzy.then(|| fuzzy_base.into_owned());
     Ok(EditPlan {
         bom,
         ending,
         normalized,
-        match_base,
+        fuzzy_base,
         spans,
-        used_fuzzy,
     })
 }
 
@@ -289,27 +311,24 @@ pub(super) fn plan_edits<'a>(
 /// text; a fuzzy batch overlays its touched lines onto the original so
 /// unchanged lines keep their bytes.
 pub(super) fn apply_edits(plan: &EditPlan<'_>) -> Result<String, String> {
-    if !plan.used_fuzzy {
-        let mut out = plan.match_base.clone();
+    if plan.fuzzy_base.is_none() {
+        let mut out = plan.normalized.to_string();
         for s in plan.spans.iter().rev() {
             out.replace_range(s.start..s.end, &s.new_text);
         }
         Ok(out)
     } else {
-        preserve_unchanged_lines(&plan.normalized, &plan.match_base, &plan.spans)
+        preserve_unchanged_lines(&plan.normalized, plan.match_base(), &plan.spans)
     }
 }
 
-/// Exact match first, then both sides fuzzy-normalized.
-/// Returns `(start, len, fuzzy)`; `len` is always the matched needle's own
-/// length in the space the caller searches.
-fn fuzzy_find(content: &str, old: &str, fuzzy_content: &str) -> Option<(usize, usize, bool)> {
-    if let Some(i) = content.find(old) {
-        return Some((i, old.len(), false));
+/// Locate an exact hit in the fuzzy base: its original spelling first (it may
+/// still be present), else the precomputed fuzzy form.
+fn find_fuzzy(base: &str, old: &str, fuzzy_old: &str) -> Option<(usize, usize)> {
+    if let Some(start) = base.find(old) {
+        return Some((start, old.len()));
     }
-    let fuzzy_old = normalize_for_fuzzy_match(old);
-    let i = fuzzy_content.find(fuzzy_old.as_str())?;
-    Some((i, fuzzy_old.len(), true))
+    base.find(fuzzy_old).map(|start| (start, fuzzy_old.len()))
 }
 
 /// Both sides normalized, non-overlapping count.
@@ -472,7 +491,16 @@ fn dice(a: &[u64], b: &[u64]) -> f64 {
 /// offset — and leaves rarer compatibility chars (ligatures, circled digits)
 /// exact-only: the fallback only fires when the exact match failed, so an
 /// uncovered case behaves as it did before, with a clear error.
-fn normalize_for_fuzzy_match(text: &str) -> String {
+fn normalize_for_fuzzy_match(text: &str) -> Cow<'_, str> {
+    // ASCII without trailing whitespace is already in fuzzy space. Borrowing
+    // it still lets the caller perform the full ambiguity check.
+    if text.is_ascii()
+        && text
+            .split('\n')
+            .all(|line| line.trim_end().len() == line.len())
+    {
+        return Cow::Borrowed(text);
+    }
     let mapped: String = text
         .chars()
         .map(|c| match c {
@@ -488,19 +516,21 @@ fn normalize_for_fuzzy_match(text: &str) -> String {
         .collect();
     // split/join, not lines(): a trailing newline must survive so offsets
     // stay comparable with the original
-    mapped
-        .split('\n')
-        .map(|l| l.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
+    Cow::Owned(
+        mapped
+            .split('\n')
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// `\r\n`/`\r` → `\n` .
-fn normalize_to_lf(text: &str) -> String {
+fn normalize_to_lf(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 /// CRLF wins when the first CRLF precedes the first
@@ -808,4 +838,34 @@ pub(crate) fn change_hunks(
         out.push("  · more lines not shown".to_string());
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_ascii_fuzzy_text_matches_line_trimming_for_every_ascii_character() {
+        for byte in 0..=127u8 {
+            let ch = char::from(byte);
+            for text in [
+                format!("a{ch}b\n"),
+                format!("a{ch}\n{ch}"),
+                format!("{ch}\n\n"),
+            ] {
+                let expected = text
+                    .split('\n')
+                    .map(str::trim_end)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let actual = normalize_for_fuzzy_match(&text);
+                assert_eq!(actual, expected, "input={text:?}");
+                assert_eq!(
+                    matches!(actual, Cow::Borrowed(_)),
+                    expected == text,
+                    "input={text:?}"
+                );
+            }
+        }
+    }
 }
