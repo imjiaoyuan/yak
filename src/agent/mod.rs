@@ -1128,7 +1128,7 @@ struct CallSinks<'a> {
 }
 
 /// Execute one assistant message's tool calls: gate them first (extension
-/// `tool_call` hooks, the approval matrix, ToolStart chrome), run them — a batch
+/// `tool_call` gates, the approval ask UI, ToolStart chrome), run them — a batch
 /// of read-only calls concurrently, anything else strictly serially — then
 /// finish them in call order so history and tool results stay deterministic. A
 /// batched turn therefore emits its `$` action lines before the results; the
@@ -1470,7 +1470,7 @@ fn call_ctx<'a, 'b>(
 }
 
 /// Gate one call before execution: fire the extension `tool_call` hook (it
-/// may deny or rewrite the arguments), run the approval matrix, and emit the
+/// may deny or rewrite the arguments), run the approval ask UI, and emit the
 /// ToolStart chrome. `Err` carries the denial/validation text that becomes
 /// an error tool result. Shared by the serial path and the read-only parallel
 /// batch so both gate identically.
