@@ -366,7 +366,9 @@ class SkillManageTests(TempProject):
                 "import sys, time\n"
                 "sys.path.insert(0, %r)\n" % str(ROOT / "examples" / "extensions")
                 + "from _learning import storage\n"
-                "with storage.locked(%r):\n" % str(target)
+                # writes and the curator lock the skill directory, so a
+                # foreign holder of that directory is what blocks a write
+                "with storage.locked(%r):\n" % str(target.parent)
                 + "    time.sleep(5)\n",
             ],
         )
