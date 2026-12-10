@@ -172,6 +172,114 @@ fn a_stalled_compaction_is_reported_once() {
     assert_eq!(stalled(&updates), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_capped_keep_window_still_notifies_the_compaction_extension() {
+    let hooks = crate::agent::ext::tests::compact_stub_host("preserved verdict");
+    let cfg = compact::CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 10_000,
+    };
+    let mut history = vec![Msg::user("old task"), Msg::user("x".repeat(2_400))];
+    assert!(compact::find_cut(&history, cfg.keep_recent_tokens).is_none());
+    let mut after = AfterTurn {
+        usage_marker: None,
+        cache_stable: Some(2),
+    };
+    let mut skip_round = false;
+    compact_now(
+        &mock_model(0),
+        &mut history,
+        &cfg,
+        1_000,
+        &mut after,
+        &mut |_| {},
+        &mut CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip_round,
+            reason: "trigger",
+            focus: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        skip_round,
+        "the extension replaced compaction without a model request"
+    );
+    assert!(matches!(&history[0], Msg::Summary { text } if text == "preserved verdict"));
+    assert_eq!(history.len(), 2);
+    assert!(after.usage_marker.is_none());
+    assert!(after.cache_stable.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_preservation_observes_the_actual_builtin_cut() {
+    use std::io::Write as _;
+    let dir = crate::core::testutil::scratch_dir("compact-cut");
+    let log = dir.join("events.jsonl");
+    let hooks = crate::agent::ext::tests::compact_reply_stub_host(
+        &json!({"preserved": [{"label": "task state", "content": "keep this state"}]}),
+        &log,
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        read_request(&mut c);
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"model summary\"}}]}\n\ndata: [DONE]\n\n";
+        c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+    });
+    let cfg = compact::CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 10_000,
+    };
+    let mut history = vec![
+        Msg::user("old task"),
+        Msg::assistant("old response"),
+        Msg::tool_result("old-call", "read", "recoverable state"),
+        Msg::user("x".repeat(2_400)),
+    ];
+    let mut after = AfterTurn {
+        usage_marker: None,
+        cache_stable: None,
+    };
+    let mut skip = false;
+    compact_now(
+        &mock_model(port),
+        &mut history,
+        &cfg,
+        1_000,
+        &mut after,
+        &mut |_| {},
+        &mut CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip,
+            reason: "trigger",
+            focus: None,
+        },
+    )
+    .unwrap();
+    server.join().unwrap();
+    let frame: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&log).unwrap().trim()).unwrap();
+    assert_eq!(frame["params"]["keep_recent_tokens"], 500);
+    assert_eq!(
+        frame["params"]["dropped_tool_results"],
+        json!([{
+            "call_id": "old-call", "tool": "read", "content": "recoverable state"
+        }])
+    );
+    assert!(
+        matches!(&history[0], Msg::Summary { text } if text.contains("model summary") && text.contains("keep this state"))
+    );
+    assert_eq!(history.len(), 2);
+    assert!(
+        !skip,
+        "preservation does not replace the built-in summarizer"
+    );
+}
+
 /// The empty extension host every inline-server test runs under; shared as
 /// one leaked instance since `AgentOptions` borrows it.
 fn empty_extensions() -> &'static crate::agent::ext::Extensions {

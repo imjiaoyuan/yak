@@ -957,54 +957,52 @@ fn compact_now(
     // an extension that answers the `compact` event with a
     // `{"decision":"compact","summary":..}` reply replaces the built-in
     // summarizer entirely; the whole path is fail-open, so a dead or silent
-    // extension falls back to the model call below. The replaced cut uses the
-    // configured keep-recent as-is: `effective_keep_recent`'s cap only
-    // protects the built-in budget math, not a policy an extension chose.
+    // extension falls back to the model call below. The event describes the
+    // built-in cut; a replacement may explicitly choose a different window.
     let hooks = ch.hooks;
+    let keep = cfg.effective_keep_recent(trigger);
+    let cut = compact::find_cut(history, keep);
     let mut preserved = Vec::new();
-    if hooks.subscribes("compact") {
-        let keep = cfg.keep_recent_tokens;
-        if let Some(cut) = compact::find_cut(history, keep) {
-            let dropped_tool_results: Vec<_> = history[..cut]
-                .iter()
-                .filter_map(|message| match message {
-                    Msg::ToolResult {
-                        call_id,
-                        name,
-                        content,
-                        ..
-                    } => Some(json!({
-                        "call_id": call_id,
-                        "tool": name,
-                        "content": content,
-                    })),
-                    _ => None,
-                })
-                .collect();
-            let mut params = json!({
-                "reason": ch.reason,
-                "trigger_tokens": trigger,
-                "keep_recent_tokens": keep,
-                "dropped_tool_results": dropped_tool_results,
-            });
-            if let Some(instructions) = ch.focus {
-                params["instructions"] = json!(instructions);
-            }
-            let (replacement, additions) = hooks.compact_reply(&params);
-            preserved = additions;
-            if let Some((summary, ext_keep)) = replacement {
-                let cut = ext_keep
-                    .and_then(|k| compact::find_cut(history, u64::from(k)))
-                    .unwrap_or(cut);
-                let summary = compact::append_preserved(summary, &preserved);
-                apply_replacement(history, cut, summary, after, on_update, ch.skip_round);
-                return Ok(());
-            }
+    if hooks.subscribes("compact")
+        && let Some(cut) = cut
+    {
+        let dropped_tool_results: Vec<_> = history[..cut]
+            .iter()
+            .filter_map(|message| match message {
+                Msg::ToolResult {
+                    call_id,
+                    name,
+                    content,
+                    ..
+                } => Some(json!({
+                    "call_id": call_id,
+                    "tool": name,
+                    "content": content,
+                })),
+                _ => None,
+            })
+            .collect();
+        let mut params = json!({
+            "reason": ch.reason,
+            "trigger_tokens": trigger,
+            "keep_recent_tokens": keep,
+            "dropped_tool_results": dropped_tool_results,
+        });
+        if let Some(instructions) = ch.focus {
+            params["instructions"] = json!(instructions);
         }
-        // no cut or no replacement: fall through to the built-in path, which
-        // re-derives the cut and reports its own stall reason
+        let (replacement, additions) = hooks.compact_reply(&params);
+        preserved = additions;
+        if let Some((summary, ext_keep)) = replacement {
+            let cut = ext_keep
+                .and_then(|k| compact::find_cut(history, u64::from(k)))
+                .unwrap_or(cut);
+            let summary = compact::append_preserved(summary, &preserved);
+            apply_replacement(history, cut, summary, after, on_update, ch.skip_round);
+            return Ok(());
+        }
     }
-    let Some(cut) = compact::find_cut(history, cfg.effective_keep_recent(trigger)) else {
+    let Some(cut) = cut else {
         return Err("no turn boundary can be dropped without orphaning a tool result".to_string());
     };
     let summary = compact::summarize(model, &history[..cut], ch.focus)?;

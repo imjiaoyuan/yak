@@ -812,6 +812,70 @@ fn host_of(exts: Vec<Arc<Ext>>) -> Extensions {
     }
 }
 
+/// A one-extension host whose resident answers `compact` with `reply`
+/// verbatim (`decision`, `summary`, `keep_recent_tokens`, `preserved` as
+/// given) and appends every full compact request frame to `log`, one JSON
+/// line each. The reply rides a side file, so any JSON string is safe.
+#[cfg(unix)]
+pub(crate) fn compact_reply_stub_host(reply: &Value, log: &Path) -> Extensions {
+    let reply_file = log.with_extension("reply.json");
+    std::fs::write(
+        &reply_file,
+        crate::jsonfmt::dumps_indent(reply, 0).replace('\n', ""),
+    )
+    .unwrap();
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["compact"]}}}}\n' "$id" ;;
+    *compact*) printf '%s\n' "$line" >> "{}"; printf '{{"id":%s,"result":' "$id"; cat "{}"; printf '}}\n' ;;
+    *) printf '{{"id":%s,"result":null}}\n' "$id" ;;
+  esac
+done
+"#,
+        log.display(),
+        reply_file.display()
+    );
+    Extensions {
+        model: empty_model_cell(),
+        context: test_host_context(),
+        exts: vec![connect_stub(&write_stub_extension("compact-reply", &body))],
+        script_tools: Vec::new(),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_custom_compact_reply_round_trips_and_logs_the_request() {
+    let log = crate::core::testutil::scratch_dir("ext-compact-log").join("compact.jsonl");
+    let host = compact_reply_stub_host(
+        &json!({
+            "decision": "compact",
+            "summary": "folded",
+            "keep_recent_tokens": 1234,
+            "preserved": ["keep me"]
+        }),
+        &log,
+    );
+    let params = json!({
+        "reason": "trigger",
+        "trigger_tokens": 64000,
+        "keep_recent_tokens": 20000,
+        "dropped_tool_results": [{"call_id": "c1", "tool": "bash", "content": "out"}]
+    });
+    let (replacement, preserved) = host.compact_reply(&params);
+    assert_eq!(replacement, Some(("folded".to_string(), Some(1234))));
+    assert_eq!(preserved, vec!["keep me".to_string()]);
+    let logged: Value =
+        serde_json::from_str(std::fs::read_to_string(&log).unwrap().trim()).unwrap();
+    assert_eq!(logged["params"]["reason"], "trigger");
+    assert_eq!(logged["params"]["keep_recent_tokens"], 20000);
+    assert_eq!(logged["params"]["dropped_tool_results"][0]["call_id"], "c1");
+    std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+}
+
 #[test]
 #[cfg(unix)]
 fn a_gate_without_a_verdict_fails_closed() {
