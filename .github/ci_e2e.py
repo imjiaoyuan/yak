@@ -498,10 +498,10 @@ def probe_examples(ex_dir, env):
     for name in sorted(os.listdir(ex_dir)):
         path = os.path.join(ex_dir, name)
         if os.path.isdir(path):
-            # plugin-home layout: the entry point is <plugin>/main.py; data
-            # directories without one (approval, r_stats) carry no protocol.
+            # Plugin-home entries are <plugin>/main.py; data directories
+            # without an entry carry no protocol.
             path = os.path.join(path, "main.py")
-            name = os.path.join(name, "main.py")
+            name = f"{name}/main.py"
             if not os.path.isfile(path):
                 continue
             if name == "bioinformatics/main.py":
