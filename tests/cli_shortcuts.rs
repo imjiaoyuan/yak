@@ -13,8 +13,24 @@ mod core {
     pub(crate) use super::{db, sync};
 }
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+fn scratch_home(tag: &str) -> PathBuf {
+    let home = testutil::scratch_dir(tag).canonicalize().unwrap();
+    // Windows canonicalize adds a verbatim prefix that current_dir omits.
+    #[cfg(windows)]
+    {
+        let path = home.to_str().expect("scratch directory is Unicode");
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(local) = path.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+    }
+    home
+}
 
 fn run(home: &Path, args: &[&str]) -> (String, String, i32) {
     let out = Command::new(env!("CARGO_BIN_EXE_yak"))
@@ -44,9 +60,7 @@ fn seed(home: &Path, id: &str, cwd: &Path, ts: &str) {
 
 #[test]
 fn list_aliases_forward_scope_and_limit_flags() {
-    let home = testutil::scratch_dir("cli-list-aliases")
-        .canonicalize()
-        .unwrap();
+    let home = scratch_home("cli-list-aliases");
     seed(
         &home,
         "01m99k00000000000000000000",
@@ -83,9 +97,7 @@ fn list_aliases_forward_scope_and_limit_flags() {
 
 #[test]
 fn session_aliases_restore_the_stored_model_in_agent_and_rpc() {
-    let home = testutil::scratch_dir("cli-session-aliases")
-        .canonicalize()
-        .unwrap();
+    let home = scratch_home("cli-session-aliases");
     let id = "01m99k00000000000000000000";
     seed(&home, id, &home, "2026-10-20T10:00:00+00:00");
     for rpc in [false, true] {
@@ -112,7 +124,7 @@ fn session_aliases_restore_the_stored_model_in_agent_and_rpc() {
 
 #[test]
 fn session_and_system_prompt_shorts_require_their_own_values() {
-    let home = testutil::scratch_dir("cli-short-values");
+    let home = scratch_home("cli-short-values");
     for option in ["-S", "-s", "--sess"] {
         let (_, err, code) = run(&home, &[option]);
         assert_eq!(code, 2, "{err}");
