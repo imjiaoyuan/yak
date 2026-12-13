@@ -128,13 +128,18 @@ Every conversation is saved, so you can always come back to it:
 ```bash
 yak -c "and in python?"                    # continue the newest session here
 yak -r                                     # browse and resume past sessions
+yak -S 01ABC...                            # resume that one and keep talking
+yak --sess 01ABC...                        # the same, spelled short of the long name
 yak --session 01ABC... "..."               # pick an exact one (a short prefix works)
-yak threads                                # list this directory's sessions
-yak threads -a --json                      # every directory, as JSON for a script
+yak -l                                     # list this directory's sessions
+yak threads                                # the same list, spelled out
+yak -l -a --json                           # every directory, as JSON for a script
 yak --no-session "..."                     # this run only, don't save it
 yak --fork "..."                           # branch this session onto a new thread
 yak export notes.md                        # write the newest session here as markdown
 ```
+
+`-S <id>` is an alias of `--session <id>`; omit the prompt to open the conversation interactively; `--sess` is the same option spelled short of its long name (`--cid` is the older alias). The short is uppercase because `-s` already means `--system-prompt`. `-l` is `yak threads` without the subcommand (`--list` too) and takes that command's flags, so `-l -a --json` reads exactly like `yak threads -a --json`.
 
 `-c` looks in the current directory first and falls back to the newest session anywhere, telling you which directory it used. `--session`/`--cid` take a full id or any prefix of one, preferring a thread that ran in this directory; when a prefix still matches several, nothing is guessed: the candidates are listed newest first with full IDs that can be copied into a retry, and an interactive start offers exactly those in the picker instead (a script, `--json` or `--rpc` gets the list as an error). `-r` opens one filterable list, newest first; typing filters across the preview and the id. Selecting a conversation enters it directly and replays its history once. `/resume` inside the session opens the same list, and `/resume <id|prefix>` loads one without the picker — the shape a script or a remote client drives (an ambiguous prefix is an error listing the candidates, never a guess). `/export [PATH]` writes the conversation you are in (tool calls and results included) as markdown, `yak-<id>.md` in the working directory by default (the same renderer backs `yak export`).
 

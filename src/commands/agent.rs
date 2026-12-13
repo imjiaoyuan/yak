@@ -57,11 +57,12 @@ const SPECS: &[OptSpec] = &[
     flag_spec!("continue", Some('c'), "Continue the most recent session"),
     value_spec!(
         "session",
-        None,
+        Some('S'),
         "Continue the session with the given ID",
         "ID"
     ),
     value_spec!("cid", None, "(alias of --session)", "ID"),
+    value_spec!("sess", None, "(alias of --session)", "ID"),
     flag_spec!(
         "fork",
         None,
