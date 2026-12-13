@@ -75,7 +75,10 @@ try {
             Write-Host "==> already $NewVer at $InstallDir\yak.exe (up to date; YAK_FORCE=1 reinstalls)"
             return
         }
-        if ($OldVer -and $OldVer -ne $NewVer) { Write-Host "==> updating $OldVer -> $NewVer" }
+        if ($OldVer -and $OldVer -ne $NewVer) {
+            Write-Host "==> updating $OldVer -> $NewVer"
+            $script:Updated = $true
+        }
     }
 
     Write-Host "==> installing to $InstallDir"
@@ -92,3 +95,20 @@ try {
 }
 
 & "$InstallDir\yak.exe" --version
+
+# A version jump may carry breaking changes: hand the user a paste-ready
+# prompt for yak to audit the installation. A fresh install prints nothing.
+if ($script:Updated) {
+    Write-Host ""
+    Write-Host "Paste this into yak to check your installation:"
+    Write-Host "----------------------------------------------------------------"
+    Write-Host "yak was just updated; some built-in features are plugins now."
+    Write-Host "Check, do not change anything yet: list the plugins in"
+    Write-Host "~/.yak/extensions and .yak/extensions; tell me which of these are"
+    Write-Host "missing: blacklist (command ask-list gate), approval (approval"
+    Write-Host "mode gate), compact (the /compact command). If ~/.yak/blacklist"
+    Write-Host "still exists, note that the blacklist plugin migrates it on its"
+    Write-Host "first run. Report any other leftovers (plugin dirs that fail to"
+    Write-Host "load, stale caches). Then stop and wait for my go-ahead."
+    Write-Host "----------------------------------------------------------------"
+}
