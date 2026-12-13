@@ -85,7 +85,7 @@ The plugin wire protocol has its own full reference: [`docs/extensions.md`](docs
 
 ## Extension examples
 
-Plugins and their bundled content live together under `extensions/` — copy only what you need; nothing mounts unless you install it.
+Plugins and their bundled content live together under `extensions/` — copy only what you need; nothing mounts unless you install it. Pure-tool plugins with an on-demand manifest stay unstarted and keep their individual tool schemas out of model requests until needed; see [plugin loading](docs/extensions.md#on-demand-pure-tool-plugins).
 
 - [`extensions/`](https://github.com/imjiaoyuan/yak/tree/main/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, a [native bioinformatics plugin](extensions/bioinformatics/README.md), subagents and more
 - [`extensions/workflow/graphs/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/workflow/graphs): JSON graphs for the `workflow/main.py` orchestration extension — see [its README](extensions/workflow/README.md)

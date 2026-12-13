@@ -57,6 +57,34 @@ pub struct ExtManifest {
     /// runs the session's billing, so it is a declared capability, not a
     /// given. Script tools have no resident loop and cannot ask at all.
     pub model: bool,
+    /// the opt-in static catalog: a pure-tool plugin not started until one
+    /// of these tools is called through `extension_call`. Presence is the
+    /// opt-in; the initialize handshake must match it exactly.
+    pub lazy: Option<LazyDecl>,
+}
+
+/// The `lazy` sidecar declaration: which tools this pure-tool plugin
+/// provides, described statically so discovery and `extension_search` never
+/// need to start it. For a resident every wire tool is listed; for a script
+/// tool the `--- yak-tool:` header already declares its one tool, so only
+/// `description` is allowed.
+#[derive(Clone, Debug, Default)]
+pub struct LazyDecl {
+    /// one-line plugin blurb, shown by `extension_search`
+    pub description: String,
+    /// the statically declared tools, in declaration order
+    pub tools: Vec<LazyTool>,
+}
+
+/// One statically declared tool: the schema the model is shown and the
+/// arguments are validated against before the plugin starts, plus the trust
+/// tier the delegated gate reports.
+#[derive(Clone, Debug)]
+pub struct LazyTool {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+    pub tier: Tier,
 }
 
 impl ExtManifest {
@@ -182,8 +210,172 @@ impl ExtManifest {
                 format!("manifest {}: \"model\" must be a boolean", path.display())
             })?;
         }
+        if let Some(v) = value.get("lazy") {
+            out.lazy = Some(parse_lazy(v, path)?);
+        }
         Ok(out)
     }
+}
+
+/// Parse the `lazy` object. Every malformed field fails loudly: this
+/// declaration is what discovery routes and what `extension_call` validates
+/// against, so a half-read catalog would either hide a tool or send it
+/// arguments it never agreed to.
+fn parse_lazy(value: &Value, path: &Path) -> Result<LazyDecl, String> {
+    let object = value.as_object().ok_or_else(|| {
+        format!(
+            "manifest {}: \"lazy\" must be an object with optional \"description\" and a \"tools\" list",
+            path.display()
+        )
+    })?;
+    let mut decl = LazyDecl::default();
+    if let Some(v) = object.get("description") {
+        decl.description = v
+            .as_str()
+            .ok_or_else(|| {
+                format!(
+                    "manifest {}: \"lazy.description\" must be a string",
+                    path.display()
+                )
+            })?
+            .to_string();
+    }
+    if let Some(v) = object.get("tools") {
+        let tools = v
+            .as_array()
+            .ok_or_else(|| format!("manifest {}: \"lazy.tools\" must be a list", path.display()))?;
+        for tool in tools {
+            let tool = parse_lazy_tool(tool, path)?;
+            if decl.tools.iter().any(|t| t.name == tool.name) {
+                return Err(format!(
+                    "manifest {}: \"lazy.tools\" declares '{}' twice",
+                    path.display(),
+                    tool.name
+                ));
+            }
+            decl.tools.push(tool);
+        }
+    }
+    Ok(decl)
+}
+
+fn parse_lazy_tool(value: &Value, path: &Path) -> Result<LazyTool, String> {
+    let object = value.as_object().ok_or_else(|| {
+        format!(
+            "manifest {}: every \"lazy.tools\" entry must be an object",
+            path.display()
+        )
+    })?;
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "manifest {}: \"lazy.tools\" entries need a nonempty \"name\" string",
+                path.display()
+            )
+        })?
+        .to_string();
+    let description = match object.get("description") {
+        None => String::new(),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| {
+                format!(
+                    "manifest {}: lazy tool '{name}' \"description\" must be a string",
+                    path.display()
+                )
+            })?
+            .to_string(),
+    };
+    let schema = match object.get("parameters") {
+        None | Some(Value::Null) => json!({"type": "object", "properties": {}}),
+        Some(v) => {
+            validate_object_schema(v, path, &name)?;
+            v.clone()
+        }
+    };
+    let tier = match object.get("tier") {
+        None => Tier::Exec,
+        Some(v) => {
+            let text = v.as_str().ok_or_else(|| {
+                format!(
+                    "manifest {}: lazy tool '{name}' \"tier\" must be a string",
+                    path.display()
+                )
+            })?;
+            // an unknown tier stays exec, the safe default
+            Tier::parse(text).unwrap_or(Tier::Exec)
+        }
+    };
+    Ok(LazyTool {
+        name,
+        description,
+        schema,
+        tier,
+    })
+}
+
+/// Reject a static schema the host could not validate against. The catalog
+/// is the only surface the model sees for a dormant plugin, so a schema that
+/// is not an object schema (or names required arguments that do not exist)
+/// must fail discovery instead of producing wrong calls later.
+fn validate_object_schema(schema: &Value, path: &Path, tool: &str) -> Result<(), String> {
+    let object = schema.as_object().ok_or_else(|| {
+        format!(
+            "manifest {}: lazy tool '{tool}' \"parameters\" must be a JSON Schema object",
+            path.display()
+        )
+    })?;
+    if let Some(kind) = object.get("type")
+        && kind != "object"
+    {
+        return Err(format!(
+            "manifest {}: lazy tool '{tool}' \"parameters.type\" must be \"object\" (tool arguments are always an object)",
+            path.display()
+        ));
+    }
+    let properties = match object.get("properties") {
+        None => None,
+        Some(v) => Some(v.as_object().ok_or_else(|| {
+            format!(
+                "manifest {}: lazy tool '{tool}' \"parameters.properties\" must be an object",
+                path.display()
+            )
+        })?),
+    };
+    if let Some(properties) = properties
+        && let Some((name, _)) = properties.iter().find(|(_, spec)| !spec.is_object())
+    {
+        return Err(format!(
+            "manifest {}: lazy tool '{tool}' property '{name}' must be a schema object",
+            path.display()
+        ));
+    }
+    if let Some(required) = object.get("required") {
+        let list = required.as_array().ok_or_else(|| {
+            format!(
+                "manifest {}: lazy tool '{tool}' \"parameters.required\" must be a list",
+                path.display()
+            )
+        })?;
+        for name in list {
+            let name = name.as_str().filter(|name| !name.trim().is_empty()).ok_or_else(|| {
+                format!(
+                    "manifest {}: lazy tool '{tool}' \"parameters.required\" entries must be nonempty strings",
+                    path.display()
+                )
+            })?;
+            if properties.is_some_and(|properties| !properties.contains_key(name)) {
+                return Err(format!(
+                    "manifest {}: lazy tool '{tool}' requires '{name}', which it does not declare in \"parameters.properties\"",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The sidecar manifest path for an extension file: `<stem>.yak.json`
@@ -503,10 +695,30 @@ pub(super) fn discover_in(
                 if spec.manifest.is_none() {
                     spec.manifest = manifest;
                 }
+                // a script tool's own header already declares the one tool;
+                // a lazy list there would be a second, divergent source of
+                // truth for the same schema
+                if let Some(lazy) = spec.manifest.as_ref().and_then(|m| m.lazy.as_ref())
+                    && !lazy.tools.is_empty()
+                {
+                    return Err(format!(
+                        "extension {name}: a script tool's --- yak-tool: header already declares its tool; \"lazy\" takes only \"description\""
+                    ));
+                }
+                spec.owner = name.clone();
                 if !is_disabled(&spec.name) {
                     out.script_tools.push(spec);
                 }
             } else {
+                // a resident can only be dormant if its tools are described
+                // statically: discovery has no other way to route a call
+                if let Some(lazy) = manifest.as_ref().and_then(|m| m.lazy.as_ref())
+                    && lazy.tools.is_empty()
+                {
+                    return Err(format!(
+                        "extension {name}: \"lazy\" must declare at least one tool, or the plugin could never be discovered or called"
+                    ));
+                }
                 out.resident.push(ResidentFile {
                     name,
                     python,
@@ -524,6 +736,9 @@ pub(super) fn discover_in(
 #[derive(Clone, Debug)]
 pub struct ExecToolSpec {
     pub path: PathBuf,
+    /// the extension home identity: the file stem or directory name, which
+    /// names the plugin in the lazy catalog (the tool name may differ)
+    pub owner: String,
     pub name: String,
     pub description: String,
     pub schema: Value,
@@ -603,6 +818,7 @@ pub fn parse_tool_manifest(text: &str, path: &Path, default_timeout: u64) -> Opt
     }
     Some(ExecToolSpec {
         path: path.to_path_buf(),
+        owner: String::new(),
         name: name?,
         description,
         schema: json!({

@@ -1,4 +1,5 @@
 {
   "entry": "main.R",
-  "command": ["Rscript", "--vanilla"]
+  "command": ["Rscript", "--vanilla"],
+  "lazy": {"description": "Summarize finite numeric values with base R."}
 }

@@ -1,0 +1,67 @@
+{
+  "lazy": {
+    "description": "Query bioinformatics databases: genes, RNA, proteins, structures, pathways, expression, disease, archives and literature; includes NCBI, ENA, SRA, GEO, Ensembl, UniProt, PDB, KEGG, Reactome and PubMed.",
+    "tools": [
+      {
+        "name": "bioinformatics_search",
+        "description": "Find bioinformatics capabilities by name or purpose. Search first, then call a returned provider/tool with its argument schema. Includes provider constraints; no upstream requests. Pages may contain fewer than limit to fit the output budget; continue with next_offset.",
+        "tier": "read",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "maxLength": 2000,
+              "default": ""
+            },
+            "provider": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 8
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "default": 0
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "bioinformatics_call",
+        "description": "Call a capability returned by bioinformatics_search using its provider, tool name and arguments. Some capabilities submit sequences or gene identifiers to upstream services; inspect mutating and provider constraints before calling.",
+        "tier": "exec",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "arguments": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "provider",
+            "tool",
+            "arguments"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

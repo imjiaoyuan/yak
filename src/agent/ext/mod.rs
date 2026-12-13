@@ -219,6 +219,15 @@ pub struct Ext {
     /// the sidecar manifest's `model: true` declaration: only a resident
     /// that asked for it may send `model_request` frames
     model_allowed: bool,
+    /// the sidecar's static `lazy` catalog: `Some` means this is a pure-tool
+    /// plugin that does not start until `extension_call` names one of its
+    /// tools. The declaration is the routing contract; the initialize reply
+    /// must match it before any call runs.
+    lazy: Option<LazyDecl>,
+    /// set once a spawn was attempted, so a lazy extension can be told apart
+    /// from a failed one: dormant (never started) versus failed (started
+    /// and failed, or eager and failed)
+    activated: AtomicBool,
     /// the session's model cell, shared with every resident: `model_request`
     /// frames read it when the extension asks the host for a model round
     model: ModelCell,
@@ -236,6 +245,85 @@ pub struct Ext {
 }
 
 impl Ext {
+    /// A lazy extension whose process has never been started: the banner and
+    /// `/status` label it dormant, never failed.
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.lazy.is_some() && !self.activated.load(Ordering::Relaxed)
+    }
+
+    /// Start a dormant resident (when needed) and prove its initialize reply
+    /// is exactly the static catalog: pure tools, same names, same schemas,
+    /// same tiers. A mismatch is refused loudly and retires the connection:
+    /// a plugin whose declaration drifted must not keep contributing events,
+    /// commands or a system section to the session it was refused in.
+    fn ensure_lazy_started(&self) -> Result<(), String> {
+        self.ensure_alive()?;
+        let Some(decl) = &self.lazy else {
+            return Ok(());
+        };
+        let checked = {
+            let state = crate::core::sync::lock(&self.state);
+            match &*state {
+                Err(reason) => Err(reason.clone()),
+                Ok(state) => Self::verify_lazy(&self.name, decl, state),
+            }
+        };
+        match checked {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                *crate::core::sync::lock(&self.state) = Err(reason.clone());
+                *crate::core::sync::lock(&self.conn) = None;
+                Err(reason)
+            }
+        }
+    }
+
+    /// The static-catalog contract: pure tools, every declared tool present
+    /// with its declared schema and tier, and no undeclared tool or surface.
+    fn verify_lazy(name: &str, decl: &LazyDecl, state: &ExtState) -> Result<(), String> {
+        if state.gate
+            || !state.commands.is_empty()
+            || !state.events.is_empty()
+            || state.system_section.is_some()
+            || !state.skills.is_empty()
+        {
+            return Err(format!(
+                "lazy extension '{name}' must be a pure-tool plugin: its initialize reply advertises commands, events, system text, skills or a gate. Remove \"lazy\" from its manifest so it starts eagerly."
+            ));
+        }
+        for declared in &decl.tools {
+            let Some(advertised) = state.tools.iter().find(|t| t.name == declared.name) else {
+                return Err(format!(
+                    "lazy extension '{name}' declares tool '{}' in its manifest but its initialize reply omits it; keep \"lazy.tools\" in sync with the plugin",
+                    declared.name
+                ));
+            };
+            if advertised.schema != declared.schema {
+                return Err(format!(
+                    "lazy extension '{name}' tool '{}' advertises different parameters than its manifest declares; keep \"lazy.tools\" in sync or remove \"lazy\"",
+                    declared.name
+                ));
+            }
+            if advertised.tier != declared.tier {
+                return Err(format!(
+                    "lazy extension '{name}' tool '{}' advertises tier {} but its manifest declares {}; keep \"lazy.tools\" in sync or remove \"lazy\"",
+                    declared.name,
+                    tier_label(advertised.tier),
+                    tier_label(declared.tier)
+                ));
+            }
+        }
+        for advertised in &state.tools {
+            if !decl.tools.iter().any(|t| t.name == advertised.name) {
+                return Err(format!(
+                    "lazy extension '{name}' advertises tool '{}' that its manifest does not declare; add it to \"lazy.tools\" or remove \"lazy\"",
+                    advertised.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Bring a dead extension back before using it: a crash or an exit no
     /// longer kills the tool until `/reload`. Runs at most one spawn per
     /// request; if the respawn itself fails, `state` carries the reason.
@@ -322,6 +410,25 @@ impl Ext {
             && !error.contains("frame exceeded")
             && self.path.is_some()
             && (Self::recoverable(error) || !self.is_alive())
+    }
+
+    /// Send one request and await its reply without the respawn-and-retry
+    /// policy. A delegated lazy tool call may already have taken effect when
+    /// the process dies before its reply, so a second attempt could duplicate
+    /// the side effect: report the failure instead. Control requests
+    /// (initialize, events, commands) keep the retrying path.
+    fn request_once<'a, 'b>(
+        &self,
+        msg: &Value,
+        timeout: Duration,
+        log: Option<&'a mut (dyn FnMut(crate::agent::tools::ToolProgress) + 'b)>,
+    ) -> Result<Value, String> {
+        // spawning here happens before the frame is written, so a dormant
+        // plugin (or one that died between calls) is safe to revive
+        self.ensure_alive()?;
+        self.request_live(msg, timeout, log).map_err(|e| {
+            format!("{e}; the call was not retried because its effect may already have happened")
+        })
     }
 
     /// The transport half of `request`, for callers that already hold a
@@ -434,6 +541,11 @@ impl Ext {
         call_id: Option<&str>,
         log: &mut dyn FnMut(crate::agent::tools::ToolProgress),
     ) -> Result<String, String> {
+        // a lazy plugin is verified on every call, including one that
+        // follows a crash respawn: the static manifest is the contract
+        if self.lazy.is_some() {
+            self.ensure_lazy_started()?;
+        }
         let timeout = match &*crate::core::sync::lock(&self.state) {
             Ok(state) => state.tool_timeout,
             Err(_) => TOOL_TIMEOUT,
@@ -449,7 +561,13 @@ impl Ext {
         // shape `run_command` frames carry. `thread` is null until the first
         // round persists — a tool that needs the thread says so, never guesses.
         frame["context"] = self.context_value();
-        let result = self.request(&frame, timeout, Some(log))?;
+        // a lazy tool is dispatched exactly once: an uncertain crash must
+        // surface, never be replayed into a duplicate side effect
+        let result = if self.lazy.is_some() {
+            self.request_once(&frame, timeout, Some(log))?
+        } else {
+            self.request(&frame, timeout, Some(log))?
+        };
         Ok(match result.get("result") {
             Some(Value::String(s)) => s.clone(),
             // a segment list: each item is a string, or `{"text": ..,
@@ -597,6 +715,16 @@ impl Ext {
             .as_ref()
             .map(|s| s.skills.clone())
             .unwrap_or_default()
+    }
+}
+
+/// The wire spelling of a trust tier (gate frames, catalog listings and
+/// manifest-mismatch errors all use it).
+fn tier_label(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Read => "read",
+        Tier::Write => "write",
+        Tier::Exec => "exec",
     }
 }
 
@@ -785,6 +913,9 @@ impl ExtensionsConnecting {
         // background connect they race the caller's own startup output
         // (banners, fork notices) on stderr and can tear a line in half
         for ext in &exts {
+            if ext.is_dormant() {
+                continue;
+            }
             if let Err(reason) = &*crate::core::sync::lock(&ext.state) {
                 eprintln!(
                     "{}extension '{}' failed: {reason}{}",
@@ -850,16 +981,25 @@ impl Extensions {
         let mut names: Vec<String> = self
             .exts
             .iter()
-            .map(|ext| match &*crate::core::sync::lock(&ext.state) {
-                Ok(_) => display(&ext.name, &ext.version),
-                Err(_) => format!("{} (failed)", ext.name),
+            .map(|ext| {
+                if ext.is_dormant() {
+                    return format!("{} (dormant)", display(&ext.name, &ext.version));
+                }
+                match &*crate::core::sync::lock(&ext.state) {
+                    Ok(_) => display(&ext.name, &ext.version),
+                    Err(_) => format!("{} (failed)", ext.name),
+                }
             })
             .collect();
         names.extend(self.script_tools.iter().map(|s| {
-            display(
+            let mut name = display(
                 &s.name,
                 &s.manifest.as_ref().and_then(|m| m.version.clone()),
-            )
+            );
+            if s.manifest.as_ref().and_then(|m| m.lazy.as_ref()).is_some() {
+                name.push_str(" (dormant)");
+            }
+            name
         }));
         let paths: Vec<Option<std::path::PathBuf>> = self
             .exts
@@ -873,6 +1013,103 @@ impl Extensions {
             .collect();
         sorted
     }
+    /// Every lazy `(plugin, tool)` pair, in catalog order.
+    fn lazy_target_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        for ext in &self.exts {
+            let Some(decl) = &ext.lazy else { continue };
+            for tool in &decl.tools {
+                pairs.push((ext.name.clone(), tool.name.clone()));
+            }
+        }
+        for spec in &self.script_tools {
+            if spec
+                .manifest
+                .as_ref()
+                .and_then(|m| m.lazy.as_ref())
+                .is_none()
+            {
+                continue;
+            }
+            let owner = if spec.owner.is_empty() {
+                spec.name.clone()
+            } else {
+                spec.owner.clone()
+            };
+            pairs.push((owner, spec.name.clone()));
+        }
+        pairs
+    }
+
+    /// Names a `--tools` entry could mean for a lazy plugin: the wire tool
+    /// name, the plugin name and `plugin__tool`. The CLI adds these to the
+    /// selectable list, so a lazy target can be named explicitly; the
+    /// generic dispatcher and search are then kept and restricted to it.
+    pub fn lazy_tool_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (plugin, tool) in self.lazy_target_pairs() {
+            names.push(tool.clone());
+            names.push(plugin.clone());
+            names.push(format!("{plugin}__{tool}"));
+        }
+        names
+    }
+
+    /// Resolve the lazy side of a `--tools` selection to the targets it
+    /// permits. A target has three aliases (tool, plugin, `plugin__tool`), so
+    /// `-webfetch` must remove the target even though `webfetch__webfetch`
+    /// also matched the default list — editing the raw name list would leave
+    /// an alias that re-permits it. Returns canonical `plugin__tool` names
+    /// plus whether the surfaces are restricted: modifier mode always is
+    /// (the default lazy set is every target), while a plain allowlist only
+    /// is when it names at least one target — naming just the generic
+    /// surfaces is the catalog grant.
+    pub fn resolve_lazy_selection(&self, wanted: &[String], modifier: bool) -> (Vec<String>, bool) {
+        let pairs = self.lazy_target_pairs();
+        let alias = |plugin: &str, tool: &str| format!("{plugin}__{tool}");
+        let mut allowed: Vec<(String, String)> = Vec::new();
+        if modifier {
+            allowed = pairs.clone();
+            for entry in wanted {
+                let (add, name) = match entry.strip_prefix('+') {
+                    Some(name) => (true, name),
+                    None => (false, entry.strip_prefix('-').unwrap_or(entry)),
+                };
+                let matches = |(plugin, tool): &(String, String)| {
+                    name == tool || name == plugin || name == alias(plugin, tool)
+                };
+                if add {
+                    for pair in pairs.iter().filter(|pair| matches(pair)) {
+                        if !allowed.contains(pair) {
+                            allowed.push(pair.clone());
+                        }
+                    }
+                } else {
+                    allowed.retain(|pair| !matches(pair));
+                }
+            }
+        } else {
+            for (plugin, tool) in &pairs {
+                let canonical = alias(plugin, tool);
+                if wanted.iter().any(|name| {
+                    crate::agent::tools::tool_pattern_match(name, tool)
+                        || crate::agent::tools::tool_pattern_match(name, plugin)
+                        || crate::agent::tools::tool_pattern_match(name, &canonical)
+                }) {
+                    allowed.push((plugin.clone(), tool.clone()));
+                }
+            }
+        }
+        let restrict = modifier || !allowed.is_empty();
+        (
+            allowed
+                .into_iter()
+                .map(|(plugin, tool)| alias(&plugin, &tool))
+                .collect(),
+            restrict,
+        )
+    }
+
     /// The host with no extensions: fires nothing, mounts nothing (the
     /// function form of the old const — the shared context cannot live in a
     /// const). Tests only; production paths always hold a connected host.
@@ -1040,10 +1277,24 @@ impl Extensions {
     /// shadow one of them; instead the later tool is namespaced to
     /// `<stem>__<tool>`, which its own `call_tool` never sees (the wire name
     /// stays what the extension advertised).
+    ///
+    /// Lazy plugins contribute no schema here: their static catalog mounts
+    /// the two generic tools instead, so a dormant plugin costs two schemas
+    /// total rather than one per tool.
     pub fn mount_tools(&self, out: &mut Vec<Box<dyn Tool>>) {
         let mut taken: std::collections::HashSet<String> =
             out.iter().map(|t| t.name().to_string()).collect();
         for spec in &self.script_tools {
+            // a lazy script keeps its schema out of the registry; the
+            // catalog below is its only route
+            if spec
+                .manifest
+                .as_ref()
+                .and_then(|m| m.lazy.as_ref())
+                .is_some()
+            {
+                continue;
+            }
             let description = if spec.description.is_empty() {
                 format!("Script tool {}", spec.name)
             } else {
@@ -1057,6 +1308,12 @@ impl Extensions {
             }));
         }
         for ext in &self.exts {
+            // a lazy plugin's tools are reached through `extension_call` for
+            // its whole lifetime, never re-mounted individually after it
+            // starts (that would inject its schemas mid-session)
+            if ext.lazy.is_some() {
+                continue;
+            }
             let Ok(state) = &*crate::core::sync::lock(&ext.state) else {
                 continue;
             };
@@ -1076,6 +1333,22 @@ impl Extensions {
                     tier: meta.tier,
                 }));
             }
+        }
+        let catalog = lazy::catalog(&self.exts, &self.script_tools);
+        if !catalog.is_empty() {
+            let catalog = std::sync::Arc::new(catalog);
+            let exposed = unique_tool_name("extension_search", "extensions", &mut taken);
+            out.push(Box::new(lazy::LazySearchTool {
+                catalog: std::sync::Arc::clone(&catalog),
+                exposed,
+                allowed: Mutex::new(None),
+            }));
+            let exposed = unique_tool_name("extension_call", "extensions", &mut taken);
+            out.push(Box::new(lazy::LazyCallTool {
+                catalog,
+                exposed,
+                allowed: Mutex::new(None),
+            }));
         }
     }
 
@@ -1424,6 +1697,16 @@ impl Extensions {
                     Some(v) => format!("{}@{v}", ext.name),
                     None => ext.name.clone(),
                 };
+                if ext.is_dormant() {
+                    let tools = ext.lazy.as_ref().map(|decl| decl.tools.len()).unwrap_or(0);
+                    return (
+                        format!("{name} (dormant)"),
+                        ext.target.clone(),
+                        tools,
+                        0,
+                        "starts on the first extension_call".to_string(),
+                    );
+                }
                 match &*crate::core::sync::lock(&ext.state) {
                     Ok(state) => (
                         name,
@@ -1504,12 +1787,22 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         context,
         model_allowed: false,
         model: empty_model_cell(),
+        lazy: None,
+        activated: AtomicBool::new(false),
     })
 }
 
-fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
+/// Build the host-side `Ext` without starting it. Eager residents are spawned
+/// by [`connect_one`]; a lazy one stays dormant until `extension_call`.
+fn build_ext(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
     let path = &entry.path;
-    let ext = Arc::new(Ext {
+    let lazy = entry.manifest.as_ref().and_then(|m| m.lazy.clone());
+    let state = if lazy.is_some() {
+        "lazy: not started".to_string()
+    } else {
+        "connecting".to_string()
+    };
+    Arc::new(Ext {
         name: entry.name.clone(),
         target: path.display().to_string(),
         path: Some(path.to_path_buf()),
@@ -1520,13 +1813,21 @@ fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCe
         model_allowed: entry.manifest.as_ref().is_some_and(|m| m.model),
         model: Arc::clone(model),
         fingerprint: file_fingerprint_with(path, entry.sidecar.as_deref()),
-        state: Mutex::new(Err("connecting".to_string())),
+        state: Mutex::new(Err(state)),
         tail: Arc::new(Mutex::new(VecDeque::new())),
         conn: Mutex::new(None),
         respawn: Mutex::new(()),
         context,
-    });
-    ext.spawn_and_handshake(path);
+        lazy,
+        activated: AtomicBool::new(false),
+    })
+}
+
+fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
+    let ext = build_ext(entry, context, model);
+    if ext.lazy.is_none() {
+        ext.spawn_and_handshake(&entry.path);
+    }
     ext
 }
 
@@ -1534,6 +1835,7 @@ impl Ext {
     /// Spawn the process, install the connection, then run the initialize
     /// handshake. Any failure downgrades the state; the tool list is empty.
     fn spawn_and_handshake(&self, path: &Path) {
+        self.activated.store(true, Ordering::Relaxed);
         let outcome = (|| -> Result<(), String> {
             let conn = self.spawn_conn(path)?;
             *crate::core::sync::lock(&self.conn) = Some(conn);
@@ -1846,12 +2148,13 @@ impl ExtTool {
     }
 }
 
+mod lazy;
 mod manifest;
 mod proto;
 mod roots;
 mod script;
 
-use manifest::{Discovered, apply_env_filter, explicit_launch, file_fingerprint_with};
+use manifest::{Discovered, LazyDecl, apply_env_filter, explicit_launch, file_fingerprint_with};
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
 pub use roots::discover_dirs;
 

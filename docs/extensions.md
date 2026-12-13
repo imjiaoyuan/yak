@@ -24,7 +24,7 @@ Every runnable example in [`extensions/`](../extensions/), one row each. The six
 | `r_stats/` | script tool, R | base-R numeric summary; `main.yak.json` selects `main.R` and launches `Rscript --vanilla`, no R packages required |
 | `bioinformatics/` | resident, Python | native search-and-call access to 74 bioinformatics providers (357 capabilities), paginated discovery and provider constraints; no MCP backend; [installation, dependencies and constraints](../extensions/bioinformatics/README.md) |
 | `mcp_bridge.py` | resident | mounts an MCP server (stdio or streamable HTTP) as one `<server>__<tool>` per MCP tool; config in `mcp_bridge/config.json`; a server declaring the `resources` capability also mounts `<server>__resources` + `<server>__resource`; `defer: true` mounts `<server>__search` + `<server>__call` instead of the server's whole list — the model searches the cached tools/list by name/purpose and calls through the bridge |
-| `subagent.py` | resident | runs another `yak` in its own context window against an agent definition from `~/.yak/extensions/subagent/agents/` or `.yak/agents/`; `fork: true` runs the child on a forked branch of this conversation instead (`--session <id> --fork`, the parent thread id taken from the call frame's `context`) |
+| `subagent/main.py` | resident | runs another `yak` in its own context window against an agent definition from `~/.yak/extensions/subagent/agents/` or `.yak/agents/`; `fork: true` runs the child on a forked branch of this conversation instead (`--session <id> --fork`, the parent thread id taken from the call frame's `context`) |
 | `evolve/` | resident, Python stdlib | automatic task-end memory/skill review in a restricted child yak; reuses `memory` and `skills`, with `/refine [focus]` for manual review — see [automatic learning](usage.md#automatic-learning) |
 | `session_log.py` | resident | the `session_log` tool: a bounded read over this conversation's persisted thread file — `list` gives one row per round (positions), `show` replays full rounds from/to — so rounds and tool results the context projection dropped (compaction, output caps) can be recovered instead of lost; reads `context.thread` off the frame, never guesses it |
 | `skills` | resident | SKILL.md discovery as a plugin: the `<available_skills>` system-prompt section, the banner/`/help` skill list and every `/skill:<name>` command — the user namespace (`~/.yak/extensions/skills/`: real dirs are self-owned skills, symlinks are collection installs out of the unscanned `repos/` store, provenance in `registry.json`), `~/.agents/skills`, and project-level (nearest `.yak/skills`/`.agents/skills`/`.llm/skills`/`.yak/extensions/skills`; bounded by the git root) homes, project shadowing user by name; `skill_manage` maintains real-directory skills through guarded reads/writes (`references/` and `templates/` helpers included) and `/curator` indexes, dedupes, archives, installs and uninstalls them — see [automatic learning](usage.md#automatic-learning) |
@@ -97,6 +97,41 @@ An extension file may declare its identity, environment and launch command in an
 - Unknown keys are ignored; a malformed sidecar fails discovery loudly (it declares a security boundary — half-applying one is worse than refusing the plugin). The sidecar file is never scanned as an extension and does not claim the stem.
 
 `/reload` re-discovers and respawns everything, incrementally: a resident whose file and sidecar still carry the same fingerprint keeps running untouched (its child process, tool state and live progress survive the reload) — only new, changed and removed files are spawned and shut down. A broken or slow extension degrades alone: it warns dimly and mounts nothing; `/status` shows the failure reason. Extension stderr is kept in a 20-line diagnostics tail: stray stdout that is not valid protocol lands there too.
+
+### On-demand pure-tool plugins
+
+A resident can opt into deferred startup with a `lazy` object in its sidecar. It declares its complete tool catalog without running the plugin:
+
+```json
+{
+  "lazy": {
+    "description": "Query a specialist database",
+    "tools": [{
+      "name": "lookup",
+      "description": "Look up a record by its identifier",
+      "tier": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "required": ["id"]
+      }
+    }]
+  }
+}
+```
+
+Discovery reads the declaration, not the runtime: no process starts and the individual schemas are not mounted. If any lazy tools exist, the host mounts two shared tools instead:
+
+- `extension_search` searches the static catalog by plugin/tool name and descriptions and returns matching argument schemas. Searching does not start plugins.
+- `extension_call` accepts `plugin`, `tool` and an `args` object. It validates the selected arguments, starts only that plugin, performs the normal `initialize` handshake, then forwards the call and session context. Subsequent calls reuse the process. A dispatched lazy call is never automatically replayed after a lost reply: its effect may already have happened. A later, separate call may restart the failed process.
+
+The declaration is a contract, not a cached guess. A resident's initialization must agree with the declared tools and may not contribute commands, event subscriptions, system sections, skills or an approval gate. Such surfaces must start eagerly; a mismatch is an explicit activation error. Keep declarations in sync with implementation; the shipped catalogs have a dependency-free parity check in `.github/lazy_manifest_test.py`.
+
+A manifest script tool can use `"lazy": {"description": "..."}` without `tools`: its script header remains the single source of its name, schema and tier. Its schema is discoverable through the shared catalog, while execution still starts a fresh process per call.
+
+The shared dispatcher is exec-tier. Its outer call and the resolved target both pass through normal approval gates, so a target's existing deny/prompt policy still applies; a declared read tier cannot downgrade the outer dispatcher. `--tools` also controls access: selecting a lazy target by tool name, plugin name or `plugin__tool` retains the shared entry points but restricts their catalog to selected targets. For example, `--tools webfetch` enables only that target through the dispatcher. Selecting only the generic entry points, without naming targets, grants catalog-wide access; mixing an entry point with target names stays restricted to those targets; `-extension_call` removes execution access even if a target was selected. `-webfetch` excludes that target in modifier mode. The resolved selection is retained across model switches and `/reload`, so rebuilding the registry cannot silently broaden access. Lazy tools are not individually exposed in the default model tool list. `extensions.disabled` prevents catalog discovery and execution altogether.
+
+An enabled plugin waiting for its first call is shown as `(dormant)`, not `(failed)`. Changed entries become dormant again on `/reload`; unchanged residents retain their state. Missing runtimes and startup failures surface on use, not as silent empty results. This moves unused-plugin startup and schema cost off the session's hot path; the shared discovery tools still have a small token cost.
 
 ### Choosing Python, Node or R
 
@@ -185,7 +220,7 @@ For hooks, commands and multi-call tools: the process is spawned **once** per se
 
 ### Lifecycle
 
-1. Host spawns the file (cwd = agent working directory).
+1. Host spawns the file (cwd = agent working directory): at session startup for eager residents, or on the first delegated call for a resident with a `lazy` catalog.
 2. Host sends `initialize`; the extension must reply within **10s**.
 3. Requests flow: `call_tool`, `run_command`, `event`: each answered by id.
 4. On exit or `/reload`: host sends `shutdown` and waits up to 0.25s for a clean exit, then kills the process. A dead extension is respawned lazily on its next use (tool call, command or hook): a crash costs one call, not the rest of the session. `/reload` still re-reads the discovery dirs.
@@ -264,7 +299,7 @@ The host unwraps the envelope's `result` once. A string result prints as text, l
 → {"id": 6, "type": "interrupt", "v": 1, "cancelled": 5}
 ```
 
-No reply is expected (the request is already abandoned; answer if you like, the reply is dropped as unknown). Most extensions can ignore it: your call's deadline is what ends it. It exists for tools that own work of their own: stop child processes, release locks, then return early. An extension that only learns about it from its main loop hears it late, because that loop is blocked inside the call; `subagent.py` reads stdin on a second thread for exactly this reason.
+No reply is expected (the request is already abandoned; answer if you like, the reply is dropped as unknown). Most extensions can ignore it: your call's deadline is what ends it. It exists for tools that own work of their own: stop child processes, release locks, then return early. An extension that only learns about it from its main loop hears it late, because that loop is blocked inside the call; `subagent/main.py` reads stdin on a second thread for exactly this reason.
 
 **`shutdown`**: `{"type": "shutdown"}` with no id; clean up and exit.
 
@@ -292,7 +327,7 @@ While a call is in flight an extension may stream **lane frames** on stdout — 
 - `--json` surfaces each frame as a `{"type": "lane", "lane": .., "text": ..}` event, so a wrapper can mirror the parallel view
 - a lane frame missing `lane` or `text` is not an error: it lands in the diagnostics tail like any other id-less line
 
-`subagent.py` drives its whole live view this way: every child's tool activity, worktree verdict and final state update that child's row, so two parallel writers read as two rows each ticking on their own.
+`subagent/main.py` drives its whole live view this way: every child's tool activity, worktree verdict and final state update that child's row, so two parallel writers read as two rows each ticking on their own.
 
 ### Events
 
@@ -427,9 +462,9 @@ The token-cost shape of a server is the server's own choice. Cloudflare's API se
 
 A server that declares `resources` in its initialize capabilities mounts two more tools beside its tools. `<server>__resources` lists the server's resources and its resource templates, following `nextCursor` on both, so a template is visible before anything is read from it. `<server>__resource` reads one by `uri`; a template uri is filled in by the caller. Text contents come back as they are, a blob is rendered as its type and size with the bytes left on the server, and a read over 48 KB is cut with the cut marked. Both are exec-tier. The capability rides the listing cache, so the mounted set is the same on a cold and a warm start; a cold `defer` server has not done its handshake yet, so its resource tools mount prospectively and decide at call time. A server that stops declaring the capability answers the next listing with an error rather than an empty list. Prompts and sampling are not bridged.
 
-## Running another yak: the `subagent.py` example
+## Running another yak: the `subagent/main.py` example
 
-The one example that exercises every part of this page at once: `subagent.py` mounts a `subagent` tool that spawns a real `yak` child in its own context window and hands the conclusion back as a tool result.
+The one example that exercises every part of this page at once: `subagent/main.py` mounts a `subagent` tool that spawns a real `yak` child in its own context window and hands the conclusion back as a tool result.
 
 ```bash
 yak --json --no-session --tools read,grep \

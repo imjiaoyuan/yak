@@ -2158,3 +2158,154 @@ fn before_request_context_is_reused_once_on_an_overflow_retry() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A mock delegating dispatcher: `extension_call` whose target is a `bash`
+/// tool with exec tier. Used to prove the agent loop re-gates the target.
+#[cfg(unix)]
+struct DelegatingMock;
+
+#[cfg(unix)]
+impl crate::agent::tools::Tool for DelegatingMock {
+    fn name(&self) -> &str {
+        "extension_call"
+    }
+    fn tier(&self) -> super::approval::Tier {
+        super::approval::Tier::Exec
+    }
+    fn description(&self) -> &str {
+        "mock delegating dispatcher"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {"args": {"type": "object"}},
+            "required": []
+        })
+    }
+    fn preview(&self, args: &serde_json::Value) -> String {
+        format!(
+            "extension_call {}",
+            crate::agent::tools::short(&serde_json::to_string(args).unwrap_or_default())
+        )
+    }
+    fn delegated_call(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<Option<crate::agent::tools::DelegatedCall>, String> {
+        Ok(Some(crate::agent::tools::DelegatedCall {
+            name: "bash".to_string(),
+            tier: super::approval::Tier::Exec,
+            arguments: args.get("args").cloned().unwrap_or_else(|| json!({})),
+            parameters: json!({
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"]
+            }),
+            apply: |outer, inner| outer["args"] = inner,
+        }))
+    }
+    fn execute(
+        &self,
+        _args: &serde_json::Value,
+        _cwd: &std::path::Path,
+        _log: &mut dyn FnMut(crate::agent::tools::ToolProgress),
+    ) -> crate::agent::tools::ToolOutput {
+        crate::agent::tools::ToolOutput::ok("ran")
+    }
+}
+
+/// A gate that allows the outer dispatcher but asks on a `bash` target.
+#[cfg(unix)]
+#[test]
+fn a_delegated_target_prompts_with_its_own_identity() {
+    let dir = crate::core::testutil::scratch_dir("gate-delegated-ask");
+    let log = dir.join("events");
+    let host = Extensions {
+        model: crate::agent::ext::empty_model_cell(),
+        context: crate::agent::ext::test_host_context(),
+        exts: vec![crate::agent::ext::tests::connect_stub(&gate_stub(
+            "approvals",
+            &["tool_call"],
+            &log,
+        ))],
+        script_tools: Vec::new(),
+    };
+    let tools: Vec<Box<dyn crate::agent::tools::Tool>> = vec![Box::new(DelegatingMock)];
+    let mut call = ToolCall {
+        id: "c1".to_string(),
+        name: "extension_call".to_string(),
+        arguments: json!({"args": {"command": "rm /tmp/nowhere"}}),
+    };
+    let mut prompt: Option<(String, String)> = None;
+    let result = super::gate_call(
+        &mut call,
+        &tools,
+        &dir,
+        &mut |req| {
+            prompt = Some((req.tool.to_string(), req.preview.to_string()));
+            ApprovalResponse::Deny
+        },
+        &host,
+    );
+    let error = result.err().expect("the target ask must not be bypassed");
+    assert!(
+        error.message.contains("denied by user"),
+        "{}",
+        error.message
+    );
+    let (tool, preview) = prompt.expect("the target prompted");
+    assert_eq!(tool, "bash", "the prompt names the real tool");
+    assert!(preview.contains("rm /tmp/nowhere"), "{preview}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A gate that denies a `bash` target refuses the call through the
+/// dispatcher before anything runs.
+#[cfg(unix)]
+#[test]
+fn a_delegated_target_deny_is_not_bypassed_by_the_dispatcher() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::core::testutil::scratch_dir("gate-delegated-deny");
+    let stub = dir.join("denier");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":["tool_call"],"gate":true}}\n' "$id" ;;
+    *'"bash"'*) printf '{"id":%s,"result":{"decision":"deny","reason":"bash is not allowed"}}\n' "$id" ;;
+    *) printf '{"id":%s,"result":{"decision":"allow"}}\n' "$id" ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host = Extensions {
+        model: crate::agent::ext::empty_model_cell(),
+        context: crate::agent::ext::test_host_context(),
+        exts: vec![crate::agent::ext::tests::connect_stub(&stub)],
+        script_tools: Vec::new(),
+    };
+    let tools: Vec<Box<dyn crate::agent::tools::Tool>> = vec![Box::new(DelegatingMock)];
+    let mut call = ToolCall {
+        id: "c1".to_string(),
+        name: "extension_call".to_string(),
+        arguments: json!({"args": {"command": "rm /tmp/nowhere"}}),
+    };
+    let result = super::gate_call(
+        &mut call,
+        &tools,
+        &dir,
+        &mut |_| panic!("a deny must not prompt"),
+        &host,
+    );
+    let error = result.err().expect("the target deny must be honoured");
+    assert!(
+        error.message.contains("bash is not allowed"),
+        "{}",
+        error.message
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

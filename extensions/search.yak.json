@@ -1,0 +1,73 @@
+{
+  "lazy": {
+    "description": "Search local files by text or filename using ripgrep.",
+    "tools": [
+      {
+        "name": "grep",
+        "description": "Search file contents for a pattern (needs ripgrep). Returns matching lines with file paths and line numbers. Respects .gitignore.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "Search pattern (regex or literal string)"
+            },
+            "path": {
+              "type": "string",
+              "description": "Directory or file to search (default .)"
+            },
+            "glob": {
+              "type": "string",
+              "description": "Only search files matching this glob, e.g. *.rs"
+            },
+            "ignoreCase": {
+              "type": "boolean",
+              "description": "Case-insensitive search"
+            },
+            "context": {
+              "type": "integer",
+              "description": "Lines of context around each match"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Max matches (default 100)"
+            },
+            "literal": {
+              "type": "boolean",
+              "description": "Treat pattern as a literal string"
+            }
+          },
+          "required": [
+            "pattern"
+          ]
+        },
+        "tier": "read"
+      },
+      {
+        "name": "glob",
+        "description": "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Needs ripgrep.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "Glob pattern to match files, e.g. '*.rs', '**/*.json', or 'src/**/*.rs'"
+            },
+            "path": {
+              "type": "string",
+              "description": "Directory to search in (default: current directory)"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum number of results (default: 1000)"
+            }
+          },
+          "required": [
+            "pattern"
+          ]
+        },
+        "tier": "read"
+      }
+    ]
+  }
+}

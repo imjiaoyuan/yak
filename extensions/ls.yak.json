@@ -1,0 +1,25 @@
+{
+  "lazy": {
+    "description": "List local directory contents.",
+    "tools": [
+      {
+        "name": "ls",
+        "description": "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Directory to list (default .)"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum entries (default 500)"
+            }
+          }
+        },
+        "tier": "read"
+      }
+    ]
+  }
+}

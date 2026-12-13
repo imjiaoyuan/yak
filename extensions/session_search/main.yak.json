@@ -1,0 +1,64 @@
+{
+  "lazy": {
+    "description": "Search persisted conversation transcripts through a disposable local text index.",
+    "tools": [
+      {
+        "name": "session_search",
+        "tier": "exec",
+        "description": "Search a disposable local FTS5 index of persisted transcripts. Active branch only by default; never modifies transcripts. read returns a capped exact JSON turn. Warnings identify ignored unsealed tails. cwd is an exact recorded path; dates are inclusive YYYY-MM-DD UTC date prefixes.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "search",
+                "read",
+                "reindex"
+              ]
+            },
+            "query": {
+              "type": "string",
+              "description": "Literal words, AND matched; not FTS syntax"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "turn": {
+              "type": "string"
+            },
+            "all_branches": {
+              "type": "boolean"
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Exact recorded cwd"
+            },
+            "after": {
+              "type": "string",
+              "description": "Inclusive YYYY-MM-DD"
+            },
+            "before": {
+              "type": "string",
+              "description": "Inclusive YYYY-MM-DD"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 10000
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

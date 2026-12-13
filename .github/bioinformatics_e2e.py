@@ -23,14 +23,24 @@ class Model(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.requests.append(body)
         round_number = len(self.requests)
-        if round_number <= 2:
-            name, arguments = (
-                ("bioinformatics_search", {"query": "pdb_download_url", "limit": 100})
-                if round_number == 1 else
-                ("bioinformatics_call", {"provider": "pdb", "tool": "pdb_download_url",
-                                         "arguments": {"pdb_id": "4HHB"}})
-            )
-            delta = {"tool_calls": [{"index": 0, "id": f"call_{round_number}", "type": "function",
+        if round_number == 1:
+            name, arguments = ("extension_search", {"query": "bioinformatics"})
+            delta = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                      "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+            reason = "tool_calls"
+        elif round_number == 2:
+            name = "extension_call"
+            arguments = {"plugin": "bioinformatics", "tool": "bioinformatics_search",
+                         "args": {"query": "pdb_download_url", "limit": 100}}
+            delta = {"tool_calls": [{"index": 0, "id": "call_2", "type": "function",
+                                      "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+            reason = "tool_calls"
+        elif round_number == 3:
+            name = "extension_call"
+            arguments = {"plugin": "bioinformatics", "tool": "bioinformatics_call",
+                         "args": {"provider": "pdb", "tool": "pdb_download_url",
+                                  "arguments": {"pdb_id": "4HHB"}}}
+            delta = {"tool_calls": [{"index": 0, "id": "call_3", "type": "function",
                                       "function": {"name": name, "arguments": json.dumps(arguments)}}]}
             reason = "tool_calls"
         else:
@@ -79,14 +89,19 @@ def main() -> None:
                 thread.join(timeout=5)
         assert result.returncode == 0, result.stderr
         assert "bioinformatics host smoke passed" in result.stdout, result.stdout
-        assert len(Model.requests) == 3, len(Model.requests)
-        names = {row["function"]["name"] for row in Model.requests[0]["tools"]}
-        assert {"bioinformatics_search", "bioinformatics_call"} <= names, (names, result.stderr, result.stdout)
-        search = [row for row in Model.requests[1]["messages"] if row["role"] == "tool"]
-        assert search and 'pdb_download_url' in search[-1]["content"], search
-        calls = [row for row in Model.requests[2]["messages"] if row["role"] == "tool"]
+        assert len(Model.requests) == 4, len(Model.requests)
+        for index, request in enumerate(Model.requests, 1):
+            names = {row["function"]["name"] for row in request["tools"]}
+            assert {"extension_search", "extension_call"} <= names, (index, names)
+            assert not {"bioinformatics_search", "bioinformatics_call"} & names, \
+                (index, names, "lazy plugin tools must stay out of every request")
+        catalog = [row for row in Model.requests[1]["messages"] if row["role"] == "tool"]
+        assert catalog and "bioinformatics_search" in catalog[-1]["content"], catalog
+        search = [row for row in Model.requests[2]["messages"] if row["role"] == "tool"]
+        assert search and "pdb_download_url" in search[-1]["content"], search
+        calls = [row for row in Model.requests[3]["messages"] if row["role"] == "tool"]
         assert calls and "https://files.rcsb.org/download/4hhb.cif" in calls[-1]["content"], calls
-    print("bioinformatics host e2e passed (discovery, schema, local call, paths with spaces, shutdown)")
+    print("bioinformatics host e2e passed (lazy catalog, nested calls, local call, paths with spaces, shutdown)")
 
 
 if __name__ == "__main__":

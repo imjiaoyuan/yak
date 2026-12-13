@@ -1355,6 +1355,14 @@ impl From<CallRefusal> for tools::ToolOutput {
     }
 }
 
+fn tier_name(tier: crate::agent::approval::Tier) -> &'static str {
+    match tier {
+        crate::agent::approval::Tier::Read => "read",
+        crate::agent::approval::Tier::Write => "write",
+        crate::agent::approval::Tier::Exec => "exec",
+    }
+}
+
 /// Validate arguments and clear the approval gate. Ok(ClearedCall) means
 /// cleared for execution; Err carries the refusal that is fed back to the
 /// model as an error result.
@@ -1386,15 +1394,11 @@ fn gate_call<'a>(
     let verdict = hooks
         .gate_tool_call(&json!({
             "tool": call.name,
-            "tier": match tool.tier() {
-                crate::agent::approval::Tier::Read => "read",
-                crate::agent::approval::Tier::Write => "write",
-                crate::agent::approval::Tier::Exec => "exec",
-            },
+            "tier": tier_name(tool.tier()),
             "args": call.arguments
         }))
         .map_err(denial)?;
-    let (ask, rewritten) = match verdict {
+    let (outer_ask, rewritten) = match verdict {
         crate::agent::ext::GateVerdict::Deny(reason) => {
             return Err(denial(format!("denied: {reason}")));
         }
@@ -1411,16 +1415,76 @@ fn gate_call<'a>(
             return Err(denial(format!("invalid rewritten arguments: {e}")));
         }
     }
+    // A delegating tool (`extension_call`) names the tool it is really about
+    // to run. Gate that target too, with its own name, tier and arguments, so
+    // a per-tool deny/prompt policy and its prompt label survive the generic
+    // route. The target resolves *after* the outer rewrite; its own gate
+    // rewrite may only change the target arguments, never the identity.
+    let delegated = tool.delegated_call(&call.arguments).map_err(denial)?;
+    let mut target_ask: Option<(String, Option<String>, String, String)> = None;
+    if let Some(delegated) = delegated {
+        let mut arguments = delegated.arguments.clone();
+        if let Err(e) = tools::validate(&delegated.parameters, &mut arguments) {
+            return Err(denial(format!(
+                "invalid arguments for '{}': {e}",
+                delegated.name
+            )));
+        }
+        let verdict = hooks
+            .gate_tool_call(&json!({
+                "tool": delegated.name,
+                "tier": tier_name(delegated.tier),
+                "args": arguments,
+                "via": call.name,
+            }))
+            .map_err(denial)?;
+        let (ask, rewritten) = match verdict {
+            crate::agent::ext::GateVerdict::Deny(reason) => {
+                return Err(denial(format!("denied: {reason}")));
+            }
+            crate::agent::ext::GateVerdict::Allow { args } => (None, args),
+            crate::agent::ext::GateVerdict::Ask {
+                reason,
+                pattern,
+                args,
+            } => (Some((reason, pattern)), args),
+        };
+        if let Some(rewritten) = rewritten {
+            arguments = rewritten;
+            if let Err(e) = tools::validate(&delegated.parameters, &mut arguments) {
+                return Err(denial(format!(
+                    "invalid rewritten arguments for '{}': {e}",
+                    delegated.name
+                )));
+            }
+        }
+        let preview = tools::args_preview(&delegated.name, &arguments);
+        (delegated.apply)(&mut call.arguments, arguments);
+        if let Some((reason, pattern)) = ask {
+            target_ask = Some((reason, pattern, delegated.name, preview));
+        }
+    }
     let preview = tool.preview(&call.arguments);
     let diff = tool.diff(&call.arguments, cwd).filter(|d| !d.is_empty());
-    if let Some((reason, pattern)) = ask {
+    // One prompt, merged: a target ask wins because it names the tool the
+    // user is really allowing; otherwise the outer ask surfaces as usual.
+    let ask = target_ask.or_else(|| {
+        outer_ask
+            .map(|(reason, pattern)| (reason, pattern, tool.name().to_string(), preview.clone()))
+    });
+    if let Some((reason, pattern, ask_tool, ask_preview)) = ask {
+        let ask_diff = if ask_tool == tool.name() {
+            diff.as_deref()
+        } else {
+            None
+        };
         // the ask is about to surface to the user: name it for extensions
         // (the desktop-notification enabler — see extensions/notify.py)
         if hooks.subscribes("approval") {
             let mut payload = json!({
                 "cwd": cwd.display().to_string(),
-                "tool": tool.name(),
-                "preview": preview,
+                "tool": ask_tool,
+                "preview": ask_preview,
                 "pattern": pattern,
             });
             if crate::term::focus_known() {
@@ -1429,9 +1493,9 @@ fn gate_call<'a>(
             hooks.fire("approval", &payload);
         }
         let answer = on_approval(ApprovalRequest {
-            tool: tool.name(),
-            preview: &preview,
-            diff: diff.as_deref(),
+            tool: &ask_tool,
+            preview: &ask_preview,
+            diff: ask_diff,
             reason: &reason,
             pattern: pattern.as_deref(),
         });
@@ -1443,13 +1507,13 @@ fn gate_call<'a>(
                 hooks.fire(
                     "approval_granted",
                     &json!({
-                        "tool": tool.name(),
+                        "tool": ask_tool,
                         "pattern": pattern,
                     }),
                 );
             }
             ApprovalResponse::Deny => {
-                return Err(denial(format!("denied by user: {preview}")));
+                return Err(denial(format!("denied by user: {ask_preview}")));
             }
         }
     }
