@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 class ExtensionLayoutTests(unittest.TestCase):
     def test_skills_namespace_roots_and_collection_symlinks(self):
-        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/extensions/skills"))
+        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/skills/main.py"))
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             # a real skill, an installed collection symlink, and unscanned
@@ -33,7 +33,7 @@ class ExtensionLayoutTests(unittest.TestCase):
             self.assertEqual({skill["name"] for skill in skills}, {"custom", "paper", "legacy"})
 
     def test_migrate_layout_moves_local_skills_into_the_namespace(self):
-        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/extensions/skills"))
+        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/skills/main.py"))
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for relative, skill, symlink in (
@@ -62,7 +62,7 @@ class ExtensionLayoutTests(unittest.TestCase):
             module["migrate_layout"](root, root)  # idempotent
 
     def test_commands_use_plugin_owned_templates(self):
-        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/extensions/commands"))
+        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/commands/main.py"))
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             directory = root / "extensions/commands/templates"
@@ -71,7 +71,7 @@ class ExtensionLayoutTests(unittest.TestCase):
             self.assertIn("sample", module["names"](str(root), str(root)))
 
     def test_model_pin_uses_plugin_owned_state(self):
-        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/extensions/model_pin"))
+        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/model_pin"))
         with tempfile.TemporaryDirectory() as scratch:
             with patch.dict(os.environ, {"YAK_USER_PATH": scratch}):
                 self.assertEqual(Path(module["pins_path"]()), Path(scratch) / "extensions/model_pin/pins.json")

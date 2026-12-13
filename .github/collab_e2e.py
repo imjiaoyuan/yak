@@ -56,7 +56,7 @@ def check(binary):
             user.mkdir()
             home = project / ".yak" / "extensions" / "collab"
             home.mkdir(parents=True)
-            shutil.copy2(ROOT / "examples/extensions/collab/main.py", home / "main.py")
+            shutil.copy2(ROOT / "extensions/collab/main.py", home / "main.py")
             (project / "shared.txt").write_text("original", encoding="utf-8")
             (user / "config.json").write_text(json.dumps({
                 "providers": {"mock": {"kind": "openai-compat",

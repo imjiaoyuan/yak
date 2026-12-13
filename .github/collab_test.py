@@ -17,7 +17,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "examples" / "extensions" / "collab" / "main.py"
+PLUGIN = ROOT / "extensions" / "collab" / "main.py"
 
 
 def load_plugin():

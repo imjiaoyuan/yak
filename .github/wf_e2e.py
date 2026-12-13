@@ -23,8 +23,8 @@ import threading
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXT = os.path.join(REPO, "examples", "extensions", "workflow.py")
-GRAPHS = os.path.join(REPO, "examples", "workflows")
+EXT = os.path.join(REPO, "extensions", "workflow", "main.py")
+GRAPHS = os.path.join(REPO, "extensions", "workflow", "graphs")
 seen = {"models": [], "tools": [], "prompts": []}
 
 

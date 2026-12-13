@@ -15,9 +15,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "examples/extensions/evolve"
+PLUGIN = ROOT / "extensions/evolve"
 sys.path.insert(0, str(PLUGIN))
-sys.path.insert(0, str(ROOT / "examples/extensions"))
+sys.path.insert(0, str(ROOT / "extensions"))
 import review  # noqa: E402
 import worker  # noqa: E402
 
@@ -146,7 +146,7 @@ class StateTests(Fixture):
         path = self.user / "extensions/evolve/state.json"
         script = (
             "import sys\n"
-            "sys.path.insert(0, %r)\n" % str(ROOT / "examples" / "extensions")
+            "sys.path.insert(0, %r)\n" % str(ROOT / "extensions")
             + "from evolve import worker\n"
             "state = worker.ReviewState(%r)\n" % str(path)
             + "print('won' if state.claim('a', 'turn-x') else 'lost')\n"

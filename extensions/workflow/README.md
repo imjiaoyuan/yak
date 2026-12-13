@@ -1,6 +1,6 @@
 # workflows
 
-JSON graphs for the `workflow` extension (`examples/extensions/workflow.py`).
+JSON graphs for the `workflow` extension (`extensions/workflow/main.py`).
 Drop them into `.yak/workflows/` (project, nearest up wins) or
 `~/.yak/workflows/` and drive them from a session: `/workflow run <name>
 {json input}`.

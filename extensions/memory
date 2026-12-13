@@ -48,7 +48,7 @@ ACTIONS = ("list", "add", "patch", "remove", "compact")
 def _load_storage():
     """Import _learning.storage from the two supported layouts only.
 
-    Source: examples/extensions/memory (a file) -> examples/extensions.
+    Source: extensions/memory (a file) -> extensions.
     Installed: extensions/memory/main.py -> extensions.
     """
     try:

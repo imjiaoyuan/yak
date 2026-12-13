@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXTENSIONS = ROOT / "examples" / "extensions"
+EXTENSIONS = ROOT / "extensions"
 MEMORY_PATH = EXTENSIONS / "memory"
 
 sys.path.insert(0, str(EXTENSIONS))

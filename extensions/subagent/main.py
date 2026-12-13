@@ -28,7 +28,7 @@ Agent definitions are markdown with frontmatter, one file per agent:
     ---
     You are a scout. Report file:line facts, not prose. Never edit anything.
 
-Four sample definitions ship in `examples/agents/` — scout and reviewer
+Four sample definitions ship in `extensions/subagent/agents/` — scout and reviewer
 (inspect and report; the shipped reviewer also runs commands), planner
 (think-only), worker (edits and runs commands) — and
 two built-ins of the same names cover the case where no file exists at all.

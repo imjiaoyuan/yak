@@ -108,7 +108,7 @@ def run():
             # ctrl+c abandoned the call we are running: stop child processes
             # here. This loop only hears it once the call returns — a tool
             # that owns children reads stdin on a second thread instead, see
-            # examples/extensions/subagent.py
+            # extensions/subagent/main.py
             pass
         elif kind == "shutdown":
             break

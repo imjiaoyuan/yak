@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-EXT = Path(__file__).resolve().parents[1] / "examples" / "extensions" / "jq"
+EXT = Path(__file__).resolve().parents[1] / "extensions" / "jq"
 
 
 class JqExtensionTests(unittest.TestCase):

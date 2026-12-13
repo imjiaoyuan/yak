@@ -464,9 +464,6 @@ def run(cmd, env, cwd=None, stdin=None, timeout=120):
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-HANDSHAKE = '{"id":1,"type":"initialize","params":{}}\n'
-
-
 def assert_example_handshake(name, out):
     """One line of `initialize` must come back as a well-formed result."""
     lines = [ln for ln in out.stdout.splitlines() if ln.strip()]
@@ -494,9 +491,25 @@ def probe_examples(ex_dir, env):
         except ValueError:
             node_ts = False
     ran, skipped = [], []
+    probe_home = tempfile.TemporaryDirectory(prefix="yak-probe-")
+    handshake = json.dumps({"id": 1, "type": "initialize",
+                            "params": {"cwd": probe_home.name,
+                                       "user_dir": probe_home.name}}) + "\n"
     for name in sorted(os.listdir(ex_dir)):
         path = os.path.join(ex_dir, name)
-        if not os.path.isfile(path):
+        if os.path.isdir(path):
+            # plugin-home layout: the entry point is <plugin>/main.py; data
+            # directories without one (approval, r_stats) carry no protocol.
+            path = os.path.join(path, "main.py")
+            name = os.path.join(name, "main.py")
+            if not os.path.isfile(path):
+                continue
+            if name == "bioinformatics/main.py":
+                # a launcher for its local .venv; the dedicated
+                # bioinformatics e2e owns this lane and its dependencies.
+                skipped.append(f"{name} (dedicated e2e lane)")
+                continue
+        elif not os.path.isfile(path):
             continue
         with open(path, encoding="utf-8") as f:
             body = f.read()
@@ -530,10 +543,11 @@ def probe_examples(ex_dir, env):
         if argv is None:
             skipped.append(f"{name} ({why})")
             continue
-        out = subprocess.run(argv, input=HANDSHAKE, capture_output=True,
-                             text=True, timeout=60, env=env)
+        out = subprocess.run(argv, input=handshake, capture_output=True,
+                             text=True, timeout=60, env=env, cwd=probe_home.name)
         assert_example_handshake(name, out)
         ran.append(name)
+    probe_home.cleanup()
     return ran, skipped
 
 
@@ -541,7 +555,7 @@ def check_plugin_regressions():
     import runpy
     from unittest.mock import patch
 
-    notify = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "examples", "extensions", "notify.py"))
+    notify = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "extensions", "notify.py"))
     with patch.dict(os.environ, {"KONSOLE_DBUS_SESSION": "/Sessions/7"}), \
          patch("platform.system", return_value="Linux"), \
          patch("shutil.which", return_value="/usr/bin/tput"), \
@@ -581,7 +595,8 @@ def check_plugin_regressions():
         desktop.assert_not_called()
         bell.assert_not_called()
 
-    extensions = os.path.join(os.path.dirname(__file__), "..", "examples", "extensions")
+    extensions = os.path.join(os.path.dirname(__file__), "..", "extensions")
+    mcp_bridge = os.path.join(extensions, "mcp_bridge.py")
     with tempfile.TemporaryDirectory(prefix="yak-plugin-ci-") as root:
         checkpoint = runpy.run_path(os.path.join(extensions, "workspace_checkpoint.py"))
         work = os.path.join(root, "work")
@@ -621,7 +636,7 @@ def check_plugin_regressions():
                 os.environ["YAK_CHECKPOINT_DIR"] = before
 
         config = os.path.join(root, "config.json")
-        skills = runpy.run_path(os.path.join(extensions, "skills"))
+        skills = runpy.run_path(os.path.join(extensions, "skills", "main.py"))
         assert skills["disabled_names"](config) == []
         with open(config, "w") as f:
             f.write("[]")
@@ -647,7 +662,7 @@ def check_plugin_regressions():
             def request(self, method, params, timeout):
                 assert method == "tools/list"
                 return self.data[params.get("cursor")]
-        mcp = runpy.run_path(os.path.join(extensions, "mcp_bridge.py"))
+        mcp = runpy.run_path(mcp_bridge)
         pages = {None: {"tools": [{"name": "first"}], "nextCursor": "more"},
                  "more": {"tools": [{"name": "second"}]}}
         bridge = mcp["Server"]("mock", {})
@@ -663,8 +678,7 @@ def check_plugin_regressions():
         # the listing cache lives beside the bridge, so exercise it on a copy
         lazy = os.path.join(root, "bridge")
         os.makedirs(lazy)
-        shutil.copyfile(os.path.join(extensions, "mcp_bridge.py"),
-                        os.path.join(lazy, "mcp_bridge.py"))
+        shutil.copyfile(mcp_bridge, os.path.join(lazy, "mcp_bridge.py"))
         local = runpy.run_path(os.path.join(lazy, "mcp_bridge.py"))
         key = local["spec_key"]
         assert key({"command": "a"}) == key({"command": "a"})
@@ -1062,7 +1076,7 @@ def main():
         assert tool_msgs and "hello dev" in tool_msgs[0].get("content", ""), \
             f"rust tool result missing: {json.dumps(round2)[-300:]!r}"
 
-    # the reference-template lane: the node template in examples/extensions speaks the
+    # the reference-template lane: the node template in extensions speaks the
     # protocol natively (initialize -> advertised tools), so the reference-style
     # extensions can ride the same host
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1071,7 +1085,7 @@ def main():
         "input": 1000, "output": 20, "cached": 960}, "last_usage": {
         "input": 100, "output": 2, "cached": 0}}
     def render_status(context):
-        status = subprocess.run([sys.executable, os.path.join(root, "examples", "extensions", "status")],
+        status = subprocess.run([sys.executable, os.path.join(root, "extensions", "status")],
             input=json.dumps({"id": 1, "type": "run_command", "context": context}) + "\n",
             capture_output=True, text=True, encoding="utf-8", timeout=10)
         assert status.returncode == 0, status.stderr
@@ -1100,7 +1114,7 @@ def main():
     status_context["context"].update(window=100000, percent=20.0, remaining=80000)
     text = render_status(status_context)
     assert "compact auto off\n" in text and "window unknown" not in text, text
-    tpl = os.path.join(root, "examples", "extensions", "template.js")
+    tpl = os.path.join(root, "extensions", "template.js")
     if shutil.which("node"):
         out = subprocess.run(
             ["node", tpl],
@@ -1112,9 +1126,9 @@ def main():
 
     # examples lane: every shipped example parses and every protocol
     # extension answers `initialize` — the net under the per-example lanes
-    ex_dir = os.path.join(root, "examples", "extensions")
+    ex_dir = os.path.join(root, "extensions")
     ran, skipped = probe_examples(ex_dir, env)
-    assert "subagent.py" in ran, \
+    assert "subagent/main.py" in ran, \
         f"the examples lane lost coverage: ran={ran} skipped={skipped}"
     print(f"examples: {len(ran)} probed, {len(skipped)} skipped {skipped}")
 
@@ -1221,11 +1235,11 @@ def main():
     # <available_skills> entries (name, description, location) and the
     # project copy must shadow a same-named user skill
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    skills_ext = os.path.join(here, "examples", "extensions", "skills")
+    skills_ext = os.path.join(here, "extensions", "skills", "main.py")
     if os.path.isfile(skills_ext):
         os.makedirs(os.path.join(user, "extensions", "skills"), exist_ok=True)
         shutil.copyfile(skills_ext, os.path.join(user, "extensions", "skills", "main.py"))
-        shutil.copytree(os.path.join(here, "examples", "extensions", "_learning"),
+        shutil.copytree(os.path.join(here, "extensions", "_learning"),
                         os.path.join(user, "extensions", "_learning"))
         if sys.platform == "win32":
             probe = subprocess.run(
@@ -1236,7 +1250,7 @@ def main():
                 cwd=work, env=env, timeout=30)
             assert probe.returncode == 0 and '"skills"' in probe.stdout, \
                 f"skills plugin standalone failed: {probe.stderr[-1200:]!r} {probe.stdout[-400:]!r}"
-        skills_src = os.path.join(here, "examples", "skills")
+        skills_src = os.path.join(here, "extensions", "skills")
         if os.path.isdir(skills_src):
             for entry in sorted(os.listdir(skills_src)):
                 src = os.path.join(skills_src, entry)
@@ -1265,7 +1279,7 @@ def main():
         assert "<description>project copy wins</description>" in system, \
             f"the project skill must shadow the user copy: {system[-400:]!r}"
 
-    # subagent lane: examples/extensions/subagent.py mounts a tool that spawns
+    # subagent lane: extensions/subagent/main.py mounts a tool that spawns
     # a real child yak (--json, its own tools and system prompt), reads its
     # event stream and hands the conclusion back as the tool result. The
     # scout definition's tool subset names grep, which ships as an example
@@ -1273,12 +1287,12 @@ def main():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sub_dst = os.path.join(user, "extensions", "subagent")
     os.makedirs(sub_dst, exist_ok=True)
-    shutil.copyfile(os.path.join(here, "examples", "extensions", "subagent.py"),
+    shutil.copyfile(os.path.join(here, "extensions", "subagent", "main.py"),
                     os.path.join(sub_dst, "main.py"))
     # search carries no manifest header, so on unix it must be executable to
     # be discovered as a resident extension; windows has no shebang execution,
     # so it rides behind a .cmd shim like every other python entry there
-    search_src = os.path.join(here, "examples", "extensions", "search")
+    search_src = os.path.join(here, "extensions", "search")
     if sys.platform == "win32":
         search_py = os.path.join(user, "extensions", "search.py")
         shutil.copyfile(search_src, search_py)
@@ -1529,7 +1543,7 @@ def check_rpc(binary):
         # the blacklist gate plugin plus one ask-list pattern so the bash
         # call raises a remote approval
         ext = os.path.join(user, "extensions", "blacklist")
-        shutil.copytree(os.path.join(os.path.dirname(__file__), "..", "examples", "extensions", "blacklist"),
+        shutil.copytree(os.path.join(os.path.dirname(__file__), "..", "extensions", "blacklist"),
                         ext)
         with open(os.path.join(ext, "blacklist"), "w") as f:
             f.write("echo\n")

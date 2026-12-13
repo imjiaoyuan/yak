@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Bioinformatics extension dependencies
-        run: python -m pip install -r examples/extensions/bioinformatics/requirements.txt
+        run: python -m pip install -r extensions/bioinformatics/requirements.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def main() -> int:
-    plugin = Path(__file__).resolve().parents[1] / "examples" / "extensions" / "bioinformatics"
+    plugin = Path(__file__).resolve().parents[1] / "extensions" / "bioinformatics"
     environment = os.environ.copy()
     existing = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = str(plugin) + (os.pathsep + existing if existing else "")

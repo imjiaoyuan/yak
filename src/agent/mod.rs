@@ -1415,7 +1415,7 @@ fn gate_call<'a>(
     let diff = tool.diff(&call.arguments, cwd).filter(|d| !d.is_empty());
     if let Some((reason, pattern)) = ask {
         // the ask is about to surface to the user: name it for extensions
-        // (the desktop-notification enabler — see examples/extensions/notify.py)
+        // (the desktop-notification enabler — see extensions/notify.py)
         if hooks.subscribes("approval") {
             let mut payload = json!({
                 "cwd": cwd.display().to_string(),

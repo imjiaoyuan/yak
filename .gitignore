@@ -1,4 +1,4 @@
 /target
 .yak/
 __pycache__/
-examples/extensions/mcp_cache.json
+extensions/mcp_cache.json

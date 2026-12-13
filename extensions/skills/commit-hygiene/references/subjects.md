@@ -3,7 +3,7 @@
 Good subjects name the user-visible change in imperative lowercase:
 
 - `add interactive agent repl with slash commands`
-- `move the ls tool onto the extension surface as examples/extensions/ls`
+- `move the ls tool onto the extension surface as extensions/ls`
 - `replace the webfetch built-in with a stdlib-urllib example extension, byte-compatible`
 
 Bad ones, and why:

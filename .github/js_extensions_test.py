@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-EXT = Path(__file__).resolve().parents[1] / "examples" / "extensions"
+EXT = Path(__file__).resolve().parents[1] / "extensions"
 NODE = shutil.which("node")
 
 

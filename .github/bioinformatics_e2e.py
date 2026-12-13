@@ -48,7 +48,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 def main() -> None:
     binary = str(Path(sys.argv[1]).resolve())
-    source = Path(__file__).resolve().parents[1] / "examples/extensions/bioinformatics"
+    source = Path(__file__).resolve().parents[1] / "extensions/bioinformatics"
     with tempfile.TemporaryDirectory(prefix="yak bioinformatics ") as scratch:
         root = Path(scratch).resolve()
         user = root / "user with spaces"

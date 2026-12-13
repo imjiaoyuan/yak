@@ -17,7 +17,7 @@
 #
 # Verdicts are not persisted or enforced — this is an on-demand review you
 # read in the session. For automatic end-of-turn runs, point a workflow
-# graph (examples/workflows/review.json) at the same child shape.
+# graph (extensions/workflow/graphs/review.json) at the same child shape.
 #
 # Install into ~/.yak/extensions/ or the project's .yak/extensions/, /reload.
 import json

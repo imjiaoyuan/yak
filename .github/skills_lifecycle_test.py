@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS_PATH = ROOT / "examples" / "extensions" / "skills"
+SKILLS_PATH = ROOT / "extensions" / "skills" / "main.py"
 
 SKILLS = runpy.run_path(str(SKILLS_PATH))
 MANAGE = SKILLS["ManageError"]
