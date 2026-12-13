@@ -90,13 +90,34 @@ An extension file may declare its identity, environment and launch command in an
 ```
 
 - `version` is informational: `/status` and the banner show the plugin as `stem@version`.
+- `protocol_version` optionally declares the extension protocol generation. This yak supports the positive integer `1`; an unsupported version or a non-integer value is an error before the extension starts. Omitting the field preserves compatibility with existing plugins. This is independent of the informational plugin `version` and the yak binary version. Resident initialization can also declare `protocol_version`; see [protocol compatibility](#protocol-compatibility).
 - `env` narrows every spawn of the extension to a small baseline (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`) plus the variables matching the patterns (`*` wildcard, exact otherwise). Absent — or no sidecar at all — inherits the full environment, as always. Declare only what the extension genuinely reads: a whitelist is a trust statement, and a sidecar without the extension file itself stays inert.
 - `command` is an optional nonempty array of strings: program first, then fixed arguments. The host appends the entry file path, then the tool argument in `arg-mode: argv`. This overrides the script header's `interpreter`, the default Python launcher and automatic Rust compilation. Tokens support `${ENV_VAR}` expansion. No shell parses them: paths with spaces stay one token, and shell operators have no special meaning. A bare program name resolves through the inherited `PATH`; use an absolute program path to pin a runtime. Relative program paths resolve from the agent's working directory, not the plugin directory.
 - `entry` is directory-only: a nonempty relative file path inside the extension directory, without `..` components. The selected file must exist. It can be non-executable when `command` is provided or when it is a manifest script tool; otherwise normal executable requirements apply. For an explicitly selected `main.py`, the existing Python default still applies. Single-file sidecars cannot declare `entry`.
 - `model` (boolean, default false) declares that this resident may send `model_request` frames — see [Model requests](#model-requests). Script tools have no resident loop and cannot ask, whatever their sidecar says.
 - Unknown keys are ignored; a malformed sidecar fails discovery loudly (it declares a security boundary — half-applying one is worse than refusing the plugin). The sidecar file is never scanned as an extension and does not claim the stem.
 
-`/reload` re-discovers and respawns everything, incrementally: a resident whose file and sidecar still carry the same fingerprint keeps running untouched (its child process, tool state and live progress survive the reload) — only new, changed and removed files are spawned and shut down. A broken or slow extension degrades alone: it warns dimly and mounts nothing; `/status` shows the failure reason. Extension stderr is kept in a 20-line diagnostics tail: stray stdout that is not valid protocol lands there too.
+`/reload` re-discovers and respawns everything, incrementally: an unchanged healthy resident keeps running untouched (its child process, tool state and live progress survive the reload). New and changed entries start, removed entries stop; a failed protocol handshake or a dead/failed required resident is also retried on explicit reload. An optional resident whose startup handshake fails or times out degrades alone: it warns dimly and mounts nothing; `/status` shows the failure reason. Discovery errors, including malformed or incompatible sidecars, abort discovery rather than partially applying configuration. Extension stderr is kept in a 20-line diagnostics tail: stray stdout that is not valid protocol lands there too.
+
+### Required plugins
+
+Use `extensions.required` in the user `config.json` when a plugin must be available for a session, for example an approval policy:
+
+```json
+{
+  "extensions": {
+    "required": ["approval", "blacklist"]
+  }
+}
+```
+
+Names identify resident file stems, directory names or script-tool owners, not display versions. A script tool can also be required by its declared tool name. The list must contain nonblank strings; a malformed list is an error, never silently filtered. It does not install or enable anything: a required plugin that is missing, disabled or failed prevents session startup. Ordinary optional residents retain their independent startup degradation.
+
+Requiring a lazy resident opts into starting and validating its handshake at startup rather than deferring it until first use. Required script tools must be discovered, but their interpreters and results cannot be verified without executing the tool: required status does not run a script-tool call as a probe.
+
+Startup and `/reload` read the requirement list. Task and tool boundaries check the loaded requirement without rereading configuration; shell escapes and extension commands also refuse execution while it is unsatisfied. A required resident that dies is not silently restarted at those boundaries: fix the plugin and `/reload` to perform a fresh handshake. A reload that rebuilds the host but cannot satisfy the new requirement leaves execution blocked; diagnostic commands and another `/reload` remain available. This includes a valid JSON configuration with a malformed `extensions.required` value. A discovery failure leaves the previously loaded host unchanged. Invalid JSON or a non-object configuration root retains the existing fatal configuration-error behavior.
+
+This requirement belongs to user configuration, not to a plugin's own manifest. It is a readiness requirement, not a sandbox, a guarantee about advertised policy behavior or a claim that installed plugin code is safe.
 
 ### On-demand pure-tool plugins
 
@@ -224,6 +245,18 @@ For hooks, commands and multi-call tools: the process is spawned **once** per se
 2. Host sends `initialize`; the extension must reply within **10s**.
 3. Requests flow: `call_tool`, `run_command`, `event`: each answered by id.
 4. On exit or `/reload`: host sends `shutdown` and waits up to 0.25s for a clean exit, then kills the process. A dead extension is respawned lazily on its next use (tool call, command or hook): a crash costs one call, not the rest of the session. `/reload` still re-reads the discovery dirs.
+
+### Protocol compatibility
+
+The supported protocol generation is `1`. A resident may declare it in the `initialize` result:
+
+```json
+{"id": 1, "result": {"protocol_version": 1, "tools": [], "events": []}}
+```
+
+The optional sidecar declaration and the optional initialization declaration are checked independently. Omitting either is allowed for legacy plugins; explicitly supplying an unsupported generation, `null`, a string, a boolean or a non-positive/non-integer number is an error, not a request to use a default. The host validates the handshake before mounting any tools, commands, hooks or prompt sections. This check also applies to lazy activation and a resident's restart handshake. Correct an incompatible plugin and `/reload` before trying it again; the host never replays a dispatched tool call to negotiate compatibility.
+
+The outer request field `"v": 1` describes the message envelope. Existing replies may omit `v`; if a reply supplies it, it must match the supported envelope version. It is not the informational plugin `version` string or the host binary version sent in `initialize.params.version`.
 
 ### Messages
 

@@ -71,6 +71,13 @@ pub fn repl(
             break;
         }
         if let Some(rest) = text.strip_prefix('!') {
+            // a shell escape executes work like any tool call: a declared
+            // hard dependency that is not ready refuses it too, so a failed
+            // `/reload` cannot be worked around from the prompt
+            if let Err(e) = session.extensions.ensure_required() {
+                eprintln!("Error: {e}");
+                continue;
+            }
             let status = crate::platform::run_shell_interactive(rest, &session.cwd);
             match status {
                 Ok(s) => {
@@ -1111,6 +1118,14 @@ fn repl_command(
             if other.starts_with('/')
                 && let Some(ext) = session.extensions.command_owner(name)
             {
+                // an extension command executes the plugin out of process;
+                // while a declared hard dependency is not ready it is
+                // refused like a tool call. Reading commands (/help,
+                // /status, …) stay available so the user can diagnose.
+                if let Err(e) = session.extensions.ensure_required() {
+                    eprintln!("Error: {e}");
+                    return false;
+                }
                 let context = command_context(session);
                 match ext.run_command(name, arg, Some(&context)) {
                     Ok(reply) => {

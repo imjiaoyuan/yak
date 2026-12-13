@@ -1,5 +1,80 @@
 use super::*;
 
+/// The transport frame envelope revision the host stamps on every request
+/// (`"v": 1`). This is not a capability a plugin declares: replies carry
+/// only the request id, and this constant stays fixed while protocol
+/// generations are negotiated through `protocol_version`. Keep the two
+/// apart so a frame-shape check can never be mistaken for a version claim.
+pub(super) const FRAME_VERSION: u64 = 1;
+
+/// Protocol generations a plugin may declare, through its sidecar
+/// `protocol_version` or its `initialize` reply's `protocol_version`. An
+/// absent declaration is the legacy shape (pre-negotiation) and stays
+/// accepted; a present one must name a generation in this list.
+pub(super) const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[1];
+
+/// Every version-negotiation failure starts with this marker. The host
+/// treats a stored marker as terminal for the session: replaying the
+/// handshake could repeat an extension's initialize side effects, and
+/// `/reload` (a fresh `Ext`) is the deliberate way to retry.
+pub(super) const PROTOCOL_ERROR_PREFIX: &str = "extension protocol version: ";
+
+pub(super) fn is_terminal_protocol_error(reason: &str) -> bool {
+    reason.starts_with(PROTOCOL_ERROR_PREFIX)
+}
+
+/// Validate one explicitly declared protocol generation. Both declaration
+/// sites (the sidecar and the `initialize` result) share this rule:
+/// - absent = `Ok(None)`: legacy plugins predating negotiation keep working;
+/// - present but not a positive JSON integer (zero, negative, float, string,
+///   boolean, null, out of range) = Err;
+/// - positive but not in [`SUPPORTED_PROTOCOL_VERSIONS`] = Err; it is never
+///   defaulted to 1.
+pub(super) fn declared_protocol_version(value: &Value) -> Result<Option<u32>, String> {
+    let Some(raw) = value.get("protocol_version") else {
+        return Ok(None);
+    };
+    let Some(version) = raw
+        .as_u64()
+        .filter(|version| *version > 0)
+        .and_then(|version| u32::try_from(version).ok())
+    else {
+        return Err(format!(
+            "{PROTOCOL_ERROR_PREFIX}\"protocol_version\" must be a positive integer"
+        ));
+    };
+    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+        let supported = SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "{PROTOCOL_ERROR_PREFIX}unsupported protocol_version {version} (this yak supports {supported})"
+        ));
+    }
+    Ok(Some(version))
+}
+
+/// Validate the `initialize` reply's declared protocol generation. The
+/// sidecar was already checked at discovery by the same rule; this closes
+/// the other declaration site, so a plugin that declares only at handshake
+/// is held to it too.
+pub(super) fn validate_initialize_protocol(result: &Value) -> Result<Option<u32>, String> {
+    declared_protocol_version(result)
+}
+
+/// Outer frame envelope check, deliberately separate from protocol
+/// negotiation. Replies from a legacy plugin carry no `v`; a present `v`
+/// must be the transport revision the host writes. This never reads
+/// `protocol_version`.
+pub(super) fn frame_version_ok(frame: &Value) -> bool {
+    match frame.get("v") {
+        None => true,
+        Some(v) => v.as_u64() == Some(FRAME_VERSION),
+    }
+}
+
 pub(super) fn writer_loop(mut stdin: ChildStdin, rx: Receiver<String>) {
     while let Ok(line) = rx.recv() {
         if stdin.write_all(line.as_bytes()).is_err() {
@@ -96,6 +171,34 @@ pub(super) fn reader_loop(
         if let Some(kind) = value.get("type").and_then(Value::as_str)
             && kind != "lane"
         {
+            // A child-originated typed frame is part of the wire envelope,
+            // not a protocol declaration: a present `v` must be the
+            // transport revision the host writes. An absent one stays the
+            // legacy shape (replies never carried it).
+            if !frame_version_ok(&value) {
+                // An id-bearing model_request has a requester waiting for a
+                // reply: answer it explicitly instead of leaving that lane
+                // parked until the plugin's own timeout. An id-less frame
+                // cannot be correlated to a waiter, so it keeps the ordinary
+                // diagnostics-tail noise semantics below.
+                if kind == "model_request"
+                    && let Some(id) = value.get("id")
+                {
+                    let reply = json!({
+                        "id": id,
+                        "error": format!(
+                            "unsupported model_request frame version; this host writes v {FRAME_VERSION}"
+                        )
+                    });
+                    let _ = writer.send(format!("{reply}\n"));
+                }
+                let mut t = crate::core::sync::lock(tail);
+                if t.len() >= TAIL_LINES {
+                    t.pop_front();
+                }
+                t.push_back(line);
+                continue;
+            }
             if kind == "model_request" {
                 let empty = Value::Null;
                 let id = value.get("id").unwrap_or(&empty);
@@ -114,7 +217,8 @@ pub(super) fn reader_loop(
             // an id-less but well-formed frame: a lane status update an
             // extension streams while a call is in flight (see the subagent
             // example). Anything else is protocol noise → the tail.
-            if value.get("type").and_then(Value::as_str) == Some("lane") {
+            if value.get("type").and_then(Value::as_str) == Some("lane") && frame_version_ok(&value)
+            {
                 let (Some(lane), Some(text)) = (
                     value.get("lane").and_then(Value::as_str),
                     value.get("text").and_then(Value::as_str),
@@ -141,6 +245,15 @@ pub(super) fn reader_loop(
             continue;
         };
         let sender = crate::core::sync::lock(pending).remove(&id);
+        if !frame_version_ok(&value) {
+            if let Some(tx) = sender {
+                let _ = tx.send(Err(format!(
+                    "extension reply used frame version {:?}; this host writes v {FRAME_VERSION}",
+                    value.get("v")
+                )));
+            }
+            continue;
+        }
         if let Some(tx) = sender {
             if value.get("error").is_some() {
                 let _ = tx.send(Err(value["error"]

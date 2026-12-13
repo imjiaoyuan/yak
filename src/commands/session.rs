@@ -223,7 +223,13 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
             .filter(|s| !s.is_empty())
             .collect()
     });
-    let extensions = extensions_connecting.join();
+    let mut extensions = extensions_connecting.join();
+    // `extensions.required` is the user's hard dependency list: a missing,
+    // disabled or failed plugin stops the session here, before the system
+    // prompt is built or any request is made. Its marks then gate the task
+    // boundary and every tool call, so a later `/reload` that breaks one
+    // cannot be worked around.
+    extensions.set_required()?;
     let system = crate::agent::system_prompt::build_system_prompt(
         &cwd,
         args.opt(&["system-prompt"]),
