@@ -1,0 +1,28 @@
+{
+  "lazy": {
+    "description": "Fetch web pages and URLs as readable text.",
+    "tools": [
+      {
+        "name": "webfetch",
+        "description": "Fetch a URL as text (HTML stripped); JSON, XML and plain text pass through. With markdown: true, or on a deepseek-model session when the direct fetch fails, the page is fetched and rendered to Markdown by DeepSeek's Fetch API.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "http(s) URL to fetch"
+            },
+            "markdown": {
+              "type": "boolean",
+              "description": "fetch via DeepSeek's Fetch API (server-side rendered Markdown; needs a deepseek-model session)"
+            }
+          },
+          "required": [
+            "url"
+          ]
+        },
+        "tier": "exec"
+      }
+    ]
+  }
+}

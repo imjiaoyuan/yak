@@ -1931,6 +1931,7 @@ fn plugin_listings_lead_with_the_newest_file() {
             .unwrap();
         ExecToolSpec {
             path,
+            owner: name.to_string(),
             name: name.to_string(),
             description: String::new(),
             schema: serde_json::json!({}),
@@ -3012,4 +3013,824 @@ fn before_request_on_an_empty_host_is_empty() {
         Extensions::empty().before_request(3).unwrap(),
         Vec::<String>::new()
     );
+}
+
+// ---- lazy activation (extension_search / extension_call) -----------------
+
+/// The handshake meta a lazy stub advertises for its `echo` tool.
+fn lazy_echo_meta(tier: &str, text_type: &str) -> Value {
+    json!({
+        "name": "echo",
+        "description": "echo text",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": text_type}},
+            "required": ["text"]
+        },
+        "tier": tier
+    })
+}
+
+/// The matching sidecar `lazy` declaration (string `text`).
+fn lazy_echo_decl(tier: &str) -> Value {
+    json!({
+        "description": "helper plugin",
+        "tools": [{
+            "name": "echo",
+            "description": "echo text",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            },
+            "tier": tier
+        }]
+    })
+}
+
+/// Write a dormant resident that records its start and every call, and
+/// answers `initialize` with `handshake`. Returns (start marker, call sink).
+#[cfg(unix)]
+fn write_lazy_resident(
+    dir: &Path,
+    name: &str,
+    handshake: &Value,
+    lazy: &Value,
+) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let marker = dir.join(format!("{name}.started"));
+    let sink = dir.join(format!("{name}.calls"));
+    let reply = dir.join(format!("{name}.reply.json"));
+    std::fs::write(&reply, serde_json::to_string(handshake).unwrap()).unwrap();
+    let script = dir.join(name);
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf 'started\n' >> '{marker}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":%s}}\n' "$id" "$(cat '{reply}')" ;;
+    *call_tool*) printf '%s\n' "$line" >> '{sink}'; printf '{{"id":%s,"result":"lazy result"}}\n' "$id" ;;
+  esac
+done
+"#,
+            marker = marker.display(),
+            reply = reply.display(),
+            sink = sink.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.yak.json")),
+        serde_json::to_string(&json!({ "lazy": lazy })).unwrap(),
+    )
+    .unwrap();
+    (marker, sink)
+}
+
+#[cfg(unix)]
+fn lazy_host(dir: &Path) -> Extensions {
+    let found = discover_in(std::slice::from_ref(&dir.to_path_buf()), &[], 120).unwrap();
+    let mut host = Extensions::empty();
+    host.reload_found(found);
+    host
+}
+
+fn mounted_tools(host: &Extensions) -> Vec<Box<dyn Tool>> {
+    let mut tools = Vec::new();
+    host.mount_tools(&mut tools);
+    tools
+}
+
+fn tool_named<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> &'a dyn Tool {
+    tools
+        .iter()
+        .find(|t| t.name() == name)
+        .map(|t| t.as_ref())
+        .unwrap_or_else(|| {
+            panic!(
+                "tool '{name}' is not mounted: {:?}",
+                tools.iter().map(|t| t.name()).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn call_tool(tool: &dyn Tool, arguments: Value, cwd: &Path) -> ToolOutput {
+    let mut log = |_: crate::agent::tools::ToolProgress| {};
+    tool.execute_call(
+        &crate::providers::ToolCall {
+            id: "call_1".to_string(),
+            name: tool.name().to_string(),
+            arguments,
+        },
+        cwd,
+        &mut log,
+    )
+}
+
+fn line_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+/// A dormant plugin contributes no tool schema and no process, answers
+/// search from its static declaration, and starts exactly once on the first
+/// successful `extension_call`.
+#[cfg(unix)]
+#[test]
+fn lazy_residents_stay_dormant_until_the_first_call_then_start_once() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-lifecycle");
+    let (marker, sink) = write_lazy_resident(
+        &dir,
+        "helper",
+        &json!({"tools": [lazy_echo_meta("read", "string")]}),
+        &lazy_echo_decl("read"),
+    );
+    let host = lazy_host(&dir);
+    assert!(!marker.exists(), "discovery must not start a lazy plugin");
+    assert!(host.exts[0].is_dormant());
+    assert_eq!(host.plugin_names(), vec!["helper (dormant)"]);
+    let row = &host.rows()[0];
+    assert_eq!(row.0, "helper (dormant)");
+    assert_eq!(row.2, 1, "the declared tool count is shown");
+    assert!(row.4.contains("extension_call"), "{row:?}");
+
+    let tools = mounted_tools(&host);
+    let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+    assert!(names.contains(&"extension_search"));
+    assert!(names.contains(&"extension_call"));
+    assert!(
+        !names.contains(&"echo"),
+        "lazy tools stay out of the registry"
+    );
+    assert_eq!(
+        tool_named(&tools, "extension_call").tier(),
+        Tier::Exec,
+        "the dispatcher is exec-tier regardless of the target declaration"
+    );
+    assert_eq!(tool_named(&tools, "extension_search").tier(), Tier::Read);
+
+    let found = call_tool(
+        tool_named(&tools, "extension_search"),
+        json!({"query": "echo"}),
+        &dir,
+    );
+    assert!(!found.is_error(), "{}", found.content);
+    assert!(found.content.contains("helper/echo"), "{}", found.content);
+    assert!(found.content.contains("\"text\""), "{}", found.content);
+    assert!(!marker.exists(), "search must not start the plugin");
+
+    let call = call_tool(
+        tool_named(&tools, "extension_call"),
+        json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
+        &dir,
+    );
+    assert!(!call.is_error(), "{}", call.content);
+    assert_eq!(call.content, "lazy result");
+    assert_eq!(line_count(&marker), 1, "the first call starts it once");
+    let seen = std::fs::read_to_string(&sink).unwrap();
+    assert!(seen.contains("call_tool"), "{seen}");
+    assert!(seen.contains("\"text\":\"hi\""), "{seen}");
+
+    assert!(!host.exts[0].is_dormant());
+    assert_eq!(host.plugin_names(), vec!["helper"]);
+
+    let again = call_tool(
+        tool_named(&tools, "extension_call"),
+        json!({"plugin": "helper", "tool": "echo", "args": {"text": "again"}}),
+        &dir,
+    );
+    assert!(!again.is_error(), "{}", again.content);
+    assert_eq!(
+        line_count(&marker),
+        1,
+        "a second call reuses the running resident"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Argument validation and unknown targets are refused before any spawn.
+#[cfg(unix)]
+#[test]
+fn lazy_calls_validate_static_arguments_and_targets_before_spawning() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-validate");
+    let (marker, _) = write_lazy_resident(
+        &dir,
+        "helper",
+        &json!({"tools": [lazy_echo_meta("read", "string")]}),
+        &lazy_echo_decl("read"),
+    );
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let call = tool_named(&tools, "extension_call");
+
+    let missing = call_tool(
+        call,
+        json!({"plugin": "helper", "tool": "echo", "args": {}}),
+        &dir,
+    );
+    assert!(missing.is_error());
+    assert!(
+        missing.content.contains("invalid arguments"),
+        "{}",
+        missing.content
+    );
+    assert!(missing.content.contains("text"), "{}", missing.content);
+
+    let unknown_tool = call_tool(
+        call,
+        json!({"plugin": "helper", "tool": "nope", "args": {}}),
+        &dir,
+    );
+    assert!(unknown_tool.is_error());
+    assert!(
+        unknown_tool.content.contains("no tool 'nope'"),
+        "{}",
+        unknown_tool.content
+    );
+    assert!(
+        unknown_tool.content.contains("echo"),
+        "{}",
+        unknown_tool.content
+    );
+
+    let unknown_plugin = call_tool(
+        call,
+        json!({"plugin": "ghost", "tool": "echo", "args": {"text": "x"}}),
+        &dir,
+    );
+    assert!(unknown_plugin.is_error());
+    assert!(
+        unknown_plugin.content.contains("unknown lazy plugin"),
+        "{}",
+        unknown_plugin.content
+    );
+    assert!(!marker.exists(), "no refusal may start the plugin");
+
+    // the delegated identity is what the agent loop re-gates
+    let delegated = call
+        .delegated_call(&json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}))
+        .unwrap()
+        .expect("a resolvable target");
+    assert_eq!(delegated.name, "echo");
+    assert_eq!(delegated.tier, Tier::Read);
+    assert_eq!(
+        delegated.parameters["properties"]["text"]["type"],
+        json!("string")
+    );
+    let mut outer = json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}});
+    (delegated.apply)(&mut outer, json!({"text": "rewritten"}));
+    assert_eq!(
+        outer["plugin"], "helper",
+        "a rewrite cannot change identity"
+    );
+    assert_eq!(outer["tool"], "echo", "a rewrite cannot change identity");
+    assert_eq!(outer["args"]["text"], "rewritten");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A handshake that drifted from the manifest — schema, tier, extra tool or
+/// any non-tool surface — is refused instead of silently trusted.
+#[cfg(unix)]
+#[test]
+fn lazy_handshake_must_match_the_manifest_exactly() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-drift");
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "schema",
+            json!({"tools": [lazy_echo_meta("read", "integer")]}),
+            "different parameters",
+        ),
+        (
+            "tier",
+            json!({"tools": [lazy_echo_meta("exec", "string")]}),
+            "declares read",
+        ),
+        (
+            "extra_tool",
+            json!({"tools": [
+                lazy_echo_meta("read", "string"),
+                {"name": "hidden", "parameters": {"type": "object", "properties": {}}}
+            ]}),
+            "does not declare",
+        ),
+        (
+            "hooks",
+            json!({
+                "tools": [lazy_echo_meta("read", "string")],
+                "events": ["tool_end"]
+            }),
+            "pure-tool plugin",
+        ),
+    ];
+    for (name, handshake, expected) in cases {
+        std::fs::create_dir(dir.join(name)).unwrap();
+        let case = dir.join(name);
+        write_lazy_resident(&case, "helper", &handshake, &lazy_echo_decl("read"));
+        let host = lazy_host(&case);
+        let tools = mounted_tools(&host);
+        let out = call_tool(
+            tool_named(&tools, "extension_call"),
+            json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
+            &case,
+        );
+        assert!(out.is_error(), "{name} must be refused");
+        assert!(
+            out.content.contains(expected),
+            "{name}: expected {expected:?} in {:?}",
+            out.content
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script tool can opt into the same catalog; its own header supplies the
+/// schema, and it is no longer mounted individually.
+#[cfg(unix)]
+#[test]
+fn a_lazy_script_tool_is_reached_only_through_the_catalog() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-script");
+    let script = dir.join("stats");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n# --- yak-tool: stats\n# description: summarize numbers\n# args: values (string) numbers\n# arg-mode: argv\nprintf 'ran %s\\n' \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join("stats.yak.json"),
+        serde_json::to_string(&json!({"lazy": {"description": "stats plugin"}})).unwrap(),
+    )
+    .unwrap();
+    let host = lazy_host(&dir);
+    assert_eq!(host.plugin_names(), vec!["stats (dormant)"]);
+    let tools = mounted_tools(&host);
+    let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+    assert!(!names.contains(&"stats"), "a lazy script is not mounted");
+
+    let found = call_tool(
+        tool_named(&tools, "extension_search"),
+        json!({"query": "summarize"}),
+        &dir,
+    );
+    assert!(found.content.contains("stats/stats"), "{}", found.content);
+    let out = call_tool(
+        tool_named(&tools, "extension_call"),
+        json!({"plugin": "stats", "tool": "stats", "args": {"values": "1,2"}}),
+        &dir,
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert_eq!(out.content.trim(), "ran 1,2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Malformed lazy declarations fail discovery with the manifest path instead
+/// of producing a catalog that disagrees with the plugin.
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_invalid_lazy_declarations() {
+    use std::os::unix::fs::PermissionsExt;
+    let make = |name: &str, sidecar: Value| {
+        let dir = crate::core::testutil::scratch_dir(name);
+        let script = dir.join("helper");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.join("helper.yak.json"),
+            serde_json::to_string(&sidecar).unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    let dir = make("ext-lazy-bad-shape", json!({"lazy": true}));
+    let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(error.contains("\"lazy\" must be an object"), "{error}");
+
+    let dir = make("ext-lazy-empty", json!({"lazy": {"tools": []}}));
+    let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(error.contains("at least one tool"), "{error}");
+
+    let dir = make(
+        "ext-lazy-dup",
+        json!({"lazy": {"tools": [{"name": "a"}, {"name": "a"}]}}),
+    );
+    let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(error.contains("twice"), "{error}");
+
+    let dir = make(
+        "ext-lazy-array-schema",
+        json!({"lazy": {"tools": [{"name": "a", "parameters": {"type": "array"}}]}}),
+    );
+    let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(error.contains("must be \"object\""), "{error}");
+
+    let dir = make(
+        "ext-lazy-required",
+        json!({"lazy": {"tools": [{
+            "name": "a",
+            "parameters": {"type": "object", "properties": {}, "required": ["x"]}
+        }]}}),
+    );
+    let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(error.contains("requires 'x'"), "{error}");
+
+    // a script tool's header is the one schema source
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-script-tools");
+    std::fs::write(
+        dir.join("stats"),
+        "#!/bin/sh\n# --- yak-tool: stats\n# args: v (string) value\n# arg-mode: argv\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(dir.join("stats"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join("stats.yak.json"),
+        serde_json::to_string(&json!({"lazy": {"tools": [{"name": "stats"}]}})).unwrap(),
+    )
+    .unwrap();
+    let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+    assert!(error.contains("header already declares"), "{error}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A dormant catalog with no working process behind it: discovery needs an
+/// executable entry, and the search tests never start it.
+#[cfg(unix)]
+fn write_dormant_catalog(dir: &Path, name: &str, description: &str, tools: &[Value]) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join(name);
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.yak.json")),
+        serde_json::to_string(&json!({
+            "lazy": {"description": description, "tools": tools}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn noarg_tool(name: &str) -> Value {
+    json!({"name": name, "description": format!("the {name} capability")})
+}
+
+/// Search pages through a catalog bigger than one response with explicit
+/// `offset`/`next_offset`, and rejects a nonsensical page request instead of
+/// silently defaulting it.
+#[cfg(unix)]
+#[test]
+fn lazy_search_pages_with_offset_and_rejects_bad_bounds() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-paging");
+    write_dormant_catalog(
+        &dir,
+        "pager",
+        "paging plugin",
+        &[noarg_tool("alpha"), noarg_tool("beta"), noarg_tool("gamma")],
+    );
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let search = tool_named(&tools, "extension_search");
+
+    let first = call_tool(search, json!({"query": "", "limit": 1}), &dir);
+    assert!(!first.is_error(), "{}", first.content);
+    assert!(first.content.contains("pager/alpha"), "{}", first.content);
+    assert!(
+        first.content.contains("next_offset: 1"),
+        "{}",
+        first.content
+    );
+
+    let second = call_tool(search, json!({"query": "", "limit": 1, "offset": 1}), &dir);
+    assert!(second.content.contains("pager/beta"), "{}", second.content);
+    assert!(
+        second.content.contains("next_offset: 2"),
+        "{}",
+        second.content
+    );
+
+    let last = call_tool(search, json!({"query": "", "limit": 1, "offset": 2}), &dir);
+    assert!(last.content.contains("pager/gamma"), "{}", last.content);
+    assert!(last.content.contains("end of results"), "{}", last.content);
+
+    let past = call_tool(search, json!({"offset": 9}), &dir);
+    assert!(
+        past.content.contains("past the 3 matching"),
+        "{}",
+        past.content
+    );
+
+    for bad in [
+        json!({"limit": 0}),
+        json!({"limit": -1}),
+        json!({"limit": 26}),
+        json!({"limit": "many"}),
+        json!({"offset": -1}),
+        json!({"query": 7}),
+    ] {
+        let out = call_tool(search, bad.clone(), &dir);
+        assert!(
+            out.is_error(),
+            "{bad} must be refused, got {:?}",
+            out.content
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page shrinks to whole entries instead of letting the shared text
+/// truncation split a schema; a single oversized schema is a clear error.
+#[cfg(unix)]
+#[test]
+fn lazy_search_shrinks_the_page_and_keeps_schemas_whole() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-budget");
+    let big = json!({
+        "name": "big",
+        "description": "a large schema",
+        "parameters": {
+            "type": "object",
+            "properties": {"x": {"type": "string", "description": "x".repeat(32_600)}}
+        }
+    });
+    write_dormant_catalog(
+        &dir,
+        "budget",
+        "budget plugin",
+        &[noarg_tool("small"), big, noarg_tool("tail")],
+    );
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let search = tool_named(&tools, "extension_search");
+
+    // the small entry fits, the large one does not fit beside it: stop the
+    // page there and point at the next offset instead of truncating text
+    let page = call_tool(search, json!({"limit": 3}), &dir);
+    assert!(!page.is_error(), "{}", page.content);
+    assert!(page.content.contains("budget/small"), "{}", page.content);
+    assert!(
+        !page.content.contains("budget/big"),
+        "shrink before the big entry"
+    );
+    assert!(page.content.contains("next_offset: 1"), "{}", page.content);
+    assert!(
+        !page.content.contains("[output truncated"),
+        "{}",
+        page.content
+    );
+
+    // the large entry alone fits its own page, schema complete
+    let big_page = call_tool(search, json!({"limit": 1, "offset": 1}), &dir);
+    assert!(!big_page.is_error(), "{}", big_page.content);
+    assert!(
+        big_page.content.contains("budget/big"),
+        "{}",
+        big_page.content
+    );
+    assert!(
+        big_page.content.contains(&"x".repeat(32_600)),
+        "the schema is returned whole"
+    );
+    assert!(
+        big_page.content.contains("next_offset: 2"),
+        "{}",
+        big_page.content
+    );
+
+    let oversized = json!({
+        "name": "huge",
+        "parameters": {
+            "type": "object",
+            "properties": {"x": {"type": "string", "description": "y".repeat(40_000)}}
+        }
+    });
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-oversized");
+    write_dormant_catalog(&dir, "huge", "huge plugin", &[oversized]);
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let out = call_tool(tool_named(&tools, "extension_search"), json!({}), &dir);
+    assert!(out.is_error(), "{}", out.content);
+    assert!(out.content.contains("budget"), "{}", out.content);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A selected lazy target restricts both generic surfaces; only the explicit
+/// dispatcher-selection grant leaves the catalog open, and selecting a target
+/// keeps the surfaces mounted beside it.
+#[cfg(unix)]
+#[test]
+fn lazy_target_selection_restricts_the_generic_surfaces() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-selection");
+    write_dormant_catalog(
+        &dir,
+        "catalog",
+        "selection plugin",
+        &[noarg_tool("alpha"), noarg_tool("beta")],
+    );
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let lazy_names = host.lazy_tool_names();
+
+    // selecting one target must keep both surfaces in the registry filter
+    let mut keep = vec!["alpha".to_string()];
+    crate::agent::tools::mount_delegated_surfaces(&tools, &mut keep, &lazy_names, &[]);
+    assert!(keep.iter().any(|name| name == "extension_search"));
+    assert!(keep.iter().any(|name| name == "extension_call"));
+    // an explicit `-extension_call` is a refusal, not an omission to undo
+    let mut denied_keep = vec!["alpha".to_string()];
+    crate::agent::tools::mount_delegated_surfaces(
+        &tools,
+        &mut denied_keep,
+        &lazy_names,
+        &["extension_call".to_string()],
+    );
+    assert!(denied_keep.iter().any(|name| name == "extension_search"));
+    assert!(!denied_keep.iter().any(|name| name == "extension_call"));
+    let surfaces: Vec<&dyn Tool> = tools
+        .iter()
+        .filter(|t| keep.iter().any(|name| name == t.name()))
+        .map(|t| t.as_ref())
+        .collect();
+    let search = tool_named(&tools, "extension_search");
+    let selected = vec!["alpha".to_string()];
+    search.select_delegated(&selected, true);
+    tool_named(&tools, "extension_call").select_delegated(&selected, true);
+    let found = call_tool(search, json!({"query": ""}), &dir);
+    assert!(found.content.contains("catalog/alpha"), "{}", found.content);
+    assert!(
+        !found.content.contains("catalog/beta"),
+        "a selected target hides the rest: {}",
+        found.content
+    );
+    let refused = call_tool(
+        tool_named(&tools, "extension_call"),
+        json!({"plugin": "catalog", "tool": "beta", "args": {}}),
+        &dir,
+    );
+    assert!(refused.is_error());
+    assert!(
+        refused.content.contains("not enabled by --tools"),
+        "{}",
+        refused.content
+    );
+    assert_eq!(surfaces.len(), 2);
+
+    // selecting only the generic surfaces is the catalog grant
+    let fresh = mounted_tools(&host);
+    let search = tool_named(&fresh, "extension_search");
+    search.select_delegated(&[], false);
+    tool_named(&fresh, "extension_call").select_delegated(&[], false);
+    let open = call_tool(search, json!({"query": ""}), &dir);
+    assert!(open.content.contains("catalog/alpha"), "{}", open.content);
+    assert!(open.content.contains("catalog/beta"), "{}", open.content);
+    assert!(
+        crate::agent::tools::select_tools(
+            &{
+                let mut available: Vec<String> =
+                    fresh.iter().map(|t| t.name().to_string()).collect();
+                available.extend(lazy_names.iter().cloned());
+                available
+            },
+            &["alpha".to_string()]
+        )
+        .unwrap()
+        .contains(&"alpha".to_string()),
+        "a lazy target is a selectable --tools name"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host with one dormant plugin declaring the given no-argument tools,
+/// for the session-level rebuild test.
+#[cfg(unix)]
+pub(crate) fn dormant_catalog_host(names: &[&str]) -> Extensions {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-session");
+    let tools: Vec<Value> = names.iter().map(|name| noarg_tool(name)).collect();
+    write_dormant_catalog(&dir, "catalog", "session catalog", &tools);
+    lazy_host(&dir)
+}
+
+/// `--tools` modifier exclusions resolve across a target's three aliases:
+/// removing the raw tool name must not leave `plugin__tool` behind to
+/// re-permit it.
+#[cfg(unix)]
+#[test]
+fn modifier_exclusions_remove_every_alias_of_a_lazy_target() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-alias");
+    write_dormant_catalog(
+        &dir,
+        "catalog",
+        "alias plugin",
+        &[noarg_tool("alpha"), noarg_tool("beta")],
+    );
+    let other = crate::core::testutil::scratch_dir("ext-lazy-alias-other");
+    write_dormant_catalog(&other, "other", "other plugin", &[noarg_tool("alpha")]);
+    let found = discover_in(&[dir.clone(), other.clone()], &[], 120).unwrap();
+    let mut host = Extensions::empty();
+    host.reload_found(found);
+
+    // by wire tool name: every plugin's `alpha` goes
+    let (targets, restrict) = host.resolve_lazy_selection(&["-alpha".to_string()], true);
+    assert!(restrict);
+    assert_eq!(targets, vec!["catalog__beta".to_string()]);
+
+    // by plugin name: all of its tools go
+    let (targets, restrict) = host.resolve_lazy_selection(&["-catalog".to_string()], true);
+    assert!(restrict);
+    assert_eq!(targets, vec!["other__alpha".to_string()]);
+
+    // by canonical alias: the target cannot come back through another spelling
+    let (targets, _) = host.resolve_lazy_selection(&["-catalog__alpha".to_string()], true);
+    assert!(!targets.iter().any(|name| name == "catalog__alpha"));
+    assert!(targets.iter().any(|name| name == "catalog__beta"));
+
+    // removing every target stays a restriction, not a grant
+    let (targets, restrict) =
+        host.resolve_lazy_selection(&["-catalog".to_string(), "-other".to_string()], true);
+    assert!(restrict);
+    assert!(targets.is_empty());
+    let tools = mounted_tools(&host);
+    let search = tool_named(&tools, "extension_search");
+    search.select_delegated(&targets, restrict);
+    let none = call_tool(search, serde_json::json!({}), &dir);
+    assert!(
+        none.content.contains("no lazy extension tools match"),
+        "an empty restriction permits nothing: {}",
+        none.content
+    );
+
+    // a plain allowlist picks only the named target; a surface alone grants
+    let (targets, restrict) = host.resolve_lazy_selection(&["catalog__alpha".to_string()], false);
+    assert!(restrict);
+    assert_eq!(targets, vec!["catalog__alpha".to_string()]);
+    let (targets, restrict) = host.resolve_lazy_selection(&["extension_call".to_string()], false);
+    assert!(!restrict);
+    assert!(targets.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+}
+
+/// A lazy call that dies after taking effect is reported, never replayed:
+/// the process crash costs the call, not a duplicated side effect.
+#[cfg(unix)]
+#[test]
+fn a_lazy_call_that_dies_without_a_reply_is_not_replayed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-no-replay");
+    let started = dir.join("started");
+    let effect = dir.join("effect");
+    let reply = dir.join("reply.json");
+    std::fs::write(
+        &reply,
+        serde_json::to_string(&json!({"tools": [lazy_echo_meta("read", "string")]})).unwrap(),
+    )
+    .unwrap();
+    let script = dir.join("helper");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf 'x\n' >> '{started}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":%s}}\n' "$id" "$(cat '{reply}')" ;;
+    *call_tool*) printf 'x\n' >> '{effect}'; exit 0 ;;
+  esac
+done
+"#,
+            started = started.display(),
+            reply = reply.display(),
+            effect = effect.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join("helper.yak.json"),
+        serde_json::to_string(&json!({"lazy": lazy_echo_decl("read")})).unwrap(),
+    )
+    .unwrap();
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let out = call_tool(
+        tool_named(&tools, "extension_call"),
+        json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
+        &dir,
+    );
+    assert!(out.is_error(), "a dead call is an error");
+    assert!(
+        out.content.contains("not retried"),
+        "the error says the effect may have happened: {}",
+        out.content
+    );
+    assert_eq!(line_count(&started), 1, "no replay spawn");
+    assert_eq!(line_count(&effect), 1, "the effect ran exactly once");
+    let _ = std::fs::remove_dir_all(dir);
 }

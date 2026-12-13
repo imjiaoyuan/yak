@@ -44,6 +44,20 @@ fn agent_opts<'a>(
     }
 }
 
+/// A resolved `--tools` selection, kept across registry rebuilds. `keep` is
+/// the final mounted-name set (generic delegated surfaces included);
+/// `lazy_targets` is the canonical `plugin__tool` allowlist for the lazy
+/// catalog and `restrict` says whether that allowlist applies. A restricted
+/// selection with no surviving target permits nothing — a `/reload` that
+/// removes a selected plugin must fail closed, never fall back to the whole
+/// catalog.
+#[derive(Clone, Debug)]
+pub struct ToolFilter {
+    pub keep: Vec<String>,
+    pub lazy_targets: Vec<String>,
+    pub restrict: bool,
+}
+
 /// Everything one agent task needs; the interactive REPL reuses this across
 /// tasks, evolving `seed`/`conversation_id` as it goes.
 pub struct Session {
@@ -52,6 +66,10 @@ pub struct Session {
     /// commands are reachable. `run_task` fails loudly while it is None.
     pub model: Option<ResolvedModel>,
     pub tools: Vec<Box<dyn crate::agent::tools::Tool>>,
+    /// the resolved `--tools` selection, reapplied by every registry rebuild
+    /// so `/reload` and a model switch cannot mount the full default set and
+    /// silently widen access
+    pub tool_filter: Option<ToolFilter>,
     pub system: Option<String>,
     pub cwd: PathBuf,
     /// ceiling on one serialized request body; a gateway in front of the
@@ -250,12 +268,29 @@ impl Session {
 
     /// Rebuild the tool registry: built-ins plus extension-registered
     /// tools; called once at startup, and again on a model switch or
-    /// `/reload`.
+    /// `/reload`. A resolved `--tools` filter is reapplied here, so the
+    /// rebuilt default set cannot broaden the session.
     pub fn rebuild_tools(&mut self) {
         let mut tools = crate::agent::tools::builtin_tools();
         self.extensions.mount_tools(&mut tools);
         self.tools = tools;
+        self.apply_tool_filter();
         self.context_marker = None;
+    }
+
+    /// Reapply the resolved `--tools` selection: retain only the stored
+    /// names and hand the lazy allowlist to every generic delegated surface.
+    /// A removed plugin narrows the registry; a removed lazy target leaves
+    /// the surfaces restricted to nothing (fail closed).
+    pub(crate) fn apply_tool_filter(&mut self) {
+        let Some(filter) = self.tool_filter.clone() else {
+            return;
+        };
+        self.tools
+            .retain(|tool| filter.keep.iter().any(|name| name == tool.name()));
+        for tool in &self.tools {
+            tool.select_delegated(&filter.lazy_targets, filter.restrict);
+        }
     }
 
     /// Run one task against the accumulated history. Attachments ride the

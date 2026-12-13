@@ -1,0 +1,80 @@
+{
+  "lazy": {
+    "description": "Explicitly index and retrieve text using a configured embeddings service.",
+    "tools": [
+      {
+        "name": "vector_search",
+        "tier": "exec",
+        "description": "Explicit text ingestion and exact cosine retrieval, no filesystem scanning. add/search send caller text to the configured OpenAI-compatible embeddings endpoint. Configure extensions/vector_search/config.json with required endpoint (full HTTP URL), api_key (supports ${ENV}), model, optional dimensions. Collections pin endpoint/model/dimension. add upserts up to 16 items {id,text,source,metadata?}; source provenance is required. Text max 16000 chars/item, 64000/batch; at most 10000 items/collection. delete takes ids; list lists collections or bounded item metadata, never sends HTTP.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "add",
+                "search",
+                "delete",
+                "list"
+              ]
+            },
+            "collection": {
+              "type": "string"
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "metadata": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text",
+                  "source"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "query": {
+              "type": "string"
+            },
+            "ids": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string"
+              }
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

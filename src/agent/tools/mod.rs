@@ -94,6 +94,25 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> Value;
     /// one-line human summary shown in the approval prompt
     fn preview(&self, args: &Value) -> String;
+    /// Some when this call runs another declared tool under the covers (the
+    /// `extension_call` dispatcher). The agent loop gates the outer call,
+    /// then re-gates the target with its own name, tier and arguments so
+    /// per-tool policies and prompts cannot be bypassed by routing through
+    /// a generic surface. `Err` refuses the call before anything runs.
+    fn delegated_call(&self, _args: &Value) -> Result<Option<DelegatedCall>, String> {
+        Ok(None)
+    }
+    /// Which generic surface this tool is, when it routes delegated calls.
+    /// `--tools` uses it to mount the dispatcher and its search beside an
+    /// explicitly selected lazy target.
+    fn delegated_surface(&self) -> Option<DelegatedSurface> {
+        None
+    }
+    /// Apply the session's final `--tools` selection to a delegating
+    /// surface. `targets` are the canonical lazy `plugin__tool` names the
+    /// selection permits; `restrict == false` is the explicit catalog grant.
+    /// Never called without `--tools`.
+    fn select_delegated(&self, _targets: &[String], _restrict: bool) {}
     /// Optional change preview (unified-diff style) printed under the `$`
     /// action line before the approval prompt; file-mutating tools override.
     fn diff(&self, _args: &Value, _cwd: &Path) -> Option<String> {
@@ -122,6 +141,34 @@ pub trait Tool: Send + Sync {
     ) -> ToolOutput {
         self.execute(&call.arguments, cwd, log)
     }
+}
+
+/// Which generic tool a lazy catalog mounts: the schema/vocabulary search or
+/// the call dispatcher. `--tools` uses the pair to keep both surfaces when a
+/// target is selected explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelegatedSurface {
+    Search,
+    Call,
+}
+
+/// What a delegating tool is really about to run. The dispatcher knows its
+/// own argument shape and supplies `apply`, so the core can validate and
+/// publish rewritten target arguments without knowing any plugin.
+pub struct DelegatedCall {
+    /// the target tool's wire name: the per-tool policy key and the label on
+    /// a target-level approval prompt
+    pub name: String,
+    /// the target's declared trust tier (reported to the gate verbatim)
+    pub tier: Tier,
+    /// the target arguments, validated and possibly rewritten by the gate
+    pub arguments: Value,
+    /// the target's schema, used to validate before and after a rewrite
+    pub parameters: Value,
+    /// Publish the final target arguments back into the dispatcher's own
+    /// call shape. The dispatcher only writes its target slot, so a rewrite
+    /// can never change the target identity.
+    pub apply: fn(&mut Value, Value),
 }
 
 /// What a running tool reports to the live view. `Line` is stream output
@@ -602,10 +649,40 @@ pub fn select_tools(available: &[String], wanted: &[String]) -> Result<Vec<Strin
     Ok(matched)
 }
 
+/// Complete a `--tools` selection for a lazy catalog: a selection that names
+/// a lazy target must keep the generic dispatcher and search mounted, or the
+/// selected target would be unreachable. `lazy_names` is the catalog's
+/// selectable vocabulary (tool name, plugin name, `plugin__tool`).
+pub fn mount_delegated_surfaces(
+    tools: &[Box<dyn Tool>],
+    keep: &mut Vec<String>,
+    lazy_names: &[String],
+    denied: &[String],
+) {
+    if !keep
+        .iter()
+        .any(|name| lazy_names.iter().any(|lazy| lazy == name))
+    {
+        return;
+    }
+    for surface in tools
+        .iter()
+        .filter(|tool| tool.delegated_surface().is_some())
+        .map(|tool| tool.name().to_string())
+    {
+        // `-extension_call` is an explicit refusal, not an omission that a
+        // selected target may silently overturn
+        if !denied.iter().any(|name| name == &surface) && !keep.iter().any(|name| name == &surface)
+        {
+            keep.push(surface);
+        }
+    }
+}
+
 /// One allowlist entry against one tool name: exact, or `*` runs (the
 /// `createToolNameMatcher`, without the regex — a two-cursor scan is enough
 /// for a leading/trailing/inner pattern).
-fn tool_pattern_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn tool_pattern_match(pattern: &str, name: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == name;
     }

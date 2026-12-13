@@ -242,6 +242,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         unattended_allow,
         model,
         tools: Vec::new(),
+        tool_filter: None,
         system,
         cwd,
         stream: !args.flag(&["no-stream"]),
@@ -270,13 +271,40 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
 
     // built-ins plus plugin tools, all through the shared rebuild path;
     // --tools selects the subset: plain names/patterns replace the registry,
-    // +name/-name entries edit it (the --tools semantics)
+    // +name/-name entries edit it (the --tools semantics). Lazy tool names
+    // join the selectable list: picking one mounts the generic dispatcher
+    // and search too, restricted to the selected targets.
     session.rebuild_tools();
     if let Some(wanted) = &wanted {
-        let available: Vec<String> = session.tools.iter().map(|t| t.name().to_string()).collect();
+        let mut available: Vec<String> =
+            session.tools.iter().map(|t| t.name().to_string()).collect();
+        let lazy = session.extensions.lazy_tool_names();
+        available.extend(lazy.iter().cloned());
         let wanted_owned: Vec<String> = wanted.iter().map(|s| s.to_string()).collect();
-        let keep = crate::agent::tools::select_tools(&available, &wanted_owned)?;
-        session.tools.retain(|t| keep.iter().any(|k| k == t.name()));
+        let mut keep = crate::agent::tools::select_tools(&available, &wanted_owned)?;
+        // an explicitly selected lazy target needs the dispatcher to be
+        // reachable, and the search beside it to expose that target's schema;
+        // an explicit `-surface` still wins
+        let denied: Vec<String> = wanted
+            .iter()
+            .filter_map(|entry| entry.strip_prefix('-').map(str::to_string))
+            .collect();
+        crate::agent::tools::mount_delegated_surfaces(&session.tools, &mut keep, &lazy, &denied);
+        // Resolve the lazy side across all three aliases, not from the name
+        // list: `-webfetch` leaves `webfetch__webfetch` in `keep`, and that
+        // alias must not re-permit the target.
+        let modifier = wanted
+            .iter()
+            .any(|entry| entry.starts_with('+') || entry.starts_with('-'));
+        let (lazy_targets, restrict) = session
+            .extensions
+            .resolve_lazy_selection(&wanted_owned, modifier);
+        session.tool_filter = Some(crate::agent::session::ToolFilter {
+            keep,
+            lazy_targets,
+            restrict,
+        });
+        session.apply_tool_filter();
     }
     // residents see the live session (thread id, model, usage) on their
     // first tool call already; kept fresh per round from here

@@ -232,6 +232,7 @@ fn tight_session(seed: Vec<Msg>) -> Session {
             options: vec![],
         }),
         tools: Vec::new(),
+        tool_filter: None,
         system: None,
         cwd: std::env::temp_dir(),
         stream: true,
@@ -569,6 +570,7 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
             options: vec![],
         }),
         tools: vec![],
+        tool_filter: None,
         system: None,
         cwd: dir.clone(),
         stream: true,
@@ -693,6 +695,7 @@ done
             options: vec![],
         }),
         tools: vec![],
+        tool_filter: None,
         system: None,
         cwd: dir.clone(),
         stream: true,
@@ -1027,6 +1030,7 @@ fn a_failed_round_persists_its_tool_rounds() {
             options: vec![],
         }),
         tools: Vec::new(),
+        tool_filter: None,
         system: None,
         cwd: cwd.clone(),
         stream: true,
@@ -1104,6 +1108,7 @@ fn a_persist_failure_is_kept_visible() {
             options: vec![],
         }),
         tools: Vec::new(),
+        tool_filter: None,
         system: None,
         cwd: cwd.clone(),
         stream: true,
@@ -1744,5 +1749,89 @@ fn every_event_line_is_one_json_object() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&line).unwrap()["text"],
         "a\nb"
+    );
+}
+
+/// A registry rebuild (`/reload`, a model switch) reapplies the stored
+/// `--tools` selection instead of mounting the full default set. The lazy
+/// side is resolved across aliases before it is stored, so a plugin that
+/// disappears leaves the generic surfaces restricted to nothing rather than
+/// silently reopening the catalog.
+#[cfg(unix)]
+#[test]
+fn rebuild_reapplies_the_tools_filter_and_fails_closed_on_a_removed_lazy_target() {
+    let mut session = tight_session(Vec::new());
+    session.extensions = crate::agent::ext::tests::dormant_catalog_host(&["alpha", "beta"]);
+    // the resolved shape of `--tools -alpha`: the target is excluded, while
+    // the raw name list still carries its other aliases
+    let (lazy_targets, restrict) = session
+        .extensions
+        .resolve_lazy_selection(&["-alpha".to_string()], true);
+    let keep = vec![
+        "extension_search".to_string(),
+        "extension_call".to_string(),
+        "alpha".to_string(),
+        "catalog__alpha".to_string(),
+    ];
+    session.tool_filter = Some(ToolFilter {
+        keep,
+        lazy_targets,
+        restrict,
+    });
+    session.rebuild_tools();
+
+    let names: Vec<&str> = session.tools.iter().map(|t| t.name()).collect();
+    assert!(names.contains(&"extension_call"));
+    assert!(names.contains(&"extension_search"));
+    assert!(
+        !names.contains(&"read") && !names.contains(&"bash"),
+        "the rebuild does not remount the filtered default set"
+    );
+    let call = session
+        .tools
+        .iter()
+        .find(|t| t.name() == "extension_call")
+        .unwrap();
+    let excluded = call.delegated_call(&serde_json::json!({
+        "plugin": "catalog", "tool": "alpha", "args": {}
+    }));
+    let message = excluded.err().expect("the excluded target stays excluded");
+    assert!(message.contains("not enabled by --tools"), "{message}");
+    assert!(
+        call.delegated_call(&serde_json::json!({
+            "plugin": "catalog", "tool": "beta", "args": {}
+        }))
+        .unwrap()
+        .is_some(),
+        "the permitted target survives the rebuild"
+    );
+
+    // the selected plugin is gone after a rebuild: fail closed, never fall
+    // back to the whole catalog because the generic surface remounted
+    session.extensions = crate::agent::ext::tests::dormant_catalog_host(&["gamma"]);
+    session.rebuild_tools();
+    let call = session
+        .tools
+        .iter()
+        .find(|t| t.name() == "extension_call")
+        .unwrap();
+    let vanished = call
+        .delegated_call(&serde_json::json!({
+            "plugin": "catalog", "tool": "gamma", "args": {}
+        }))
+        .err()
+        .expect("a removed selected target leaves the catalog closed");
+    assert!(vanished.contains("not enabled by --tools"), "{vanished}");
+    let search = session
+        .tools
+        .iter()
+        .find(|t| t.name() == "extension_search")
+        .unwrap();
+    let mut log = |_: crate::agent::tools::ToolProgress| {};
+    let out = search.execute(&serde_json::json!({"query": ""}), &session.cwd, &mut log);
+    assert!(
+        out.content.contains("no lazy extension tools match"),
+        "{}",
+        out.content
     );
 }

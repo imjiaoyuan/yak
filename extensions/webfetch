@@ -13,7 +13,7 @@ URL is reported when redirects moved the fetch, proxies are honoured
 the shared head (2000 lines / 50KB escaped / 12k tokens) every tool result
 obeys. Exec-tier: it is the one door untrusted content comes in by.
 
-When the task's model runs on a deepseek provider (agent_start says so)
+When the task's model runs on a deepseek provider (the call context says so)
 and a DeepSeek key is around (DEEPSEEK_API_KEY, else the deepseek
 provider's api_key in <user_dir>/config.json), the direct GET falls back
 to DeepSeek's Fetch API on failure — a dead page, a 403 bot wall, an
@@ -495,12 +495,14 @@ def main():
         if kind == "initialize":
             user_dir = (msg.get("params") or {}).get("user_dir")
             DEEPSEEK_KEY["v"] = deepseek_key(user_dir) if user_dir else None
-            reply({"id": mid, "result": {"tools": TOOLS, "commands": [], "events": ["agent_start"]}})
+            reply({"id": mid, "result": {"tools": TOOLS, "commands": [], "events": []}})
         elif kind == "event" and msg.get("name") == "agent_start":
             model = (msg.get("params") or {}).get("model", "")
             DEEPSEEK_MODEL["on"] = model.startswith("deepseek/")
             reply({"id": mid, "result": None})
         elif kind == "call_tool":
+            model = (msg.get("context") or {}).get("model", "")
+            DEEPSEEK_MODEL["on"] = model.startswith("deepseek/")
             if msg.get("name") != "webfetch":
                 reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
                 continue

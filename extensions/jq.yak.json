@@ -1,0 +1,37 @@
+{
+  "lazy": {
+    "description": "Query and transform JSON data with a bounded local jq-compatible filter.",
+    "tools": [
+      {
+        "name": "jq",
+        "description": "Query a JSON or JSONL file with a jq-subset filter and get matching values as compact JSON, one per line. Supported: key paths .a.b, .[] iteration, .[N] indexing, | pipes, [...] collect, select(), keys, length, type, trailing ?. Results cap at 100 values with an offset continuation note; files cap at 5 MB.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Path to the JSON or JSONL file to query"
+            },
+            "filter": {
+              "type": "string",
+              "description": "jq-subset filter, e.g. .items[] | select(.active) or .results[0].name"
+            },
+            "offset": {
+              "type": "integer",
+              "description": "First result to show (1-indexed, for continuation)"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum results to show (default 100)"
+            }
+          },
+          "required": [
+            "path",
+            "filter"
+          ]
+        },
+        "tier": "read"
+      }
+    ]
+  }
+}
