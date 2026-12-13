@@ -9,7 +9,8 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | Task | Home |
 |---|---|
 | request path, providers, retries, caching | [architecture](docs/architecture.md#request-path) |
-| agent loop, tools, approval, compaction, context accounting | [architecture](docs/architecture.md#the-agent-loop) |
+| agent loop, tools, approval | [architecture](docs/architecture.md#the-agent-loop) |
+| compaction, context accounting and projection | [architecture](docs/architecture.md#compaction-and-context-projection) |
 | system prompt, memory and skills | [architecture](docs/architecture.md#memory-skills-and-the-system-prompt) |
 | extension host, REPL, threads, export, rendering | [architecture](docs/architecture.md#the-extension-host) |
 | storage formats, permissions, config, history, attachments | [storage internals](docs/architecture.md#storage-ownership) |
@@ -31,6 +32,7 @@ cargo fmt
 cargo clippy --all-targets
 python .github/extension_layout_test.py
 python .github/ci_e2e.py target/debug/yak
+# Only with an isolated cwd and local-mock configuration; see below.
 YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
 ```
 
@@ -42,6 +44,7 @@ YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
 
 ## Hard constraints
 
+- **Core mechanisms, plugin surfaces.** Keep optional features in `examples/extensions/`, not in the core registry or loop. Core owns shared execution, persistence and protocol mechanisms; installed plugin code/data are not rewritten by a binary update. Follow [plugin installation and migration](docs/extensions.md#plugin-owned-files) and ask before installing each migrated feature or changing installed user plugins.
 - **Minimal dependencies.** Use only the existing dependency families: `ureq` (sync HTTP/TLS), `serde`/`serde_json` (`preserve_order` is required for JSON output parity), and `unicode-width` (terminal cell widths). Extend the handwritten helpers below instead of adding crates. A genuinely justified dependency needs its correctness/efficiency rationale recorded here and in the commit; handwritten reference-compatible behavior is intentional, not tech debt.
 - **Sync throughout.** No async runtime or `block_on`. Blocking work uses a worker thread polled through `platform::interrupt`, following `core/http.rs`, never a second executor. Take every mutex through `core::sync::lock` so a poisoned guard cannot cascade failures.
 - **Escapes belong in `theme.rs`.** Never hand-write color or cursor escape sequences elsewhere, including color-off paths; a literal `\x1b[` outside that module is a bug.
@@ -59,13 +62,15 @@ All paths below are relative to `src/`.
 | `providers/` | wire adapters, ChatGPT OAuth, catalog, unified `Msg`/`ToolDef`/`ToolCall` |
 | `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
 | `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
-| `agent/` | loop, session, REPL, approval ask UI, compaction, context, names, settings, system prompt |
-| `agent/ext/` | extension discovery, manifests, resident protocol, script tools and event hooks |
+| `agent/` | loop, REPL, approval ask UI, compaction, context, names, settings, system prompt |
+| `agent/session/` | shared task execution across terminal/JSON/RPC, round persistence, replay, attachment budgets and session state |
+| `agent/ext/` | extension discovery, manifests, resident protocol, script tools, event hooks, request context and model requests |
 | `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, registry and shared execution helpers |
 | `term/` | line editor, picker, TaskView/rendering, ticker |
 | `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt |
 | `read/` | streaming text-file reads |
-| `commands/` | agent, export, threads, RPC, shared startup; library-only login/models |
+| `commands/` | agent, export, threads, RPC; library-only login/models |
+| `commands/session.rs` | shared startup: config/model resolution, attachments, resume/fork, approvals, system prompt and tool selection |
 
 Reuse these handwritten helpers:
 
@@ -101,6 +106,7 @@ Project-local configuration, memory, the ask-list and extensions live under `.ya
 
 ## Workflow
 
+- Change only the authorized scope; leave unrelated working-tree edits intact. Do not commit, push or rewrite history without explicit permission. Deletion and migration must stay within the exact approved scope, including user files and stored history.
 - Commits: imperative, lowercase, no prefix, subject only; one focused change each (for example, `add interactive agent repl with slash commands`).
 - PRs target `main`. Before release work, read [the release procedure](docs/development.md#releases); release bodies are handwritten, never generated commit lists.
 - Run `cargo fmt` before committing and keep `cargo clippy --all-targets` at zero warnings.
