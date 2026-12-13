@@ -32,12 +32,14 @@ skipped with a dim warning on stderr — the bridge and the remaining
 servers stay up.
 
 Startup is lazy: a server's tool listing is cached in `cache.json`,
-keyed by a hash of its entry, and a warm cache mounts the tools instantly
-without spawning the server — the child starts on its first tools/call
-instead, so a cold host start touches no MCP child. An entry whose hash
-misses (first run, or a changed config) starts right away as before, and
-a lazily started server refreshes its cached listing whenever it has
-drifted from a fresh tools/list.
+keyed by a hash of its effective entry (including `${VAR}` expansions),
+and a warm cache mounts the tools instantly without spawning the server —
+the child starts on its first tools/call instead, so a cold host start
+touches no MCP child. An entry whose hash misses (first run, or a changed
+config/environment) starts right away as before, and a lazily started
+server refreshes its cached listing whenever it has drifted from a fresh
+tools/list. Cache writes merge under a process lock with a unique 0600
+temp file, so concurrent windows preserve each other's entries.
 
 Honest limits, by design:
   - HTTP means the streamable-HTTP transport: one POST per JSON-RPC
@@ -97,24 +99,52 @@ says why. A tools/call result with `isError` passes its content through
 as the tool output the server intended the model to see (the spec's own
 shape), and `structuredContent` rides after the content blocks.
 
+Calls are serialized per server but independent across servers. A host
+`interrupt` flips that call's cancellation token immediately: a queued
+call leaves the queue, an in-flight stdio request gets
+`notifications/cancelled`, and an HTTP helper process is killed and
+reaped (then the cancellation notification is posted). A tools/call is
+never replayed automatically after a dead child, expired session or
+timeout — it may already have run, so the error says so and a later
+distinct call performs the recovery. Listing and resource reads may be
+retried.
+
 Deadlines: initialize a server waits the entry's `init_timeout` (10s); a
 tools/call waits its `call_timeout` (30s) and then errors the call,
 sending `notifications/cancelled` for the id (a stdio server may ignore
 it — the id has left the pending map either way, so a late reply is
-dropped as unknown).
+dropped as unknown). HTTP requests run in a finite stdlib helper process
+so DNS, TLS, proxy and SSE waits are all bounded by that kill, not by a
+socket idle timeout.
 """
 
+import contextlib
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
+import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # posix
+    msvcrt = None
 
 INIT_TIMEOUT = 10.0     # seconds: a server's initialize handshake
 CALL_TIMEOUT = 30.0     # seconds: one tools/call round
@@ -126,6 +156,14 @@ PROTOCOL_VERSION = "2025-06-18"
 # handshake instead of running half-translated
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
+HTTP_HELPER_FLAG = "--http-request"
+# A tools/call must never be replayed automatically: a dead child, an
+# expired HTTP session or a timeout does not prove the server did not run
+# it. Listing and resource reads are safe to repeat.
+SAFE_RETRY_METHODS = frozenset({
+    "tools/list", "resources/list", "resources/templates/list",
+    "resources/read",
+})
 # CDN firewalls (Cloudflare's own, error 1010) drop the python-urllib
 # default user agent, so every request carries a real one.
 USER_AGENT = "yak-mcp-bridge/1 (https://github.com/imjiaoyuan/yak)"
@@ -146,6 +184,32 @@ def expand_env(value):
             raise RuntimeError(f"${{{name}}} is not set in the environment")
         return os.environ[name]
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", sub, value)
+
+
+class _RequestCancelled(Exception):
+    """The host abandoned the call; no reply is sent for it."""
+
+
+class _RequestTimeout(Exception):
+    """The wall clock reached the call deadline."""
+
+
+class CancelToken:
+    """Per host call cancellation; the HTTP helper subprocess is killed by
+    its call worker, while a stdio request polls this event between waits."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.reason = None
+
+    def cancel(self, reason):
+        if self.event.is_set():
+            return
+        self.reason = reason
+        self.event.set()
+
+    def is_set(self):
+        return self.event.is_set()
 
 
 class StdioTransport:
@@ -207,14 +271,14 @@ class StdioTransport:
             if line:
                 log(f"{self.name} [server] {line[:500]}")
 
-    def close(self):
+    def close(self, timeout=2.0):
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.stdin.close()
             except OSError:
                 pass
             try:
-                self.proc.wait(timeout=2)
+                self.proc.wait(timeout=max(0.0, min(2.0, timeout)))
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         self._fail_pending()
@@ -253,12 +317,19 @@ class StdioTransport:
         log(f"{self.name}: child stdout closed, exit={self.proc.poll()}")
         self._fail_pending()
 
-    def request(self, method, params, timeout):
+    def _cancel_request(self, rid, reason):
+        self.notify("notifications/cancelled",
+                    {"requestId": rid, "reason": reason})
+
+    def request(self, method, params, timeout, cancel=None):
         """One JSON-RPC round. Returns the result object, or None on
         failure — `last_error_kind` says which: "dead" (the child is gone
-        or the round was cut by its death), "timeout", or "error" (the
-        server answered with a JSON-RPC error)."""
+        or the round was cut by its death), "timeout", "cancelled", or
+        "error" (the server answered with a JSON-RPC error)."""
         self.last_error_kind = "dead"
+        if cancel is not None and cancel.is_set():
+            self.last_error_kind = "cancelled"
+            return None
         if not self.proc or self.proc.poll() is not None:
             return None
         self.next_id += 1
@@ -277,12 +348,27 @@ class StdioTransport:
             with self.plock:
                 self.pending.pop(rid, None)
             return None
-        if not ready.wait(timeout):
-            self.last_error_kind = "timeout"
-            with self.plock:
-                self.pending.pop(rid, None)
-            self.notify("notifications/cancelled",
-                        {"requestId": rid, "reason": "timeout"})
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.last_error_kind = "timeout"
+                with self.plock:
+                    waiter = self.pending.pop(rid, None)
+                if waiter is not None:
+                    self._cancel_request(rid, "timeout")
+                return None
+            if ready.wait(min(0.05, remaining)):
+                break
+            if cancel is not None and cancel.is_set():
+                self.last_error_kind = "cancelled"
+                with self.plock:
+                    waiter = self.pending.pop(rid, None)
+                if waiter is not None:
+                    self._cancel_request(rid, "cancelled")
+                return None
+        if cancel is not None and cancel.is_set():
+            self.last_error_kind = "cancelled"
             return None
         result = slot[0] if slot else None
         if result is None:
@@ -293,7 +379,7 @@ class StdioTransport:
             return None
         return result
 
-    def notify(self, method, params):
+    def notify(self, method, params, timeout=None, cancel=None):
         frame = {"jsonrpc": "2.0", "method": method, "params": params}
         try:
             with self.wlock:
@@ -301,6 +387,160 @@ class StdioTransport:
                 self.proc.stdin.flush()
         except (BrokenPipeError, OSError):
             pass
+
+
+def _http_helper_timeout(exc):
+    reason = getattr(exc, "reason", None)
+    return isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(
+        reason, (TimeoutError, socket.timeout))
+
+
+def _run_http_helper(payload, timeout, cancel=None):
+    """Run one HTTP request in a finite child process.
+
+    urllib keeps proxy/redirect/TLS behavior, but a DNS stall or a
+    trickling body must not leave a worker thread behind. The child is
+    killed and reaped at the deadline or on host cancellation; its stdout
+    is one bounded JSON object."""
+    script = os.path.abspath(__file__)
+    extra = {}
+    if os.name == "nt":
+        extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, script, HTTP_HELPER_FLAG],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, **extra)
+    except OSError as e:
+        raise RuntimeError(f"cannot start HTTP helper: {e}") from None
+    data = json.dumps(payload).encode()
+    deadline = time.monotonic() + timeout
+    started = False
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _RequestCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _RequestTimeout()
+            try:
+                if not started:
+                    out, err = proc.communicate(input=data,
+                                                timeout=min(0.1, remaining))
+                    started = True
+                else:
+                    out, err = proc.communicate(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                started = True
+                continue
+        if not out.strip():
+            detail = err.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"HTTP helper exited without a reply"
+                               + (f": {detail[-500:]}" if detail else ""))
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"HTTP helper returned invalid JSON: {e}") from None
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _http_child():
+    """The helper side of `_run_http_helper`: one request, one JSON reply."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError as e:
+        sys.stdout.write(json.dumps({"error": f"bad helper input: {e}"}) + "\n")
+        sys.stdout.flush()
+        return
+    out = {}
+    try:
+        if payload.get("op") == "delete":
+            req = urllib.request.Request(
+                payload["url"], method="DELETE",
+                headers={**payload.get("headers", {}),
+                         "Mcp-Session-Id": payload.get("session_id", ""),
+                         "User-Agent": USER_AGENT})
+            urllib.request.urlopen(req, timeout=float(payload.get("timeout") or 5)).close()
+            out = {"ok": True}
+        else:
+            headers = dict(payload.get("headers") or {})
+            headers["Content-Type"] = "application/json"
+            headers["Accept"] = "application/json, text/event-stream"
+            headers["User-Agent"] = USER_AGENT
+            headers[PROTOCOL_VERSION_HEADER] = payload.get("protocol_version", PROTOCOL_VERSION)
+            if payload.get("session_id"):
+                headers["Mcp-Session-Id"] = payload["session_id"]
+            frame = payload.get("frame") or {}
+            req = urllib.request.Request(
+                payload["url"], data=json.dumps(frame).encode(),
+                headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=float(payload.get("timeout") or 10)) as r:
+                sid = r.headers.get("Mcp-Session-Id")
+                if not payload.get("expect_reply"):
+                    out = {"session_id": sid}
+                else:
+                    ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ctype == "text/event-stream":
+                        reply, list_changed = _http_child_sse(r, frame.get("id"))
+                        if reply is None:
+                            out = {"transport": True, "session_id": sid,
+                                   "error": "SSE ended without a reply"}
+                        else:
+                            out = {"reply": reply, "session_id": sid,
+                                   "list_changed": list_changed}
+                    else:
+                        body = r.read(8 * 1024 * 1024)
+                        out = {"reply": json.loads(body) if body.strip() else None,
+                               "session_id": sid}
+    except urllib.error.HTTPError as e:
+        out = {"expired": e.code == 404,
+               "error": f"HTTP {e.code} {e.reason}"}
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError,
+            http.client.HTTPException) as e:
+        out = {"timeout": _http_helper_timeout(e), "transport": True,
+               "error": str(e)}
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        # A body that does not decode is a lost/truncated reply, not a
+        # JSON-RPC error: the tools/call may have run.
+        out = {"transport": True, "error": f"malformed reply: {e}"}
+    except Exception as e:
+        out = {"transport": True, "error": f"{type(e).__name__}: {e}"}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+def _http_child_sse(stream, rid):
+    """The SSE parser, run inside the finite helper process."""
+    data = []
+    list_changed = False
+    for line in stream:
+        line = line.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            if data:
+                try:
+                    msg = json.loads("\n".join(data))
+                except json.JSONDecodeError:
+                    msg = None
+                data = []
+                if isinstance(msg, dict):
+                    if msg.get("id") == rid:
+                        return msg, list_changed
+                    if msg.get("method") == "notifications/tools/list_changed":
+                        list_changed = True
+            continue
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+    return None, list_changed
 
 
 class HttpTransport:
@@ -318,6 +558,12 @@ class HttpTransport:
         self.list_changed = False
         self.protocol_version = PROTOCOL_VERSION
         self.next_id = 0
+        self.last_error_kind = "error"
+        self._notify_lock = threading.Lock()
+        self._notify_thread = None
+        self._notify_queue = queue.Queue(maxsize=8)
+        self._notify_stop = False
+        self._notify_cancel = CancelToken()
 
     # lifecycle
 
@@ -328,18 +574,74 @@ class HttpTransport:
         for k, v in (self.spec.get("headers") or {}).items():
             self.headers[str(k)] = expand_env(str(v))
 
-    def close(self):
+    def _notifier_loop(self):
+        while True:
+            item = self._notify_queue.get()
+            if item is None:
+                return
+            payload, timeout = item
+            try:
+                self._take_session(_run_http_helper(
+                    payload, timeout, self._notify_cancel))
+            except (_RequestCancelled, _RequestTimeout, RuntimeError, OSError):
+                pass
+
+    def _schedule_notify(self, payload, timeout=2.0):
+        """Best-effort cancellation delivery on one bounded background
+        thread, so the same server's next call is not blocked by it."""
+        with self._notify_lock:
+            if self._notify_stop:
+                return
+            if self._notify_thread is None:
+                self._notify_thread = threading.Thread(
+                    target=self._notifier_loop, name=f"mcp-notify-{self.name}",
+                    daemon=True)
+                self._notify_thread.start()
+        item = (payload, timeout)
+        try:
+            self._notify_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self._notify_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._notify_queue.put_nowait(item)
+            except queue.Full:
+                pass
+
+    def close(self, timeout=5.0):
         """DELETE ends the session, as the spec asks; a server that does
         not implement it is not an error worth surfacing."""
-        if not self.session_id:
+        deadline = time.monotonic() + max(0.0, timeout)
+        self._notify_cancel.cancel("shutdown")
+        with self._notify_lock:
+            self._notify_stop = True
+            notifier = self._notify_thread
+            while True:
+                try:
+                    self._notify_queue.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self._notify_queue.put_nowait(None)
+            except queue.Full:
+                pass
+        if notifier is not None:
+            notifier.join(timeout=max(0.0, min(0.5, deadline - time.monotonic())))
+        # A 404 already terminated the server session; DELETE would only
+        # add another wait before the next distinct call re-initializes.
+        if self.expired or not self.session_id:
             return
-        req = urllib.request.Request(
-            self.url, method="DELETE",
-            headers={**self.headers, "Mcp-Session-Id": self.session_id,
-                     "User-Agent": USER_AGENT})
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
         try:
-            urllib.request.urlopen(req, timeout=5).close()
-        except (urllib.error.URLError, OSError):
+            _run_http_helper({"op": "delete", "url": self.url,
+                              "headers": dict(self.headers),
+                              "session_id": self.session_id,
+                              "timeout": remaining}, remaining)
+        except (_RequestCancelled, _RequestTimeout, RuntimeError, OSError):
             pass
 
     def is_dead(self):
@@ -356,82 +658,84 @@ class HttpTransport:
 
     # jsonrpc plumbing
 
-    def _post(self, frame, timeout, expect_reply):
-        headers = dict(self.headers)
-        headers["Content-Type"] = "application/json"
-        headers["Accept"] = "application/json, text/event-stream"
-        headers["User-Agent"] = USER_AGENT
-        headers[PROTOCOL_VERSION_HEADER] = self.protocol_version
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
-        req = urllib.request.Request(
-            self.url, data=json.dumps(frame).encode(), headers=headers,
-            method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            sid = r.headers.get("Mcp-Session-Id")
-            if sid:
-                self.session_id = sid
-            if not expect_reply:
-                return None
-            ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ctype == "text/event-stream":
-                return self._sse_reply(r, frame.get("id"))
-            body = r.read(8 * 1024 * 1024)
-        return json.loads(body) if body.strip() else None
+    def _payload(self, op, frame, expect_reply, timeout):
+        return {"op": op, "url": self.url, "headers": dict(self.headers),
+                "session_id": self.session_id,
+                "protocol_version": self.protocol_version,
+                "frame": frame, "expect_reply": expect_reply,
+                "timeout": timeout}
 
-    def _sse_reply(self, stream, rid):
-        """Read the response stream until the frame carrying our id shows
-        up. Server-initiated notifications are watched for a tools change;
-        other server-initiated messages are ignored."""
-        data = []
-        for line in stream:
-            line = line.decode("utf-8", "replace").rstrip("\r\n")
-            if not line:
-                if data:
-                    msg = self._parse("\n".join(data))
-                    data = []
-                    if isinstance(msg, dict):
-                        if msg.get("id") == rid:
-                            return msg
-                        if msg.get("method") == "notifications/tools/list_changed":
-                            self.list_changed = True
-                continue
-            if line.startswith("data:"):
-                data.append(line[5:].lstrip())
-        return None
+    def _take_session(self, reply):
+        sid = reply.get("session_id")
+        if sid:
+            self.session_id = sid
+        if reply.get("list_changed"):
+            self.list_changed = True
 
-    @staticmethod
-    def _parse(text):
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return None
+    def _notify_cancelled(self, rid, reason, timeout):
+        self._schedule_notify(self._payload(
+            "post", {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                     "params": {"requestId": rid, "reason": reason}},
+            False, 2.0), 2.0)
 
-    def request(self, method, params, timeout):
+    def request(self, method, params, timeout, cancel=None):
         """One JSON-RPC round over HTTP. Same contract as the stdio
         transport, plus `last_error_kind`: "session_expired" (a 404 —
-        the spec's session-terminated answer), "timeout", "dead", or
-        "error"."""
+        the spec's session-terminated answer), "timeout", "cancelled",
+        or "error"."""
         self.last_error_kind = "error"
+        if cancel is not None and cancel.is_set():
+            self.last_error_kind = "cancelled"
+            return None
         self.next_id += 1
         rid = self.next_id
         frame = {"jsonrpc": "2.0", "id": rid, "method": method,
                  "params": params}
         try:
-            reply = self._post(frame, timeout, True)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                self.expired = True      # the session has ended
-                self.last_error_kind = "session_expired"
-            log(f"{self.name}: {method} failed: HTTP {e.code} {e.reason}")
+            data = _run_http_helper(
+                self._payload("post", frame, True, timeout), timeout, cancel)
+        except _RequestCancelled:
+            self.last_error_kind = "cancelled"
+            reason = "timeout" if (cancel is not None and
+                                   cancel.reason == "timeout") else "cancelled"
+            self._notify_cancelled(rid, reason, timeout)
             return None
-        except (urllib.error.URLError, TimeoutError, OSError,
-                json.JSONDecodeError, UnicodeDecodeError) as e:
-            self.last_error_kind = ("timeout" if isinstance(e, TimeoutError)
-                                    else "error")
+        except _RequestTimeout:
+            self.last_error_kind = "timeout"
+            self._notify_cancelled(rid, "timeout", timeout)
+            return None
+        except (RuntimeError, OSError, json.JSONDecodeError) as e:
+            if cancel is not None and cancel.is_set():
+                self.last_error_kind = "cancelled"
+            else:
+                # The helper may have died after sending the POST, so a
+                # tools/call is uncertain rather than a clean server error.
+                self.last_error_kind = "dead"
             log(f"{self.name}: {method} failed: {e}")
             return None
+        self._take_session(data)
+        if data.get("expired"):
+            self.expired = True      # the session has ended
+            self.last_error_kind = "session_expired"
+            log(f"{self.name}: {method} failed: HTTP 404 session expired")
+            return None
+        if data.get("timeout"):
+            self.last_error_kind = "timeout"
+            self._notify_cancelled(rid, "timeout", timeout)
+            log(f"{self.name}: {method} failed: {data.get('error')}")
+            return None
+        if data.get("error"):
+            if data.get("transport"):
+                self.last_error_kind = ("timeout" if data.get("timeout")
+                                        else "dead")
+            log(f"{self.name}: {method} failed: {data['error']}")
+            return None
+        reply = data.get("reply")
         if not isinstance(reply, dict):
+            # Empty/whitespace HTTP 200 body or a scalar JSON-RPC shape:
+            # the request was sent, so execution is uncertain like a lost
+            # SSE reply, not a clean server error.
+            self.last_error_kind = "dead"
             log(f"{self.name}: {method} returned no reply")
             return None
         if "error" in reply:
@@ -439,12 +743,12 @@ class HttpTransport:
             return None
         return reply.get("result")
 
-    def notify(self, method, params):
+    def notify(self, method, params, timeout=10.0, cancel=None):
         frame = {"jsonrpc": "2.0", "method": method, "params": params}
         try:
-            self._post(frame, 10.0, False)
-        except (urllib.error.URLError, TimeoutError, OSError,
-                json.JSONDecodeError, UnicodeDecodeError):
+            self._take_session(_run_http_helper(
+                self._payload("post", frame, False, timeout), timeout, cancel))
+        except (_RequestCancelled, _RequestTimeout, RuntimeError, OSError):
             pass
 
 
@@ -456,8 +760,10 @@ class Server:
     def __init__(self, name, spec):
         self.name = name
         self.spec = spec
+        self.key = spec_key(spec)
         self.transport = None
         self.slock = threading.Lock()
+        self.call_lock = threading.Lock()   # one request at a time per server
         self.listing = None      # fresh tools/list of the latest lazy start
         self.has_resources = False   # set by the handshake, or by the cache entry
         self.init_timeout = self._deadline("init_timeout", INIT_TIMEOUT)
@@ -474,7 +780,19 @@ class Server:
                 f"server '{self.name}': {key} must be a positive number of seconds")
         return float(value)
 
-    def ensure(self):
+    def _transport_request(self, method, params, timeout, cancel=None):
+        """Keep the three-argument transport contract for callers (and the
+        test doubles) that do not take a cancellation token."""
+        if self.transport is None:
+            return None
+        if cancel is None:
+            return self.transport.request(method, params, timeout)
+        return self.transport.request(method, params, timeout, cancel)
+
+    def _cancelled(self, cancel):
+        return cancel is not None and cancel.is_set()
+
+    def ensure(self, cancel=None):
         """Spawn and handshake a lazily mounted server on its first call,
         or revive a dead one (a crashed child, an expired HTTP session).
         True means requests can go through; a failure is logged here and
@@ -490,14 +808,21 @@ class Server:
                 self.listing = None
                 log(f"server '{self.name}' down; restarting on this call")
             try:
-                self.listing = self.start()
+                self.listing = self.start(cancel)
                 return True
             except RuntimeError as e:
-                log(f"server '{self.name}' failed to start: {e}")
+                if self._cancelled(cancel):
+                    log(f"server '{self.name}' start cancelled")
+                else:
+                    log(f"server '{self.name}' failed to start: {e}")
                 self.stop()
+                # A half-open transport (for HTTP, `expired` is still false)
+                # must not look alive to the next call.
+                self.transport = None
+                self.listing = None
                 return False
 
-    def start(self):
+    def start(self, cancel=None):
         """Connect, initialize, tools/list. Returns the tool list (may be
         empty) or raises with a reason the caller dims."""
         kind = str(self.spec.get("type") or "").lower()
@@ -520,8 +845,11 @@ class Server:
             "capabilities": {},
             "clientInfo": {"name": "yak-mcp-bridge", "version": "1"},
         }
-        result = self.transport.request("initialize", params, self.init_timeout)
+        result = self._transport_request("initialize", params,
+                                         self.init_timeout, cancel)
         if result is None:
+            if self._cancelled(cancel):
+                raise RuntimeError("call cancelled")
             raise RuntimeError("initialize handshake timed out")
         if not isinstance(result, dict):
             raise RuntimeError("initialize returned no result object")
@@ -535,19 +863,28 @@ class Server:
         self.transport.protocol_version = version
         caps = result.get("capabilities")
         self.has_resources = isinstance(caps, dict) and isinstance(caps.get("resources"), dict)
-        self.transport.notify("notifications/initialized", {})
-        return self.list_tools()
+        self.transport.notify("notifications/initialized", {},
+                              self.init_timeout, cancel)
+        return self.list_tools(cancel)
 
-    def list_tools(self):
+    def list_tools(self, cancel=None):
         """tools/list following the pagination cursor: a server with more
         tools than fit one page advertises the rest under `nextCursor`, and
         a page that stops early would silently hide them."""
         tools, cursor = [], None
         for _ in range(1000):
             params = {} if cursor is None else {"cursor": cursor}
-            page = self.transport.request("tools/list", params, self.init_timeout)
+            page = self._transport_request("tools/list", params,
+                                           self.init_timeout, cancel)
             if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+                if self._cancelled(cancel):
+                    raise RuntimeError("call cancelled")
                 raise RuntimeError("tools/list returned a malformed page")
+            for tool in page["tools"]:
+                if (not isinstance(tool, dict) or
+                        not isinstance(tool.get("name"), str) or
+                        not tool["name"]):
+                    raise RuntimeError("tools/list returned a malformed tool")
             tools.extend(page["tools"])
             cursor = page.get("nextCursor")
             if cursor is not None and (not isinstance(cursor, str) or not cursor):
@@ -556,7 +893,7 @@ class Server:
                 return tools
         raise RuntimeError(f"{self.name}: tools/list pagination did not end")
 
-    def list_resources(self):
+    def list_resources(self, cancel=None):
         """resources/list and resources/templates/list, each following its
         pagination cursor. A server that declares no resources capability at
         the handshake answers neither; the caller is told that instead of
@@ -569,8 +906,11 @@ class Server:
             cursor = None
             for _ in range(1000):
                 params = {} if cursor is None else {"cursor": cursor}
-                page = self.transport.request(method, params, self.init_timeout)
+                page = self._transport_request(method, params,
+                                               self.init_timeout, cancel)
                 if not isinstance(page, dict) or not isinstance(page.get(key), list):
+                    if self._cancelled(cancel):
+                        raise RuntimeError("call cancelled")
                     raise RuntimeError(f"{self.name}: {method} returned a malformed page")
                 into.extend(page[key])
                 cursor = page.get("nextCursor")
@@ -582,46 +922,46 @@ class Server:
                 raise RuntimeError(f"{self.name}: {method} pagination did not end")
         return found, templates
 
-    def read_resource(self, uri):
+    def read_resource(self, uri, cancel=None):
         """resources/read for one URI; the page shape is validated by the
         caller that renders it."""
         if not getattr(self, "has_resources", False):
             raise RuntimeError(f"{self.name} declares no resources capability")
         if not isinstance(uri, str) or not uri:
             raise RuntimeError("resource uri must be a nonempty string")
-        return self.request_retrying("resources/read", {"uri": uri}, self.call_timeout)
+        return self.request_retrying("resources/read", {"uri": uri},
+                                     self.call_timeout, cancel)
 
-    def request(self, method, params, timeout):
-        if self.transport is None:
-            return None
-        return self.transport.request(method, params, timeout)
+    def request(self, method, params, timeout, cancel=None):
+        return self._transport_request(method, params, timeout, cancel)
 
-    def request_retrying(self, method, params, timeout):
-        """One request; when the round failed because the child died or
-        the HTTP session expired — not when the server was merely slow —
-        revive the server and try again, so a reply racing a crash does
-        not cost the call. Two revives: a child that dies inside the
-        revive window itself (seen on windows, where a freshly respawned
-        child can lose the race against its parent's handle teardown) gets
-        one more spawn before the call errors loudly."""
+    def request_retrying(self, method, params, timeout, cancel=None):
+        """One request; only read-only methods are ever retried. A tools/call
+        that lost its transport may already have run on the server, so it is
+        answered as uncertain and left for a distinct later call (whose
+        `ensure` revives the session). A child that dies inside a read-only
+        revive window gets one more spawn before the call errors loudly."""
+        safe = method in SAFE_RETRY_METHODS
         for attempt in range(3):
-            result = self.request(method, params, timeout)
+            result = self.request(method, params, timeout, cancel)
             transport = self.transport
             if result is not None or transport is None:
                 return result
             kind = getattr(transport, "last_error_kind", "error")
-            if kind not in ("dead", "session_expired"):
+            if kind == "cancelled":
+                return result
+            if not safe or kind not in ("dead", "session_expired"):
                 return result
             log(f"server '{self.name}' retry {attempt + 1} of {method} gave up: "
                 f"{kind}")
             if attempt == 2:
                 return result
             log(f"server '{self.name}' {kind}; reviving for a retry of {method}")
-            if not self.ensure():
+            if not self.ensure(cancel):
                 return None
         return None
 
-    def poll_changed(self):
+    def poll_changed(self, cancel=None):
         """A live server that announced tools/list_changed: re-read the
         listing so the cache can catch up. Returns the fresh listing, or
         None when there was no announcement or the refresh failed."""
@@ -630,8 +970,10 @@ class Server:
         if not self.transport.take_list_changed():
             return None
         try:
-            return self.list_tools()
+            return self.list_tools(cancel)
         except RuntimeError as e:
+            if self._cancelled(cancel):
+                return None
             log(f"{self.name}: tools/list refresh after the change failed: {e}")
             return None
 
@@ -639,9 +981,9 @@ class Server:
         if self.transport is not None:
             self.transport.notify(method, params)
 
-    def stop(self):
+    def stop(self, timeout=2.0):
         if self.transport is not None:
-            self.transport.close()
+            self.transport.close(timeout)
 
 
 def text_of(result):
@@ -705,34 +1047,143 @@ def load_config():
     return inner if isinstance(inner, dict) else cfg
 
 
+def _effective_value(value):
+    """Expand `${VAR}` before hashing so a token or endpoint change in the
+    inherited environment invalidates a warm listing."""
+    if isinstance(value, str):
+        return expand_env(value)
+    if isinstance(value, list):
+        return [_effective_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _effective_value(item) for key, item in value.items()}
+    return value
+
+
 def spec_key(spec):
     """Identity of a server entry: any config change — command, args,
-    env, url, tools filter — produces a new hash and invalidates the
-    cached listing for that server."""
-    blob = json.dumps(spec, sort_keys=True)
+    env, url, tools filter, or an expanded `${VAR}` value — produces a
+    new hash and invalidates the cached listing for that server."""
+    blob = json.dumps(_effective_value(spec), sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _cache_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), CACHE_NAME)
 
 
 def load_cache():
     """Cached tool listings beside this script. Missing or unreadable
     cache costs nothing: every server just starts eagerly once."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CACHE_NAME)
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(_cache_path(), encoding="utf-8") as f:
             cache = json.load(f)
     except (OSError, json.JSONDecodeError):
         return {}
     return cache if isinstance(cache, dict) else {}
 
 
-def save_cache(cache):
-    """Write-through with an atomic rename, so a killed bridge never
-    leaves a half-written cache behind."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CACHE_NAME)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cache, f)
-    os.replace(tmp, path)
+@contextlib.contextmanager
+def _cache_lock(cancel=None):
+    """Advisory lock shared by every bridge process reading this cache.
+
+    The wait is bounded (and cancellable when a call owns the lock), so a
+    wedged peer cannot strand a worker forever. The lock file stays empty:
+    msvcrt locks byte 0, and writing that byte would make a concurrent
+    opener fail instead of waiting."""
+    lock_path = _cache_path() + ".lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    if os.name != "nt":
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5.0
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _RequestCancelled()
+            try:
+                if os.name == "nt" and msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                elif fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"timed out waiting for the cache lock {lock_path}") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            if os.name == "nt" and msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            elif fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def save_cache(cache, changed=None, cancel=None):
+    """Merge updates into the on-disk cache under a process lock.
+
+    `changed` names the entries this process actually modified; everything
+    else is read back from disk so another window's update survives. The
+    one-argument form updates every entry in `cache` (the historical
+    contract) but still keeps keys it does not know about. A unique 0600
+    temp file plus os.replace keeps a killed bridge from leaving a torn
+    cache."""
+    if changed is not None:
+        changed = set(changed)
+        if not changed:
+            return
+    path = _cache_path()
+    with _cache_lock(cancel):
+        disk = load_cache()
+        merged = dict(disk)
+        if changed is None:
+            merged.update(cache)
+        else:
+            for name in changed:
+                if name in cache:
+                    merged[name] = cache[name]
+                else:
+                    merged.pop(name, None)
+        directory = os.path.dirname(path)
+        fd, tmp = tempfile.mkstemp(prefix=CACHE_NAME + ".", suffix=".tmp",
+                                   dir=directory)
+        try:
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(merged, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            if os.name != "nt":
+                os.chmod(path, 0o600)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+
+
+def _valid_tools(listing):
+    """A cache entry is only usable when it is a list of tool objects with
+    a nonempty string name; anything else is a cache miss, not a mount."""
+    if not isinstance(listing, list):
+        return None
+    for tool in listing:
+        if not isinstance(tool, dict):
+            return None
+        name = tool.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+    return listing
 
 
 def tool_filter(spec, name):
@@ -899,35 +1350,42 @@ def main():
     cache = load_cache()
     servers = {}
     tools = []
-    dirty = False
+    dirty = set()
     cfg_admits = {}
     for name, spec in cfg.items():
         if not isinstance(spec, dict):
             log(f"server '{name}': entry must be an object, skipped")
             continue
         cmd = spec.get("command")
-        if cmd is not None and not command_exists(cmd):
+        try:
+            missing = cmd is not None and not command_exists(cmd)
+        except RuntimeError as e:
+            log(f"server '{name}' dropped: {e}")
+            if cache.pop(name, None) is not None:
+                dirty.add(name)
+            continue
+        if missing:
             log(f"server '{name}' dropped: command not found: {cmd} — "
                 "fix the entry in config.json or reinstall the binary")
             if cache.pop(name, None) is not None:
-                dirty = True
+                dirty.add(name)
             continue
         admit = tool_filter(spec, name)
         cfg_admits[name] = admit
         try:
             srv = Server(name, spec)
         except RuntimeError as e:
-            log(str(e))
+            log(f"server '{name}' skipped: {e}")
             continue
-        key = spec_key(spec)
+        key = srv.key
         entry = cache.get(name)
-        listing = (entry.get("tools")
-                   if isinstance(entry, dict) and entry.get("key") == key
-                   else None)
-        if listing is not None:
-            # a warm cache skips the handshake, so the capability rides the
-            # entry: the mounted tool set is then the same cold or warm
-            srv.has_resources = entry.get("resources") is True
+        listing = None
+        if isinstance(entry, dict) and entry.get("key") == key:
+            listing = _valid_tools(entry.get("tools"))
+            if listing is not None and entry.get("resources") is True:
+                # a warm cache skips the handshake, so the capability rides
+                # the entry: the mounted tool set is then the same cold or warm
+                srv.has_resources = True
         if listing is None:
             if spec.get("defer") is True:
                 # a cold deferred server starts on its first search or call:
@@ -945,8 +1403,9 @@ def main():
                 log(f"server '{name}' skipped: {e}")
                 srv.stop()
                 continue
-            cache[name] = {"key": key, "tools": listing, "resources": srv.has_resources}
-            dirty = True
+            cache[name] = {"key": key, "tools": listing,
+                           "resources": srv.has_resources}
+            dirty.add(name)
         servers[name] = srv
         if getattr(srv, "has_resources", False):
             tools.extend(resource_tools(name))
@@ -976,49 +1435,340 @@ def main():
         servers[name] = srv
     for stale in [name for name in cache if name not in cfg]:
         cache.pop(stale, None)
-        dirty = True
+        dirty.add(stale)
     if dirty:
-        save_cache(cache)
+        save_cache(cache, changed=dirty)
 
     by_tool = {t["name"]: t for t in tools}
+    cache_lock = threading.Lock()
 
-    def listed_tools(sname):
+    def cache_entry(sname):
+        with cache_lock:
+            return cache.get(sname)
+
+    def cache_write(sname, entry=None, delete=False, token=None):
+        with cache_lock:
+            if delete:
+                cache.pop(sname, None)
+            else:
+                cache[sname] = entry
+            save_cache(cache, changed={sname}, cancel=token)
+
+    def cached_listing(sname, srv):
+        entry = cache_entry(sname)
+        if not isinstance(entry, dict) or not srv or entry.get("key") != srv.key:
+            return None
+        return _valid_tools(entry.get("tools"))
+
+    def listed_tools(sname, srv):
         """A deferred server's filtered listing: the live refresh when the
-        server happens to be up, else the warm cache. Empty when neither
-        has the server at all."""
+        server happens to be up, else a warm cache entry with the current
+        key. Empty when neither has the server at all."""
         admit = cfg_admits.get(sname, lambda _: True)
-        srv = servers.get(sname)
         live = srv.listing if srv is not None else None
-        entry = cache.get(sname)
-        cached = entry.get("tools") if isinstance(entry, dict) else None
-        return [t for t in (live or cached or []) if admit(t.get("name"))]
+        listing = live if live is not None else cached_listing(sname, srv)
+        return [t for t in (listing or []) if admit(t.get("name"))]
 
-    def is_listed(sname):
+    def is_listed(sname, srv):
         """Whether the server's tool list is known (cache or live): a cold
         deferred server is not, and its first search or call lists it."""
-        entry = cache.get(sname)
-        if isinstance(entry, dict) and "tools" in entry:
+        if srv is not None and srv.listing is not None:
             return True
-        srv = servers.get(sname)
-        return srv is not None and srv.listing is not None
+        return cached_listing(sname, srv) is not None
 
-    def first_listing(sname):
+    def cache_live_listing(srv, token=None):
+        """A lazy start returns a fresh listing: persist tools and the
+        resources capability independently, so a capability change is not
+        lost when the tool list happens to be identical."""
+        if srv.listing is None:
+            return
+        entry = cache_entry(srv.name)
+        if (not isinstance(entry, dict) or entry.get("key") != srv.key or
+                entry.get("tools") != srv.listing or
+                entry.get("resources") != srv.has_resources):
+            cache_write(srv.name, {"key": srv.key, "tools": srv.listing,
+                                   "resources": srv.has_resources}, token=token)
+        srv.listing = None
+
+    def first_listing(sname, token):
         """The handshake a cold deferred mount skipped, on first use: start,
         tools/list, persist — exactly what a warm entry would have held."""
         srv = servers.get(sname)
-        if not srv or not srv.ensure():
+        if not srv or not srv.ensure(token):
             return None
         listing = srv.listing or []
         admit = cfg_admits.get(sname, lambda _: True)
-        cache[sname] = {"key": spec_key(srv.spec), "tools": listing,
-                        "resources": srv.has_resources}
-        save_cache(cache)
+        cache_write(sname, {"key": srv.key, "tools": listing,
+                           "resources": srv.has_resources}, token=token)
         srv.listing = None
         return [t for t in listing if admit(t.get("name"))]
 
+    def refresh_listing(srv, token):
+        fresh = srv.poll_changed(token)
+        if fresh is not None and not token.is_set():
+            cache_write(srv.name, {"key": srv.key, "tools": fresh,
+                                   "resources": srv.has_resources}, token=token)
+
+    out_lock = threading.Lock()
+
     def reply(obj):
-        sys.stdout.write(json.dumps(obj) + "\n")
-        sys.stdout.flush()
+        line = json.dumps(obj) + "\n"
+        with out_lock:
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+
+    def acquire_server(srv, token):
+        """Wait for this server's one-call lock without losing an interrupt:
+        a cancelled queued call leaves as soon as the token flips."""
+        while not token.is_set():
+            if srv.call_lock.acquire(timeout=0.05):
+                return True
+        return False
+
+    def handle_call(msg, token):
+        mid = msg.get("id")
+        spec = by_tool.get(msg.get("name"))
+        if not spec:
+            reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
+            return
+        sname = spec["server"]
+        deferred = spec.get("deferred")
+        srv = servers.get(sname)
+        if not srv:
+            reply({"id": mid, "error": f"server '{sname}' is down"})
+            return
+        if not acquire_server(srv, token):
+            return
+        try:
+            if token.is_set():
+                return
+            if deferred == "search":
+                # The warm cache answers a search without touching the
+                # server: spawning it here would defeat defer.
+                args = msg.get("args") or {}
+                query = args.get("query") if isinstance(args.get("query"), str) else ""
+                limit = args.get("limit") if isinstance(args.get("limit"), (int, float)) else 8
+                limit = max(1, min(int(limit), 25))
+                listing = listed_tools(sname, srv)
+                if not listing and not is_listed(sname, srv):
+                    listing = first_listing(sname, token) or []
+                if query:
+                    ranked = sorted(
+                        (t for t in listing if search_rank(t, query) > 0),
+                        key=lambda t: search_rank(t, query),
+                        reverse=True,
+                    )
+                else:
+                    ranked = listing
+                shown = ranked[:limit]
+                if not shown:
+                    if not token.is_set():
+                        reply({"id": mid, "result": (
+                            f"no {sname} tool matches {query!r} — search a different word, "
+                            "or an empty query lists everything" if query else
+                            f"the {sname} server exposes no tools")})
+                    return
+                lines = [f"{t.get('name')} — {(t.get('description') or f'{sname} tool {t.get('name')}').splitlines()[0][:160]}"
+                         for t in shown]
+                more = len(ranked) - len(shown)
+                if not token.is_set():
+                    reply({"id": mid, "result": "\n".join(lines) + (
+                        f"\n…+{more} more (raise limit or narrow the query)" if more > 0 else "")})
+                return
+            if deferred == "call":
+                args = msg.get("args") or {}
+                tname = args.get("name")
+                if not isinstance(tname, str) or not tname:
+                    reply({"id": mid, "error": "call needs the tool's name (from search results)"})
+                    return
+                prefix = f"{sname}__"
+                if tname.startswith(prefix):
+                    tname = tname[len(prefix):]
+                known = {t.get("name") for t in listed_tools(sname, srv)}
+                if not known and not is_listed(sname, srv):
+                    # No usable listing yet: this is the one case where
+                    # validating the name costs a handshake.
+                    if not srv.ensure(token):
+                        if not token.is_set():
+                            reply({"id": mid,
+                                   "error": f"mcp server '{sname}' failed to start"})
+                        return
+                    cache_live_listing(srv, token)
+                    if token.is_set():
+                        return
+                    known = {t.get("name") for t in listed_tools(sname, srv)}
+                if tname not in known:
+                    if not token.is_set():
+                        reply({"id": mid, "error": (
+                            f"unknown {sname} tool {tname!r} — run {prefix}search first; "
+                            "the list drifts with the server")})
+                    return
+                call_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            elif deferred in ("resources", "resource"):
+                if not srv.ensure(token):
+                    if not token.is_set():
+                        reply({"id": mid,
+                               "error": f"mcp server '{sname}' failed to start"})
+                    return
+                cache_live_listing(srv, token)
+                if token.is_set():
+                    return
+                if deferred == "resources":
+                    try:
+                        found, templates = srv.list_resources(token)
+                    except RuntimeError as e:
+                        if not token.is_set():
+                            reply({"id": mid, "error": str(e)})
+                        return
+                    lines = [f"{r.get('uri', '?')} — {((r.get('name') or r.get('description') or '').splitlines() or ['?'])[0][:160]}"
+                             for r in found if isinstance(r, dict)]
+                    lines += [f"{t.get('uriTemplate', '?')} — template: {((t.get('name') or t.get('description') or '').splitlines() or ['?'])[0][:160]}"
+                              for t in templates if isinstance(t, dict)]
+                    if not lines:
+                        lines = [f"the {sname} server exposes no resources"]
+                    if not token.is_set():
+                        reply({"id": mid, "result": "\n".join(lines)})
+                    return
+                uri = (msg.get("args") or {}).get("uri")
+                try:
+                    result = srv.read_resource(uri, token)
+                except RuntimeError as e:
+                    if not token.is_set():
+                        reply({"id": mid, "error": str(e)})
+                    return
+                if token.is_set():
+                    return
+                if result is None:
+                    reply({"id": mid,
+                           "error": f"mcp server '{sname}' did not answer"})
+                    return
+                text, err = render_resource(result)
+                if err is not None:
+                    reply({"id": mid, "error": err})
+                else:
+                    reply({"id": mid, "result": text})
+                return
+            else:
+                tname, call_args = spec["tool"], msg.get("args") or {}
+            if not srv.ensure(token):
+                if not token.is_set():
+                    reply({"id": mid,
+                           "error": f"mcp server '{sname}' failed to start"})
+                return
+            cache_live_listing(srv, token)
+            if token.is_set():
+                return
+            result = srv.request_retrying(
+                "tools/call",
+                {"name": tname, "arguments": call_args},
+                srv.call_timeout, token)
+            if token.is_set():
+                return
+            if result is None:
+                kind = getattr(srv.transport, "last_error_kind", "error")
+                if kind == "cancelled":
+                    return
+                if kind in ("dead", "session_expired", "timeout"):
+                    # No automatic replay: the server may have run it before
+                    # the transport died or the deadline fired.
+                    reply({"id": mid, "error": (
+                        f"mcp server '{sname}' did not answer {tname}; the tool "
+                        "call may have executed and was not retried — check the "
+                        "server before retrying")})
+                else:
+                    reply({"id": mid, "error": (
+                        f"mcp server '{sname}' returned an error for {tname}")})
+                return
+            # Catch up a tools/list_changed that arrived with this reply
+            # before the host can read the refreshed cache. A cache write
+            # failure must not turn an executed tool call into an error.
+            try:
+                refresh_listing(srv, token)
+            except Exception as e:
+                log(f"{sname}: cache refresh failed: {e}")
+            text, is_error = text_of(result)
+            # an isError result keeps its content as the tool output: the
+            # content is the failure the server wanted the model to see
+            reply({"id": mid, "result": text})
+            if is_error:
+                log(f"{sname}__{tname} reported an error")
+        finally:
+            try:
+                if not token.is_set():
+                    try:
+                        refresh_listing(srv, token)
+                    except Exception as e:
+                        log(f"{sname}: cache refresh failed: {e}")
+            finally:
+                srv.call_lock.release()
+
+    active = {}
+    active_lock = threading.Lock()
+    workers = set()
+    workers_lock = threading.Lock()
+    server_queues = {}
+    queues_lock = threading.Lock()
+    QUEUE_LIMIT = 256   # bounded host flood per server; workers stay one/server
+
+    def run_call(msg, token):
+        mid = msg.get("id")
+        try:
+            handle_call(msg, token)
+        except Exception as e:
+            log(f"call {mid} failed: {e}")
+            if not token.is_set():
+                reply({"id": mid, "error": f"mcp bridge call failed: {e}"})
+        finally:
+            with active_lock:
+                if active.get(mid) is token:
+                    active.pop(mid, None)
+
+    def run_worker(sname, work):
+        """One bounded worker per server: serializes that server's calls,
+        leaves other servers independent, and never grows with the host's
+        queue depth."""
+        try:
+            while True:
+                item = work.get()
+                if item is None:
+                    return
+                msg, token = item
+                if token.is_set():
+                    with active_lock:
+                        active.pop(msg.get("id"), None)
+                    continue
+                run_call(msg, token)
+        finally:
+            with workers_lock:
+                workers.discard(threading.current_thread())
+            with queues_lock:
+                if server_queues.get(sname) is work:
+                    server_queues.pop(sname, None)
+
+    def dispatch(sname, msg, token):
+        with queues_lock:
+            work = server_queues.get(sname)
+            if work is None:
+                work = queue.Queue(maxsize=QUEUE_LIMIT)
+                server_queues[sname] = work
+                thread = threading.Thread(target=run_worker,
+                                          args=(sname, work),
+                                          name=f"mcp-{sname}", daemon=True)
+                with workers_lock:
+                    workers.add(thread)
+                thread.start()
+        try:
+            work.put_nowait((msg, token))
+        except queue.Full:
+            with active_lock:
+                if active.get(msg.get("id")) is token:
+                    active.pop(msg.get("id"), None)
+            reply({"id": msg.get("id"), "error": (
+                f"mcp bridge is at its queued-call limit for '{sname}'; "
+                "wait for a call to finish and retry")})
 
     # the host's handshake arrives first; answer it with the merged list
     # from the already-started servers (tool_timeout omitted: the config
@@ -1046,146 +1796,58 @@ def main():
             continue
         if kind == "shutdown":
             break
-        elif kind == "call_tool":
+        if kind == "call_tool":
             spec = by_tool.get(msg.get("name"))
             if not spec:
                 reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
                 continue
-            sname = spec["server"]
-            deferred = spec.get("deferred")
-            if deferred in ("resources", "resource"):
-                srv = servers.get(sname)
-                if not srv or not srv.ensure():
-                    reply({"id": mid, "error": f"mcp server '{sname}' failed to start"})
-                    continue
-                if deferred == "resources":
-                    try:
-                        found, templates = srv.list_resources()
-                    except RuntimeError as e:
-                        reply({"id": mid, "error": str(e)})
-                        continue
-                    lines = [f"{r.get('uri', '?')} — {((r.get('name') or r.get('description') or '').splitlines() or ['?'])[0][:160]}"
-                             for r in found if isinstance(r, dict)]
-                    lines += [f"{t.get('uriTemplate', '?')} — template: {((t.get('name') or t.get('description') or '').splitlines() or ['?'])[0][:160]}"
-                              for t in templates if isinstance(t, dict)]
-                    if not lines:
-                        lines = [f"the {sname} server exposes no resources"]
-                    reply({"id": mid, "result": "\n".join(lines)})
-                    continue
-                uri = (msg.get("args") or {}).get("uri")
-                try:
-                    result = srv.read_resource(uri)
-                except RuntimeError as e:
-                    reply({"id": mid, "error": str(e)})
-                    continue
-                if result is None:
-                    reply({"id": mid, "error": f"mcp server '{sname}' did not answer"})
-                    continue
-                text, err = render_resource(result)
-                if err is not None:
-                    reply({"id": mid, "error": err})
-                else:
-                    reply({"id": mid, "result": text})
-                continue
-            if deferred == "search":
-                args = msg.get("args") or {}
-                query = args.get("query") if isinstance(args.get("query"), str) else ""
-                limit = args.get("limit") if isinstance(args.get("limit"), (int, float)) else 8
-                limit = max(1, min(int(limit), 25))
-                listing = listed_tools(sname)
-                if not listing and not is_listed(sname):
-                    listing = first_listing(sname) or []
-                if query:
-                    ranked = sorted(
-                        (t for t in listing if search_rank(t, query) > 0),
-                        key=lambda t: search_rank(t, query),
-                        reverse=True,
-                    )
-                else:
-                    ranked = listing
-                shown = ranked[:limit]
-                if not shown:
-                    reply({"id": mid, "result": (
-                        f"no {sname} tool matches {query!r} — search a different word, "
-                        "or an empty query lists everything" if query else
-                        f"the {sname} server exposes no tools")})
-                    continue
-                lines = [f"{t.get('name')} — {(t.get('description') or f'{sname} tool {t.get('name')}').splitlines()[0][:160]}"
-                         for t in shown]
-                more = len(ranked) - len(shown)
-                reply({"id": mid, "result": "\n".join(lines) + (
-                    f"\n…+{more} more (raise limit or narrow the query)" if more > 0 else "")})
-                continue
-            if deferred == "call":
-                args = msg.get("args") or {}
-                tname = args.get("name")
-                if not isinstance(tname, str) or not tname:
-                    reply({"id": mid, "error": "call needs the tool's name (from search results)"})
-                    continue
-                prefix = f"{sname}__"
-                if tname.startswith(prefix):
-                    tname = tname[len(prefix):]
-                known = {t.get("name") for t in listed_tools(sname)}
-                if not known and not is_listed(sname):
-                    known = {t.get("name") for t in (first_listing(sname) or [])}
-                if tname not in known:
-                    reply({"id": mid, "error": (
-                        f"unknown {sname} tool {tname!r} — run {prefix}search first; "
-                        "the list drifts with the server")})
-                    continue
-                call_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
-            else:
-                tname, call_args = spec["tool"], msg.get("args") or {}
-            srv = servers.get(sname)
-            if not srv:
-                reply({"id": mid, "error": f"server '{sname}' is down"})
-                continue
-            if not srv.ensure():
-                reply({"id": mid,
-                       "error": f"mcp server '{sname}' failed to start"})
-                continue
-            if srv.listing is not None:
-                entry = cache.get(srv.name)
-                if isinstance(entry, dict) and entry.get("tools") != srv.listing:
-                    entry["tools"] = srv.listing
-                    save_cache(cache)
-                if isinstance(entry, dict):
-                    entry["resources"] = srv.has_resources
-                srv.listing = None
-            result = srv.request_retrying(
-                "tools/call",
-                {"name": tname, "arguments": call_args},
-                srv.call_timeout)
-            if result is None:
-                reply({"id": mid,
-                       "error": f"mcp server '{sname}' did not answer"})
-                continue
-            text, is_error = text_of(result)
-            # an isError result keeps its content as the tool output: the
-            # content is the failure the server wanted the model to see
-            reply({"id": mid, "result": text})
-            if is_error:
-                log(f"{sname}__{tname} reported an error")
+            token = CancelToken()
+            with active_lock:
+                active[mid] = token
+            dispatch(spec["server"], msg, token)
         elif kind == "interrupt":
-            # the host abandoned a call: the transport has already sent
-            # notifications/cancelled on its own timeout, so the protocol
-            # sends no reply for an interrupt
-            pass
+            # The host abandoned a call. Flip its token now: a queued worker
+            # leaves the queue, a waiting transport sends notifications/
+            # cancelled and returns, and no reply is sent for this id.
+            cancelled = msg.get("cancelled")
+            with active_lock:
+                token = active.get(cancelled)
+            if token is not None:
+                token.cancel("host interrupt")
         # unknown request types stay silently ignored: the protocol has no
         # reply shape for them
-        # a server that announced tools/list_changed between calls: catch
-        # the cache up while the server is still warm
-        for s in servers.values():
-            fresh = s.poll_changed()
-            if fresh is not None:
-                entry = cache.get(s.name)
-                if isinstance(entry, dict) and entry.get("tools") != fresh:
-                    entry["tools"] = fresh
-                    save_cache(cache)
 
+    # shutdown or EOF: cancel calls, give their workers a bounded chance to
+    # finish, then close every child/session.
+    with active_lock:
+        tokens = list(active.values())
+    for token in tokens:
+        token.cancel("shutdown")
+    with queues_lock:
+        work_queues = list(server_queues.values())
+    for work in work_queues:
+        # Queued calls are already cancelled: drop one to make room for the
+        # stop sentinel rather than leaving a worker waiting forever.
+        while True:
+            try:
+                work.put_nowait(None)
+                break
+            except queue.Full:
+                try:
+                    work.get_nowait()
+                except queue.Empty:
+                    break
+    deadline = time.monotonic() + 2.0
+    with workers_lock:
+        pending = list(workers)
+    for thread in pending:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
     for srv in servers.values():
-        srv.stop()
+        srv.stop(max(0.05, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == HTTP_HELPER_FLAG:
+        _http_child()
+    else:
+        main()
