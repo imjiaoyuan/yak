@@ -865,6 +865,99 @@ def check_codex(binary):
         thread.join()
 
 
+def check_extension_contracts(binary):
+    """Critical plugins must be ready before any model traffic is sent."""
+    with tempfile.TemporaryDirectory(prefix="yak-contract-ci-") as root:
+        user = os.path.join(root, "user")
+        work = os.path.join(root, "work")
+        plugin = os.path.join(user, "extensions", "policy")
+        os.makedirs(plugin)
+        os.makedirs(work)
+        marker = os.path.join(root, "started.log")
+        env = dict(os.environ, YAK_USER_PATH=user, CONTRACT_MARKER=marker)
+        env.pop("YAK_MODEL", None)
+        config = {
+            "providers": {"mock": {
+                "kind": "openai-compat",
+                "base_url": f"http://127.0.0.1:{PORT}/v1",
+                "api_key": "sk-ci", "models": ["m-a"],
+            }},
+            "extensions": {"required": ["policy"]},
+        }
+        script = '''import json, os, sys
+with open(os.environ["CONTRACT_MARKER"], "a", encoding="utf-8") as f:
+    f.write("started\\n")
+for line in sys.stdin:
+    req = json.loads(line)
+    kind = req.get("type")
+    if kind == "shutdown":
+        break
+    result = {"events": ["tool_call"], "gate": True} if kind == "initialize" else {"decision": "allow"}
+    if kind == "initialize" and "CONTRACT_LAZY" in os.environ:
+        result = {"tools": [json.loads(os.environ["CONTRACT_LAZY"])]}
+    if kind == "initialize" and "CONTRACT_PROTOCOL" in os.environ:
+        result["protocol_version"] = json.loads(os.environ["CONTRACT_PROTOCOL"])
+    print(json.dumps({"id": req.get("id"), "result": result}), flush=True)
+'''
+        with open(os.path.join(plugin, "main.py"), "w", encoding="utf-8") as f:
+            f.write(script)
+        sidecar = {"command": [sys.executable, "-u"]}
+
+        def invoke(ok, diagnostic=None):
+            with open(os.path.join(user, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(config, f)
+            with open(os.path.join(plugin, "main.yak.json"), "w", encoding="utf-8") as f:
+                json.dump(sidecar, f)
+            before = len(seen.get("prompts", []))
+            out = run([binary, "--json", "-m", "mock/m-a", "hello"], env,
+                      cwd=work, stdin=subprocess.DEVNULL)
+            assert (out.returncode == 0) == ok, (out.returncode, out.stderr, out.stdout)
+            if not ok:
+                assert len(seen.get("prompts", [])) == before, out.stdout
+                assert diagnostic in out.stderr, out.stderr
+            return out
+
+        config["extensions"]["required"] = ["missing"]
+        invoke(False, "missing")
+        if os.path.exists(marker):
+            os.remove(marker)
+        config["extensions"] = {"required": ["policy"], "disabled": ["policy"]}
+        invoke(False, "policy")
+        assert not os.path.exists(marker), "disabled required plugin must not start"
+        config["extensions"] = {"required": "policy"}
+        invoke(False, "extensions.required")
+        config["extensions"] = {"required": ["policy"]}
+        invoke(True)  # Existing plugins need not add a protocol declaration.
+        os.remove(marker)
+        sidecar["protocol_version"] = 2
+        invoke(False, "protocol")
+        assert not os.path.exists(marker), "incompatible manifest must fail before spawn"
+        sidecar["protocol_version"] = 1
+        env["CONTRACT_PROTOCOL"] = "2"
+        invoke(False, "protocol")
+        assert os.path.exists(marker), "handshake mismatch must be checked after spawn"
+        env["CONTRACT_PROTOCOL"] = "1"
+        invoke(True)
+        env["CONTRACT_PROTOCOL"] = '"1"'
+        invoke(False, "protocol")
+        # A broken optional resident still degrades alone, not the whole session.
+        config["extensions"]["required"] = []
+        invoke(True)
+        # Requiring a lazy resident explicitly opts into startup verification.
+        config["extensions"]["required"] = ["policy"]
+        tool = {"name": "lookup", "description": "Look up a fixture",
+                "parameters": {"type": "object", "properties": {}}}
+        sidecar["lazy"] = {"description": "Fixture catalog", "tools": [tool]}
+        env["CONTRACT_PROTOCOL"] = "1"
+        env["CONTRACT_LAZY"] = json.dumps(tool)
+        os.remove(marker)
+        invoke(True)
+        assert os.path.exists(marker), "required lazy resident must handshake at startup"
+        env["CONTRACT_LAZY"] = "null"
+        invoke(False, "lookup")
+    print("extension contracts passed (required readiness, lazy activation, protocol versions)")
+
+
 def main():
     # absolute: some scenarios run with cwd=work, and a relative binary
     # path would resolve against the child's cwd on posix and vanish
@@ -1478,6 +1571,7 @@ def main():
     assert "from model" in log_now or "from project" in log_now, \
         f"the project extension call never ran: log={log_now[-200:]!r} out={tp.stdout[-300:]!r}"
 
+    check_extension_contracts(binary)
     check_rpc(binary)
     check_codex(binary)
     check_plugin_regressions()

@@ -36,6 +36,11 @@ pub struct ResidentFile {
 pub struct ExtManifest {
     /// informational; `/status` and the banner show it as `stem@version`
     pub version: Option<String>,
+    /// the resident protocol generation this plugin implements. Optional and
+    /// opt-in: absent keeps the pre-negotiation behavior (legacy plugins),
+    /// while a present value must be a supported positive integer. The same
+    /// rule validates an `initialize` reply's `protocol_version`.
+    pub protocol_version: Option<u32>,
     /// glob patterns (`*` wildcard) naming the environment variables the
     /// extension may see; when present, the child gets a small baseline
     /// (PATH, HOME, TMPDIR, LANG, TERM) plus the matches, and nothing else.
@@ -103,6 +108,10 @@ impl ExtManifest {
                     })?
                     .to_string(),
             );
+        }
+        if value.get("protocol_version").is_some() {
+            out.protocol_version = super::proto::declared_protocol_version(&value)
+                .map_err(|e| format!("manifest {}: {e}", path.display()))?;
         }
         if let Some(v) = value.get("env") {
             let list = v.as_array().ok_or_else(|| {

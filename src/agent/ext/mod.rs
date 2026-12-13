@@ -49,8 +49,6 @@ use script::ScriptTool;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-tool-call timeout (config `extensions.tool_timeout` overrides).
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
-/// Event-hook timeout: extensions must be quick at turn boundaries.
-const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// stderr lines kept for diagnostics.
 const TAIL_LINES: usize = 20;
 /// stderr lines held for the live tool log while a call is in flight; a
@@ -228,6 +226,12 @@ pub struct Ext {
     /// from a failed one: dormant (never started) versus failed (started
     /// and failed, or eager and failed)
     activated: AtomicBool,
+    /// marked by [`Extensions::mark_required`] from the user's
+    /// `extensions.required` list alone: the session cannot run tasks or
+    /// tools while this plugin is not ready. The host owns the mark; a
+    /// plugin can never declare itself required (that would let a plugin
+    /// grant itself a startup veto).
+    required: AtomicBool,
     /// the session's model cell, shared with every resident: `model_request`
     /// frames read it when the extension asks the host for a model round
     model: ModelCell,
@@ -324,6 +328,23 @@ impl Ext {
         Ok(())
     }
 
+    /// A required plugin that has already been started is never revived
+    /// implicitly. A fresh initialize could advertise a different catalog, or
+    /// no gate at all, after the session approved the earlier one; `/reload`
+    /// builds a fresh `Ext` and is the operator's deliberate retry. The
+    /// first launch of a dormant lazy plugin is not a revival, which is why
+    /// `activated` (not `required` alone) decides.
+    fn required_restart_hint(&self) -> Option<String> {
+        (self.required.load(Ordering::Relaxed) && self.activated.load(Ordering::Relaxed)).then(
+            || {
+                format!(
+                    "extension '{}' is required and stopped; run /reload to restart it",
+                    self.name
+                )
+            },
+        )
+    }
+
     /// Bring a dead extension back before using it: a crash or an exit no
     /// longer kills the tool until `/reload`. Runs at most one spawn per
     /// request; if the respawn itself fails, `state` carries the reason.
@@ -331,12 +352,23 @@ impl Ext {
         if self.is_alive() {
             return Ok(());
         }
+        // a protocol refusal is terminal for this session: replaying the
+        // handshake could repeat the plugin's initialize side effects, and
+        // `/reload` (which builds a fresh `Ext`) is the deliberate retry
+        if let Err(reason) = &*crate::core::sync::lock(&self.state)
+            && proto::is_terminal_protocol_error(reason)
+        {
+            return Err(format!("extension '{}': {reason}", self.name));
+        }
         if self.path.is_none() {
             return Err(format!("extension '{}' is not running", self.name));
         }
-        self.respawn();
+        self.respawn()?;
         match &*crate::core::sync::lock(&self.state) {
             Ok(_) => Ok(()),
+            Err(reason) if proto::is_terminal_protocol_error(reason) => {
+                Err(format!("extension '{}': {reason}", self.name))
+            }
             Err(reason) => Err(reason.clone()),
         }
     }
@@ -358,15 +390,23 @@ impl Ext {
 
     /// Spawn a fresh child under the respawn lock, re-checking liveness after
     /// acquiring it (another caller may have finished the job while we
-    /// waited). A no-op for a placeholder that never had a path.
-    fn respawn(&self) {
+    /// waited). A no-op for a placeholder that never had a path. Every
+    /// implicit revival goes through here — tool calls, events, commands,
+    /// the post-crash retry — so the required-plugin refusal covers them all
+    /// instead of being repeated at each call site. Only a fresh `Ext` from
+    /// startup or `/reload` may launch a required plugin again.
+    fn respawn(&self) -> Result<(), String> {
+        if let Some(reason) = self.required_restart_hint() {
+            return Err(reason);
+        }
         let Some(path) = self.path.clone() else {
-            return;
+            return Ok(());
         };
         let _serialize = crate::core::sync::lock(&self.respawn);
         if !self.is_alive() {
             self.spawn_and_handshake(&path);
         }
+        Ok(())
     }
 
     /// The child can die between `ensure_alive`'s liveness check and the
@@ -391,7 +431,9 @@ impl Ext {
         self.ensure_alive()?;
         match self.request_live(msg, timeout, log.as_deref_mut()) {
             Err(e) if self.should_retry(&e) => {
-                self.respawn();
+                // the crash landed between `ensure_alive` and the write; the
+                // same refusal applies instead of a silent revival
+                self.respawn()?;
                 match &*crate::core::sync::lock(&self.state) {
                     Ok(_) => self.request_live(msg, timeout, log),
                     Err(reason) => Err(reason.clone()),
@@ -550,8 +592,7 @@ impl Ext {
             Ok(state) => state.tool_timeout,
             Err(_) => TOOL_TIMEOUT,
         };
-        let mut frame =
-            json!({"id": next_id(), "type": "call_tool", "v": 1, "name": name, "args": args});
+        let mut frame = json!({"id": next_id(), "type": "call_tool", "v": proto::FRAME_VERSION, "name": name, "args": args});
         if let Some(call_id) = call_id {
             // the model's own tool_call_id, so a stateful extension can key
             // per-call state (calls in the read-only batch run concurrently)
@@ -600,7 +641,7 @@ impl Ext {
         let mut frame = json!({
             "id": next_id(),
             "type": "run_command",
-            "v": 1,
+            "v": proto::FRAME_VERSION,
             "name": name,
             "args": args
         });
@@ -621,19 +662,22 @@ impl Ext {
     /// `session_before_tree`); every observational event goes through
     /// [`Ext::emit`] instead.
     pub fn fire(&self, name: &str, params: &Value) -> Result<Option<Value>, String> {
+        let Some(spec) = events::spec(name) else {
+            return Err(format!("unknown extension event '{name}'"));
+        };
+        debug_assert!(spec.waits, "observational event '{name}' must use emit");
         let subscribed = crate::core::sync::lock(&self.state)
             .as_ref()
             .is_ok_and(|s| s.events.iter().any(|e| e == name));
         if !subscribed {
             return Ok(None);
         }
-        let mut frame =
-            json!({"id": next_id(), "type": "event", "v": 1, "name": name, "params": params});
+        let mut frame = json!({"id": next_id(), "type": "event", "v": proto::FRAME_VERSION, "name": name, "params": params});
         frame["context"] = self.context_value();
-        let result = self.request(&frame, EVENT_TIMEOUT, None)?;
-        if name == "before_request" && result.get("result").is_none() {
+        let result = self.request(&frame, spec.timeout, None)?;
+        if spec.failure == events::Failure::FailClosed && result.get("result").is_none() {
             return Err(format!(
-                "extension '{}' before_request replied without a result",
+                "extension '{}' {name} replied without a result",
                 self.name
             ));
         }
@@ -648,6 +692,10 @@ impl Ext {
     /// sends anyway finds no waiter and lands in the reader loop's drop path,
     /// exactly like a reply that arrives after its timeout.
     pub fn emit(&self, name: &str, params: &Value) -> Result<(), String> {
+        let Some(spec) = events::spec(name) else {
+            return Err(format!("unknown extension event '{name}'"));
+        };
+        debug_assert!(!spec.waits, "reply-bearing event '{name}' must use fire");
         let subscribed = crate::core::sync::lock(&self.state)
             .as_ref()
             .is_ok_and(|s| s.events.iter().any(|e| e == name));
@@ -657,7 +705,7 @@ impl Ext {
         let mut frame = json!({
             "id": next_id(),
             "type": "event",
-            "v": 1,
+            "v": proto::FRAME_VERSION,
             "name": name,
             "params": params
         });
@@ -1217,12 +1265,18 @@ impl Extensions {
     /// live progress and child processes survive the reload — while new
     /// and changed files are spawned fresh and removed ones are dropped
     /// (their `Conn` sends the shutdown frame on the way out). Script
-    /// tools are stateless per-call spawns, so they swap wholesale. Only
-    /// the discovery error path leaves the host untouched.
+    /// tools are stateless per-call spawns, so they swap wholesale. The
+    /// discovery error path leaves the host untouched; every other path
+    /// commits the rebuilt host and then re-resolves `extensions.required`
+    /// — a required plugin that came back failed, dead or missing, or a
+    /// config list that cannot be read, leaves the host gated (a failed
+    /// `/reload` is not a return to the old state).
     pub fn reload(&mut self, cwd: &Path) -> Result<(), String> {
         let found = discover(cwd)?;
         self.reload_found(found);
-        Ok(())
+        // the declared hard dependencies are re-resolved after the rebuild:
+        // an edited list or a changed plugin must leave the host gated
+        self.set_required()
     }
 
     /// The reload itself over an already-discovered set: the seam the
@@ -1233,13 +1287,42 @@ impl Extensions {
         let mut fresh: Vec<&ResidentFile> = Vec::new();
         for entry in &found.resident {
             let fp = file_fingerprint_with(&entry.path, entry.sidecar.as_deref());
-            match self
+            let reusable = self
                 .exts
                 .iter()
                 .find(|e| e.path.as_deref() == Some(entry.path.as_path()) && e.fingerprint == fp)
-            {
-                Some(existing) => kept.push(Arc::clone(existing)),
-                None => fresh.push(entry),
+                .is_some_and(|existing| {
+                    // a required plugin is never carried over failed or
+                    // dead: its gate, events and tools must come from a
+                    // fresh handshake on this reload, never from a state
+                    // that no longer describes a running process
+                    if existing.required.load(Ordering::Relaxed)
+                        && (crate::core::sync::lock(&existing.state).is_err()
+                            || !existing.is_alive())
+                    {
+                        return false;
+                    }
+                    // a protocol refusal is terminal per instance, not per
+                    // plugin: `/reload` is the deliberate retry, so the
+                    // unchanged file is handshaked again instead of keeping
+                    // the refused instance. Other optional failures keep
+                    // the old reuse rule (a crash costs one call).
+                    !matches!(
+                        &*crate::core::sync::lock(&existing.state),
+                        Err(reason) if proto::is_terminal_protocol_error(reason)
+                    )
+                });
+            if reusable {
+                let existing = self
+                    .exts
+                    .iter()
+                    .find(|e| {
+                        e.path.as_deref() == Some(entry.path.as_path()) && e.fingerprint == fp
+                    })
+                    .expect("reusable means a match exists");
+                kept.push(Arc::clone(existing));
+            } else {
+                fresh.push(entry);
             }
         }
         // the handshakes run concurrently, like startup's; fresh residents
@@ -1268,6 +1351,147 @@ impl Extensions {
         kept.extend(spawned);
         self.exts = kept;
         self.script_tools = found.script_tools;
+    }
+
+    /// Re-prove the session's declared hard dependencies at a boundary.
+    /// `Err` names every plugin that cannot serve, with the same wording at
+    /// startup, after `/reload` and inside a refused tool call.
+    ///
+    /// "Ready" means the plugin is alive, not merely that it completed one
+    /// handshake in the past. A required plugin is never revived here: a
+    /// fresh initialize could advertise a different catalog, or no gate at
+    /// all, after the session already approved it. A dead required plugin is
+    /// refused and `/reload` (which re-handshakes it, see [`Self::reload`])
+    /// is the explicit retry. A lazy one starts here only while dormant —
+    /// the first, catalog-checked activation — and is otherwise held to the
+    /// same liveness rule.
+    pub fn ensure_required(&self) -> Result<(), String> {
+        let mut problems: Vec<String> = Vec::new();
+        for ext in &self.exts {
+            if !ext.required.load(Ordering::Relaxed) {
+                continue;
+            }
+            if ext.lazy.is_some()
+                && ext.is_dormant()
+                && let Err(reason) = ext.ensure_lazy_started()
+            {
+                problems.push(required_not_ready(&ext.name, &reason));
+                continue;
+            }
+            // the handshake's state is the source of truth. A placeholder
+            // carries its whole refusal sentence; a real plugin's reason is
+            // its own error, so the rule names it.
+            if let Err(reason) = &*crate::core::sync::lock(&ext.state) {
+                problems.push(if ext.path.is_none() {
+                    reason.clone()
+                } else {
+                    required_not_ready(&ext.name, reason)
+                });
+                continue;
+            }
+            if !ext.is_alive() {
+                problems.push(required_not_ready(
+                    &ext.name,
+                    "it stopped after starting; run /reload to restart it",
+                ));
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// Resolve `extensions.required` through the core config loader and
+    /// apply it to this host. Called at session startup and after every
+    /// `/reload`, so the task boundary and the tool gate never re-read the
+    /// user config and a fixture host stays independent of it.
+    pub fn set_required(&mut self) -> Result<(), String> {
+        let root = crate::core::config::read_root_or_die();
+        let disabled = crate::core::config::disabled_extensions();
+        self.apply_required_root(&root, &disabled)
+    }
+
+    /// The config snapshot half of [`Self::set_required`] (the seam a test
+    /// uses). A list this host cannot read is itself a refusal: a fault
+    /// placeholder is installed next to whatever was already marked, so a
+    /// malformed `extensions.required` after a successful `/reload` closes
+    /// the gate rather than leaving every rebuilt plugin unmarked.
+    pub(crate) fn apply_required_root(
+        &mut self,
+        root: &Value,
+        disabled: &[String],
+    ) -> Result<(), String> {
+        // only our own pathless placeholder goes; a real plugin can carry
+        // any name on disk, so identity here is "never connected", not the
+        // reserved display name
+        self.exts
+            .retain(|ext| ext.path.is_some() || ext.name != REQUIRED_CONFIG_FAULT);
+        match required_from_root(root) {
+            Ok(required) => self.mark_required(&required, disabled),
+            Err(reason) => {
+                let fault = failed(
+                    REQUIRED_CONFIG_FAULT,
+                    reason.clone(),
+                    Arc::clone(&self.context),
+                );
+                fault.required.store(true, Ordering::Relaxed);
+                self.exts.push(fault);
+                Err(reason)
+            }
+        }
+    }
+
+    /// The `extensions.required` rule over an explicit list (the config read
+    /// stays in [`Self::set_required`], the seam a test uses). Each name must
+    /// be a discovered resident whose handshake succeeded or a discovered
+    /// script tool; a missing or disabled one lands in the host as a failed
+    /// placeholder, so the refusal survives a `/reload` that removed the
+    /// plugin and the listings show what is wrong. Names no longer required
+    /// lose their mark, which re-opens the gate for them.
+    pub(crate) fn mark_required(
+        &mut self,
+        required: &[String],
+        disabled: &[String],
+    ) -> Result<(), String> {
+        // a name that is no longer required must not keep gating: drop the
+        // placeholders a previous check installed and clear every mark. A
+        // placeholder from a panicked connect (pathless, unmarked) stays.
+        self.exts
+            .retain(|ext| ext.path.is_some() || !ext.required.load(Ordering::Relaxed));
+        for ext in &self.exts {
+            ext.required.store(false, Ordering::Relaxed);
+        }
+        for name in required {
+            let disabled = disabled.iter().any(|d| d == name);
+            if !disabled {
+                if let Some(ext) = self.exts.iter().find(|ext| &ext.name == name) {
+                    ext.required.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                if self
+                    .script_tools
+                    .iter()
+                    .any(|spec| &spec.name == name || &spec.owner == name)
+                {
+                    continue;
+                }
+            }
+            let reason = if disabled {
+                format!(
+                    "required plugin '{name}' is not ready: it is disabled by config \"extensions.disabled\""
+                )
+            } else {
+                format!(
+                    "required plugin '{name}' is not ready: it is not installed (listed in config \"extensions.required\")"
+                )
+            };
+            let placeholder = failed(name, reason, Arc::clone(&self.context));
+            placeholder.required.store(true, Ordering::Relaxed);
+            self.exts.push(placeholder);
+        }
+        self.ensure_required()
     }
 
     /// Append one `ExtTool` per tool of every ready extension, plus one
@@ -1522,6 +1746,11 @@ impl Extensions {
     /// along even when the call asks. No subscriber at all runs the call —
     /// the pass-everything default.
     pub fn gate_tool_call(&self, params: &Value) -> Result<GateVerdict, String> {
+        // the session's declared hard dependencies come before any tool: a
+        // `/reload` that broke or removed one must not be worked around by
+        // calling tools of the plugins that still run. This is a deny in the
+        // gate's own fail-closed shape, not a new kind of verdict.
+        self.ensure_required()?;
         // gates are independent layers (the `approval` mode gate and the
         // `blacklist` pattern gate): they are consulted in order and the
         // verdicts merge — any deny wins, else any ask prompts, else the
@@ -1755,7 +1984,8 @@ fn unique_tool_name(
 /// finishes into a reply nobody is waiting for.
 fn interrupt_frame(cancelled: u64) -> String {
     let mut frame =
-        json!({"id": next_id(), "type": "interrupt", "v": 1, "cancelled": cancelled}).to_string();
+        json!({"id": next_id(), "type": "interrupt", "v": proto::FRAME_VERSION, "cancelled": cancelled})
+        .to_string();
     frame.push('\n');
     frame
 }
@@ -1768,6 +1998,56 @@ fn parse_tool_timeout(result: &Value) -> Option<Duration> {
     const MAX: u64 = 3600;
     let secs = result.get("tool_timeout")?.as_u64().filter(|s| *s > 0)?;
     Some(Duration::from_secs(secs.min(MAX)))
+}
+
+/// The display name of the placeholder a malformed `extensions.required`
+/// installs. A plugin name on disk could spell it too, so the placeholder is
+/// told apart by having no process path, never by this name alone; it is
+/// dropped with the next readable config.
+const REQUIRED_CONFIG_FAULT: &str = "<extensions.required>";
+
+/// The one wording for a hard dependency that cannot run; the plugin name
+/// leads, so startup, `/reload` and a refused tool call read as one rule.
+fn required_not_ready(name: &str, reason: &str) -> String {
+    format!("required plugin '{name}' is not ready: {reason}")
+}
+
+/// Names from config `extensions.required`: the user's declaration of the
+/// plugins the session must not start or keep working without. Strict on
+/// purpose — an entry this reader silently dropped would turn a mandatory
+/// plugin back into an optional one, so a wrong shape (a non-object table, a
+/// non-list value, a non-string or blank entry) is an error, never filtered.
+fn required_from_root(root: &Value) -> Result<Vec<String>, String> {
+    let Some(extensions) = root.get("extensions") else {
+        return Ok(Vec::new());
+    };
+    if extensions.is_null() {
+        return Ok(Vec::new());
+    }
+    let table = extensions
+        .as_object()
+        .ok_or("config \"extensions\" must be an object")?;
+    let Some(required) = table.get("required") else {
+        return Ok(Vec::new());
+    };
+    let list = required
+        .as_array()
+        .ok_or("config \"extensions.required\" must be a list of plugin names")?;
+    let mut names: Vec<String> = Vec::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
+        let name = entry.as_str().ok_or_else(|| {
+            format!("config \"extensions.required[{index}]\" must be a plugin name string")
+        })?;
+        if name.trim().is_empty() {
+            return Err(format!(
+                "config \"extensions.required[{index}]\" is an empty plugin name"
+            ));
+        }
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
@@ -1789,6 +2069,7 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         model: empty_model_cell(),
         lazy: None,
         activated: AtomicBool::new(false),
+        required: AtomicBool::new(false),
     })
 }
 
@@ -1820,6 +2101,7 @@ fn build_ext(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell
         context,
         lazy,
         activated: AtomicBool::new(false),
+        required: AtomicBool::new(false),
     })
 }
 
@@ -1843,7 +2125,7 @@ impl Ext {
                 &json!({
                     "id": next_id(),
                     "type": "initialize",
-                    "v": 1,
+                    "v": proto::FRAME_VERSION,
                     "params": {
                         "version": env!("CARGO_PKG_VERSION"),
                         "cwd": std::env::current_dir()
@@ -1859,6 +2141,11 @@ impl Ext {
             let result = result
                 .get("result")
                 .ok_or_else(|| "initialize reply carries no result".to_string())?;
+            // the handshake is the second place a plugin declares its
+            // protocol generation (the sidecar is the first); an explicit
+            // unsupported one is refused here for eager, lazy-first-start
+            // and crash-respawn alike
+            proto::validate_initialize_protocol(result)?;
             let tools = parse_tools(result);
             let commands = result
                 .get("commands")
@@ -2148,6 +2435,7 @@ impl ExtTool {
     }
 }
 
+mod events;
 mod lazy;
 mod manifest;
 mod proto;
@@ -2158,5 +2446,11 @@ use manifest::{Discovered, LazyDecl, apply_env_filter, explicit_launch, file_fin
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
 pub use roots::discover_dirs;
 
+#[cfg(test)]
+mod event_tests;
+#[cfg(test)]
+mod protocol_tests;
+#[cfg(test)]
+mod required_tests;
 #[cfg(test)]
 pub(crate) mod tests;

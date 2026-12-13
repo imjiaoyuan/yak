@@ -833,6 +833,17 @@ impl Session {
         callbacks: RunCallbacks<'_>,
         on_session: &mut dyn FnMut(Option<&str>),
     ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
+        // the declared hard dependencies are re-proven at every task
+        // boundary: a `/reload` that broke or removed one, or a required
+        // plugin that died since, stops the task instead of letting the
+        // round run without the surface the user called mandatory. The
+        // marks come from startup and `/reload`, so nothing is re-read here.
+        if let Err(reason) = self.extensions.ensure_required() {
+            return Err(TaskFailure {
+                message: reason,
+                text: String::new(),
+            });
+        }
         let Some(model) = self.model.as_ref() else {
             return Err(TaskFailure {
                 message:
