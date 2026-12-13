@@ -1,18 +1,19 @@
-"""Lazy provider registry behind the plugin's external search and call tools.
+"""Static capability index behind the plugin's external search and call tools.
 
-Provider modules are imported only when a provider is first used. Their tool
-functions remain the single source of truth: JSON Schema for search results and
-argument validation for calls are both derived from the annotated signatures.
+Search reads the generated ``capabilities.json`` artifact and imports no
+provider modules or pydantic. A call validates the requested provider and tool
+against that index, then imports only the selected provider module and builds
+only the selected tool's argument model from its signature.
 """
 from __future__ import annotations
 
-import inspect
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from importlib import import_module
+from pathlib import Path
 from typing import Any
 
+import capabilities
 from catalog import PROVIDERS
 
 DEFAULT_LIMIT = 8
@@ -21,64 +22,6 @@ MAX_OFFSET = 1_000_000
 MAX_QUERY = 2_000
 MAX_RESULT_BYTES = 48_000
 MAX_RESULT_LINES = 1900
-
-
-_ARGUMENTS_BASE: type | None = None
-
-
-def _arguments_base() -> type:
-    """The shared argument base, built on first use so startup skips pydantic."""
-    global _ARGUMENTS_BASE
-    if _ARGUMENTS_BASE is None:
-        from pydantic import BaseModel, ConfigDict
-
-        class _Arguments(BaseModel):
-            """Base for generated argument models: unknown keys fail before dispatch."""
-
-            model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
-
-        _ARGUMENTS_BASE = _Arguments
-    return _ARGUMENTS_BASE
-
-
-@dataclass(frozen=True)
-class _Tool:
-    provider: str
-    position: int
-    name: str
-    description: str
-    parameters: dict[str, Any]
-    mutating: bool
-    function: Callable[..., Any]
-    model: type[BaseModel]
-    resources: tuple[dict[str, Any], ...]
-
-
-@dataclass(frozen=True)
-class _Provider:
-    name: str
-    tools: tuple[_Tool, ...]
-    resources: tuple[dict[str, Any], ...]
-
-
-def _argument_model(tool: Callable[..., Any]) -> type[BaseModel]:
-    """Build the argument object model from the tool's full annotated signature."""
-    from pydantic import create_model
-
-    try:
-        signature = inspect.signature(tool, eval_str=True)
-    except (NameError, TypeError) as exc:
-        raise TypeError(f"cannot resolve the signature of {tool!r}") from exc
-    fields: dict[str, Any] = {}
-    for parameter in signature.parameters.values():
-        if parameter.name.startswith("_"):
-            raise TypeError(f"{tool!r} parameter {parameter.name!r} may not start with '_'")
-        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
-            raise TypeError(f"{tool!r} parameter {parameter.name!r} is variadic")
-        annotation = Any if parameter.annotation is parameter.empty else parameter.annotation
-        default = ... if parameter.default is parameter.empty else parameter.default
-        fields[parameter.name] = (annotation, default)
-    return create_model(f"{tool.__name__}Arguments", __base__=_arguments_base(), **fields)
 
 
 def _limit(value: Any) -> int:
@@ -97,13 +40,14 @@ def _offset(value: Any) -> int:
     return value
 
 
-def _score(tool: _Tool, terms: tuple[str, ...]) -> int:
+def _score(provider: str, tool: dict[str, Any],
+           resources: list[dict[str, Any]], terms: tuple[str, ...]) -> int:
     """Rank one tool by name first, then by its description and resource docs."""
     if not terms:
         return 0
-    name = tool.name.casefold()
-    docs = [tool.provider.casefold(), tool.description.casefold()]
-    for resource in tool.resources:
+    name = tool["name"].casefold()
+    docs = [provider.casefold(), tool["description"].casefold()]
+    for resource in resources:
         content = resource["content"]
         docs.append(resource["uri"].casefold())
         docs.append(content.casefold() if isinstance(content, str)
@@ -123,9 +67,10 @@ def _score(tool: _Tool, terms: tuple[str, ...]) -> int:
 
 
 class Registry:
-    """Enabled providers, their tools, schemas, resources and call dispatch."""
+    """Enabled providers, indexed capabilities, resources and call dispatch."""
 
-    def __init__(self, config: dict | None = None) -> None:
+    def __init__(self, config: dict | None = None,
+                 index_path: Path | str | None = None) -> None:
         config = {} if config is None else config
         if not isinstance(config, dict):
             raise ValueError("config must be a JSON object")
@@ -144,49 +89,24 @@ class Registry:
                 raise ValueError(f"duplicate provider {name!r}")
             selected.append(name)
         self.providers: tuple[str, ...] = tuple(selected)
-        self._loaded: dict[str, _Provider] = {}
+        self._index_path = capabilities.INDEX_PATH if index_path is None else Path(index_path)
+        self._index: dict[str, dict[str, Any]] | None = None
+        self._loaded_functions: dict[str, dict[str, Callable[..., Any]]] = {}
+        self._models: dict[tuple[str, str], type] = {}
 
-    def _provider(self, name: str) -> _Provider:
-        loaded = self._loaded.get(name)
-        if loaded is None:
-            loaded = self._read(name)
-            self._loaded[name] = loaded
-        return loaded
+    def _capabilities(self) -> dict[str, dict[str, Any]]:
+        """Load the generated artifact on first search or call, never at initialize."""
+        if self._index is None:
+            payload = capabilities.load(self._index_path)
+            self._index = {provider["name"]: provider for provider in payload["providers"]}
+        return self._index
 
-    def _read(self, name: str) -> _Provider:
-        module = import_module(f"providers.{name}")
-        resources: list[dict[str, Any]] = []
-        for entry in getattr(module, "RESOURCES", ()):
-            try:
-                uri, reader = entry
-            except (TypeError, ValueError) as exc:
-                raise TypeError(f"{name} RESOURCES entries must be (uri, function) pairs") from exc
-            if not isinstance(uri, str) or not callable(reader):
-                raise TypeError(f"{name} RESOURCES entries must be (uri, function) pairs")
-            content = reader()
-            if not isinstance(content, (str, dict)):
-                raise TypeError(f"{name} resource {uri!r} must return str or dict")
-            resources.append({"uri": uri, "content": content})
-        provider_resources = tuple(resources)
-        declared = frozenset(getattr(module, "MUTATING", ()))
-        tools: list[_Tool] = []
-        for position, function in enumerate(getattr(module, "TOOLS", ())):
-            tool_name = getattr(function, "__name__", None)
-            if not callable(function) or not isinstance(tool_name, str):
-                raise TypeError(f"{name} TOOLS entries must be named callables")
-            model = _argument_model(function)
-            tools.append(_Tool(
-                provider=name,
-                position=position,
-                name=tool_name,
-                description=inspect.getdoc(function) or "",
-                parameters=model.model_json_schema(),
-                mutating=tool_name in declared,
-                function=function,
-                model=model,
-                resources=provider_resources,
-            ))
-        return _Provider(name=name, tools=tuple(tools), resources=provider_resources)
+    def _entry(self, name: str) -> dict[str, Any]:
+        entry = self._capabilities().get(name)
+        if entry is None:
+            raise ValueError(f"capability index {self._index_path} has no provider {name!r}; "
+                             "regenerate it with build_index.py")
+        return entry
 
     def _selected(self, provider: str | None) -> tuple[str, ...]:
         if provider is None:
@@ -218,7 +138,7 @@ class Registry:
 
     def _search(self, query: str, provider: str | None,
                 limit: int, offset: int) -> dict[str, Any]:
-        """Rank matches and attach complete schemas and provider constraints."""
+        """Rank indexed matches and attach complete schemas and provider constraints."""
         if not isinstance(query, str):
             raise ValueError("query must be a string")
         if len(query) > MAX_QUERY:
@@ -227,31 +147,33 @@ class Registry:
         offset = _offset(offset)
         selected = self._selected(provider)
         terms = tuple(query.casefold().split())
-        matches: list[tuple[int, int, int, _Tool]] = []
+        matches: list[tuple[int, int, int, dict[str, Any], dict[str, Any]]] = []
         for name in selected:
-            for tool in self._provider(name).tools:
-                score = _score(tool, terms)
+            entry = self._entry(name)
+            resources = entry["resources"]
+            for position, tool in enumerate(entry["tools"]):
+                score = _score(name, tool, resources, terms)
                 if terms and score == 0:
                     continue
-                matches.append((score, PROVIDERS.index(name), tool.position, tool))
+                matches.append((score, PROVIDERS.index(name), position, tool, entry))
         matches.sort(key=lambda row: (-row[0], row[1], row[2]))
         page = matches[offset:offset + limit]
         results = [{
-            "provider": tool.provider,
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.parameters,
-            "mutating": tool.mutating,
-            "resource_uris": [resource["uri"] for resource in tool.resources],
-        } for _, _, _, tool in page]
+            "provider": entry["name"],
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["parameters"],
+            "mutating": tool["mutating"],
+            "resource_uris": tool["resource_uris"],
+        } for _, _, _, tool, entry in page]
         # Document only providers represented on this page. An explicit filter
         # always returns its docs, including when the page or query is empty.
         if provider is None:
-            documented = list(dict.fromkeys(tool.provider for _, _, _, tool in page))
+            documented = list(dict.fromkeys(entry["name"] for _, _, _, _, entry in page))
         else:
             documented = list(selected)
         resources = [{"provider": name, "uri": resource["uri"], "content": resource["content"]}
-                     for name in documented for resource in self._provider(name).resources]
+                     for name in documented for resource in self._entry(name)["resources"]]
         return {
             "query": query,
             "offset": offset,
@@ -262,17 +184,40 @@ class Registry:
         }
 
     async def call(self, provider: str, tool: str, arguments: dict[str, Any]) -> Any:
-        """Validate arguments against the tool signature, then await the provider function."""
+        """Validate against the selected signature, then await the provider function."""
         if not isinstance(provider, str):
             raise ValueError("provider must be a provider name")
         selected = self._selected(provider)
         if not isinstance(tool, str):
             raise ValueError("tool must be a tool name")
-        entry = next((candidate for candidate in self._provider(selected[0]).tools
-                      if candidate.name == tool), None)
-        if entry is None:
-            raise ValueError(f"unknown tool {tool!r} for provider {provider!r}")
         if not isinstance(arguments, Mapping):
             raise ValueError("arguments must be a JSON object")
-        values = entry.model.model_validate(dict(arguments))
-        return await entry.function(**values.model_dump())
+        entry = self._entry(selected[0])
+        if tool not in {candidate["name"] for candidate in entry["tools"]}:
+            raise ValueError(f"unknown tool {tool!r} for provider {provider!r}")
+        function = self._functions(selected[0]).get(tool)
+        if function is None:
+            raise ValueError(f"provider {provider!r} does not implement {tool!r}; "
+                             "regenerate the capability index with build_index.py")
+        key = (selected[0], tool)
+        model = self._models.get(key)
+        if model is None:
+            model = capabilities.argument_model(function)
+            self._models[key] = model
+        values = model.model_validate(dict(arguments))
+        return await function(**values.model_dump())
+
+    def _functions(self, name: str) -> dict[str, Callable[..., Any]]:
+        """Import one selected provider module and index its callables by tool name."""
+        functions = self._loaded_functions.get(name)
+        if functions is not None:
+            return functions
+        module = import_module(f"providers.{name}")
+        functions = {}
+        for function in getattr(module, "TOOLS", ()):
+            tool_name = getattr(function, "__name__", None)
+            if not callable(function) or not isinstance(tool_name, str):
+                raise TypeError(f"{name} TOOLS entries must be named callables")
+            functions[tool_name] = function
+        self._loaded_functions[name] = functions
+        return functions

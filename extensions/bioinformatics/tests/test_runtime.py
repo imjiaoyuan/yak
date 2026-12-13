@@ -103,8 +103,26 @@ def write_provider(root: Path, source: str) -> Path:
     return root
 
 
+def write_index(root: Path, tools: tuple[str, ...]) -> Path:
+    """A minimal pdb index for overlay providers, matching their empty signatures."""
+    schema = {"type": "object", "properties": {}, "required": [],
+              "additionalProperties": False}
+    index = {"format": 1, "providers": [{
+        "name": "pdb",
+        "tools": [{"name": name, "description": "", "parameters": schema,
+                   "mutating": False, "resource_uris": []} for name in tools],
+        "resources": [],
+    }]}
+    path = root / "capabilities.json"
+    path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def harness(config: dict | None = None, *, timeout: float | None = None, overlay: Path | None = None,
-            block_mcp: bool = False, main: bool = False) -> str:
+            block_mcp: bool = False, main: bool = False,
+            index_path: Path | None = None) -> str:
+    if main and index_path is not None:
+        raise ValueError("runtime.main loads the plugin's default capability index")
     config = {} if config is None else config
     lines = [
         "import asyncio",
@@ -130,8 +148,14 @@ def harness(config: dict | None = None, *, timeout: float | None = None, overlay
         lines += [
             f"config = {config!r}",
             "timeout = runtime.CALL_TIMEOUT" if timeout is None else f"timeout = {timeout!r}",
-            "asyncio.run(runtime.Resident(registry.Registry(config), timeout=timeout).run())",
         ]
+        if index_path is None:
+            lines.append("asyncio.run(runtime.Resident(registry.Registry(config), "
+                         "timeout=timeout).run())")
+        else:
+            lines.append("asyncio.run(runtime.Resident("
+                         f"registry.Registry(config, index_path={str(index_path)!r}), "
+                         "timeout=timeout).run())")
     return "\n".join(lines) + "\n"
 
 
@@ -560,12 +584,13 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RuntimeProcessTests(unittest.TestCase):
-    def test_main_initialize_is_lazy_and_fake_provider_calls_work(self):
+    def test_initialize_is_lazy_and_search_uses_the_capability_index(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             overlay = write_provider(root / "overlay", FAKE_PROVIDER)
+            index = write_index(root, ("pdb_download_url", "big_tool"))
             imported = root / "imported"
-            with running_plugin(harness(main=True, overlay=overlay),
+            with running_plugin(harness(overlay=overlay, index_path=index),
                                 {"BIOINFO_IMPORTED": str(imported)}) as plugin:
                 plugin.send({"id": 1, "type": "initialize", "v": 1, "params": {}})
                 reply = plugin.reply()
@@ -580,7 +605,8 @@ class RuntimeProcessTests(unittest.TestCase):
                 search = json.loads(plugin.reply()["result"])
                 self.assertIn("pdb_download_url",
                               [row["name"] for row in search["results"]])
-                self.assertTrue(imported.exists(), "search did not import the provider")
+                self.assertFalse(imported.exists(),
+                                 "search imported the provider instead of using the index")
 
                 plugin.send({"id": 3, "type": "call_tool", "v": 1,
                              "name": "bioinformatics_call",
@@ -590,6 +616,7 @@ class RuntimeProcessTests(unittest.TestCase):
                 self.assertEqual(result["pdb_id"], "4HHB")
                 self.assertEqual(result["url"],
                                  "https://files.rcsb.org/download/4hhb.cif")
+                self.assertTrue(imported.exists(), "the call did not import the provider")
 
                 plugin.send({"id": 4, "type": "call_tool", "v": 1,
                              "name": "bioinformatics_call",
@@ -671,8 +698,10 @@ class RuntimeProcessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             overlay = write_provider(root / "overlay", SLOW_PROVIDER)
+            index = write_index(root, ("slow_tool", "fast_tool"))
             started = root / "started"
-            with running_plugin(harness({"providers": ["pdb"]}, timeout=0.2, overlay=overlay),
+            with running_plugin(harness({"providers": ["pdb"]}, timeout=0.2,
+                                        overlay=overlay, index_path=index),
                                 {"BIOINFO_STARTED": str(started)}) as plugin:
                 plugin.send({"id": 1, "type": "initialize", "v": 1, "params": {}})
                 plugin.reply()
@@ -694,8 +723,10 @@ class RuntimeProcessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             overlay = write_provider(root / "overlay", SLOW_PROVIDER)
+            index = write_index(root, ("slow_tool", "fast_tool"))
             started = root / "started"
-            with running_plugin(harness({"providers": ["pdb"]}, timeout=60, overlay=overlay),
+            with running_plugin(harness({"providers": ["pdb"]}, timeout=60,
+                                        overlay=overlay, index_path=index),
                                 {"BIOINFO_STARTED": str(started)}) as plugin:
                 plugin.send({"id": 1, "type": "initialize", "v": 1, "params": {}})
                 plugin.reply()

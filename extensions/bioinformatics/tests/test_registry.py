@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from unittest import mock
 
 from pydantic import Field, ValidationError
 
+import capabilities
 import registry
 from registry import PROVIDERS, Registry
 
@@ -132,6 +135,11 @@ class ProviderModules:
         for name in self._saved:
             del sys.modules[name]
         self.install(*fake_modules())
+        self._scratch = tempfile.TemporaryDirectory()
+        self.index_path = Path(self._scratch.name) / "capabilities.json"
+        self.index_path.write_text(capabilities.dumps(capabilities.build(SLICE)),
+                                   encoding="utf-8")
+        RESOURCE_CALLS.clear()  # Later searches must serve docs from the artifact.
 
     def install(self, *modules: types.ModuleType) -> None:
         package = types.ModuleType("providers")
@@ -141,6 +149,7 @@ class ProviderModules:
             sys.modules[module.__name__] = module
 
     def tearDown(self) -> None:
+        self._scratch.cleanup()
         for name in [name for name in sys.modules
                      if name == "providers" or name.startswith("providers.")]:
             del sys.modules[name]
@@ -149,7 +158,7 @@ class ProviderModules:
 
     def build_registry(self) -> Registry:
         """Fake modules exist only for these three providers, so select them explicitly."""
-        return Registry({"providers": list(SLICE)})
+        return Registry({"providers": list(SLICE)}, index_path=self.index_path)
 
 
 def row(result: dict, provider: str, name: str) -> dict:
@@ -264,10 +273,10 @@ class SearchTests(ProviderModules, unittest.TestCase):
         for candidate in result["results"]:
             self.assertEqual(candidate["resource_uris"], ["pdb://search-scopes"])
 
-    def test_resource_functions_run_once_per_registry(self):
+    def test_resource_readers_run_only_when_the_index_is_generated(self):
         self.registry.search()
         self.registry.search("pdb")
-        self.assertEqual(sorted(RESOURCE_CALLS), ["ncbi", "pdb", "uniprot"])
+        self.assertEqual(RESOURCE_CALLS, [])
 
     def test_provider_filter_limits_tools_and_resources(self):
         result = self.registry.search(provider="pdb", limit=registry.MAX_LIMIT)
@@ -277,7 +286,7 @@ class SearchTests(ProviderModules, unittest.TestCase):
     def test_unknown_and_disabled_provider_filters_are_rejected(self):
         with self.assertRaises(ValueError):
             self.registry.search(provider="ensembl_unknown")
-        disabled = Registry({"providers": ["pdb"]})
+        disabled = Registry({"providers": ["pdb"]}, index_path=self.index_path)
         with self.assertRaises(ValueError):
             disabled.search(provider="uniprot")
         self.assertEqual({candidate["provider"] for candidate in disabled.search()["results"]},
@@ -347,22 +356,27 @@ class SearchTests(ProviderModules, unittest.TestCase):
         self.assertEqual({(entry["provider"], entry["name"]) for entry in rows},
                          {("pdb", "shared_lookup"), ("uniprot", "shared_lookup")})
 
-    def test_provider_modules_load_on_first_use_only(self):
-        with mock.patch.object(registry, "import_module", wraps=registry.import_module) as load:
+    def test_search_never_imports_provider_modules(self):
+        with mock.patch.object(registry, "import_module",
+                               side_effect=AssertionError("search imported a provider")):
             instance = self.build_registry()
-            load.assert_not_called()
             instance.search()
-            self.assertEqual(load.call_count, len(SLICE))
             instance.search("pdb")
-            self.assertEqual(load.call_count, len(SLICE))
 
-    def test_unsupported_resource_return_type_fails_loudly(self):
+    def test_missing_provider_entry_fails_loudly(self):
+        path = self.index_path.with_name("pdb-only.json")
+        path.write_text(capabilities.dumps(capabilities.build(["pdb"])), encoding="utf-8")
+        instance = Registry({"providers": ["pdb", "uniprot"]}, index_path=path)
+        with self.assertRaisesRegex(ValueError, "regenerate"):
+            instance.search()
+
+    def test_unsupported_resource_return_type_fails_index_generation(self):
         pdb = types.ModuleType("providers.pdb")
         pdb.TOOLS = (pdb_search,)
         pdb.RESOURCES = (("pdb://bad", bad_resource),)
         self.install(pdb)
         with self.assertRaises(TypeError):
-            Registry({"providers": ["pdb"]}).search()
+            capabilities.build(["pdb"])
 
 
 class CallTests(ProviderModules, unittest.IsolatedAsyncioTestCase):
@@ -412,12 +426,24 @@ class CallTests(ProviderModules, unittest.IsolatedAsyncioTestCase):
                 await self.registry.call("pdb", "pdb_search", arguments)
         self.assertEqual(CALLS, [])
 
+    async def test_a_call_imports_only_the_selected_provider(self):
+        with mock.patch.object(registry, "import_module",
+                               wraps=registry.import_module) as load:
+            await self.registry.call("pdb", "pdb_search", {"query": "x"})
+            self.assertEqual([call.args[0] for call in load.call_args_list],
+                             ["providers.pdb"])
+            await self.registry.call("pdb", "pdb_entry", {"pdb_id": "4HHB"})
+            self.assertEqual(load.call_count, 1)
+            await self.registry.call("uniprot", "uniprot_search", {"query": "heat"})
+            self.assertEqual([call.args[0] for call in load.call_args_list],
+                             ["providers.pdb", "providers.uniprot"])
+
     async def test_unknown_and_disabled_providers_are_rejected(self):
         with self.assertRaises(ValueError):
             await self.registry.call("ensembl_unknown", "pdb_search", {"query": "x"})
         with self.assertRaises(ValueError):
             await self.registry.call(None, "pdb_search", {"query": "x"})
-        disabled = Registry({"providers": ["pdb"]})
+        disabled = Registry({"providers": ["pdb"]}, index_path=self.index_path)
         with self.assertRaises(ValueError):
             await disabled.call("uniprot", "uniprot_entry", {"accession": "P69905"})
         self.assertEqual(CALLS, [])

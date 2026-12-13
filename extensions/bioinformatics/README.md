@@ -2,9 +2,9 @@
 
 A native yak resident extension for structured bioinformatics queries. It calls provider APIs directly: no MCP SDK, MCP server, console scripts or installation of `bioinformatics-mcp` is required.
 
-All **74 providers and 357 capabilities** from the original project are available, with 59 provider constraint documents. The registry exposes these through two model-facing tools rather than mounting hundreds of schemas in every request.
+All **74 providers and 357 capabilities** from the original project are available, with 59 provider constraint documents. Search reads a generated `capabilities.json` index, so it never imports provider modules or builds their argument schemas; a call imports only the selected provider module. The two model-facing tools expose all capabilities without mounting hundreds of schemas in every request.
 
-Coverage includes sequence/genome annotation; proteins and structures; pathways, interactions and enrichment; expression and single cell; disease, clinical and drug resources; archives, literature and terminology; model organisms; metagenomics; and software/package metadata. `catalog.py` holds the complete provider list, grouped into nine categories.
+Coverage includes sequence/genome annotation; proteins and structures; pathways, interactions and enrichment; expression and single cell; disease, clinical and drug resources; archives, literature and terminology; model organisms; metagenomics; and software/package metadata. `catalog.py` holds the complete provider list, grouped into nine categories. `capabilities.py` loads and validates the index; `build_index.py` regenerates it from provider signatures and constraint readers.
 
 ## Install
 
@@ -94,7 +94,7 @@ Search is read-tier; the generic call is exec-tier because it also exposes exter
 
 ## Limits and troubleshooting
 
-- Initialization reads local configuration and advertises two tools; providers and schemas load on demand, without upstream calls. A cross-provider search builds local metadata for enabled providers but does not load their remote datasets.
+- Initialization reads local configuration and advertises two tools. Search reads the generated `capabilities.json` index without importing provider modules, pydantic or remote datasets, so it performs no network requests and does not build provider schemas. A call imports only the selected provider module and builds only that tool's argument model. A missing, corrupt or stale index fails explicitly; regenerate it with `python build_index.py` (or check it with `python build_index.py --check`) after changing a provider signature, description, mutation flag or constraint document.
 - Calls have a 240-second local deadline; the extension requests a 300-second host budget so it can return a timeout error rather than be killed first. Shared requests, connection pooling, host pacing and a bounded in-memory cache use one event loop. Nothing is persisted by the query layer.
 - Search automatically returns smaller complete pages within 48,000 UTF-8 bytes and the line budget. Other results exceeding those budgets return `result_too_large`, not partial JSON. Narrow the query, lower `limit`, use search pagination, or request a smaller record. There is no automatic file export or dataset download. Some providers fetch substantial ontology/catalog snapshots into memory on first use (notably MONDO and Expression Atlas); enabling them does not fetch those snapshots, but querying them can increase memory use.
 - A missing `.venv` or dependency is reported on stderr and in yak's extension status. Install the requirements using the local environment's Python.
