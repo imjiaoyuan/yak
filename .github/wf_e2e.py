@@ -113,15 +113,18 @@ def main():
     user, work = os.path.join(tmp, "user"), os.path.join(tmp, "work")
     os.makedirs(os.path.join(user, "extensions"))
     os.makedirs(work)
-    exe = os.path.join(user, "extensions", "workflow")
+    # a directory extension: graphs/ and runs/ live beside main.py
+    plugin = os.path.join(user, "extensions", "workflow")
+    graphs = os.path.join(plugin, "graphs")
+    os.makedirs(graphs)
+    exe = os.path.join(plugin, "main.py")
     with open(exe, "w", encoding="utf-8") as f:
         f.write(open(EXT, encoding="utf-8").read())
     os.chmod(exe, 0o755)
-    os.makedirs(os.path.join(user, "workflows"))
     for name in os.listdir(GRAPHS):
         if name.endswith(".json"):
             with open(os.path.join(GRAPHS, name)) as src, \
-                 open(os.path.join(user, "workflows", name), "w") as dst:
+                 open(os.path.join(graphs, name), "w") as dst:
                 dst.write(src.read())
     with open(os.path.join(user, "config.json"), "w") as f:
         json.dump({
@@ -176,8 +179,8 @@ def main():
         check(b"status: completed" in screen, "inspect reports the finished run", screen)
 
         # the event log is jsonl with the frozen model snapshot
-        path = os.path.join(user, "workflows", run_id + ".jsonl")
-        check(os.path.exists(path), "the run file exists at <user>/workflows/<id>.jsonl")
+        path = os.path.join(user, "extensions", "workflow", "runs", run_id + ".jsonl")
+        check(os.path.exists(path), "the run file exists at <user>/extensions/workflow/runs/<id>.jsonl")
         events = [json.loads(l) for l in open(path)]
         check(events[0]["type"] == "graph_start" and events[0]["models"]["review"]["model"] == "mock/smart",
               "graph_start froze the model snapshot", open(path).read()[:300])
