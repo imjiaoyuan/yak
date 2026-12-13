@@ -1077,26 +1077,31 @@ def team_register(session_thread, name, entry):
     path = os.path.join(user_dir(), "teams", team_key(session_thread) + ".members.json")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        data.setdefault("lead", session_thread or ("cwd:" + os.getcwd()))
-        data.setdefault("members", {})[name] = entry
-        with open(os.path.join(os.path.dirname(path), team_key(session_thread) + ".json.lock"), "a+") as lf:
-            _board_lock(lf)
-            try:
-                tmp = "%s.%d.tmp" % (path, os.getpid())
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # The lock covers the read too: a registrar that read the members and
+        # only then took the lock would overwrite an entry written in between.
+        # `_TEAM_LOCK` serializes threads in this process (they share one temp
+        # name); the file lock serializes processes.
+        with _TEAM_LOCK:
+            with open(os.path.join(os.path.dirname(path), team_key(session_thread) + ".json.lock"), "a+") as lf:
+                _board_lock(lf)
                 try:
-                    os.write(fd, json.dumps(data, indent=1).encode("utf-8"))
-                    os.fsync(fd)
+                    try:
+                        with open(path, encoding="utf-8") as f:
+                            data = json.load(f)
+                    except (OSError, json.JSONDecodeError):
+                        data = {}
+                    data.setdefault("lead", session_thread or ("cwd:" + os.getcwd()))
+                    data.setdefault("members", {})[name] = entry
+                    tmp = "%s.%d.tmp" % (path, os.getpid())
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd, json.dumps(data, indent=1).encode("utf-8"))
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp, path)
                 finally:
-                    os.close(fd)
-                os.replace(tmp, path)
-            finally:
-                _board_unlock(lf)
+                    _board_unlock(lf)
     except OSError as e:
         note("[subagent] warning: could not write the members registry: %s" % e)
 
