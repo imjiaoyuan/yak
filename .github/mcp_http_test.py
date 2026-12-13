@@ -440,6 +440,7 @@ class McpHttpTests(unittest.TestCase):
         (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
         bridge = Bridge(self.root, self.env)
         self.addCleanup(bridge.kill)
+        self.addCleanup(bridge.close)
         try:
             init = bridge.request({"type": "initialize", "id": 1, "v": 1})
         except TimeoutError:

@@ -139,11 +139,9 @@ def fake_server(caps, pages, reads):
 class McpResourceTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix="yak-mcp-res-")
+        self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
         shutil.copyfile(BRIDGE, self.root / "mcp_bridge.py")
-
-    def tearDown(self):
-        self.scratch.cleanup()
 
     def bridge(self, server):
         path = self.root / "fake_mcp.py"
