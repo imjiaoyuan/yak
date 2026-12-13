@@ -436,18 +436,8 @@ class CatalogTests(unittest.TestCase):
 class InventoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        instance = Registry()
-        missing: list[str] = []
-        for provider in PROVIDERS:
-            try:
-                instance.search(provider=provider, offset=MAX_OFFSET)
-            except ModuleNotFoundError:
-                missing.append(provider)
-        if missing:
-            raise AssertionError(
-                "provider modules are not migrated yet: " + ", ".join(missing))
-        cls.registry = instance
-        cls.total, cls.rows = all_pages(instance)
+        cls.registry = Registry()
+        cls.total, cls.rows = all_pages(cls.registry)
 
     def test_inventory_has_every_expected_tool_in_order(self):
         self.assertEqual(self.total, 357)
@@ -544,7 +534,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_runtime_and_providers_do_not_depend_on_an_mcp_sdk(self):
         paths = [PLUGIN_ROOT / name for name in
-                 ("main.py", "runtime.py", "registry.py", "catalog.py")]
+                 ("main.py", "runtime.py", "registry.py", "catalog.py",
+                  "capabilities.py", "build_index.py")]
         for directory in ("providers", "common"):
             paths.extend(sorted((PLUGIN_ROOT / directory).glob("*.py")))
         for path in paths:
