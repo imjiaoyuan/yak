@@ -154,6 +154,7 @@ if [ -x "$INSTALL_DIR/yak" ]; then
     fi
     if [ "$OLDVER" != "unknown" ] && [ "$OLDVER" != "$NEWVER" ]; then
         say "==> updating $OLDVER -> $NEWVER"
+        UPDATED=1
     fi
 fi
 
@@ -178,3 +179,20 @@ case ":$PATH:" in
 esac
 
 "$INSTALL_DIR/yak" --version
+
+# A version jump may carry breaking changes: hand the user a paste-ready
+# prompt for yak to audit the installation. A fresh install prints nothing.
+if [ "${UPDATED:-0}" = "1" ]; then
+    say ""
+    say "Paste this into yak to check your installation:"
+    say "----------------------------------------------------------------"
+    say "yak was just updated; some built-in features are plugins now."
+    say "Check, do not change anything yet: list the plugins in"
+    say "~/.yak/extensions and .yak/extensions; tell me which of these are"
+    say "missing: blacklist (command ask-list gate), approval (approval"
+    say "mode gate), compact (the /compact command). If ~/.yak/blacklist"
+    say "still exists, note that the blacklist plugin migrates it on its"
+    say "first run. Report any other leftovers (plugin dirs that fail to"
+    say "load, stale caches). Then stop and wait for my go-ahead."
+    say "----------------------------------------------------------------"
+fi
