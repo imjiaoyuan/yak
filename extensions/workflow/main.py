@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """workflow — resumable graph orchestration as a resident extension.
 
-Copy to `~/.yak/extensions/workflow` (chmod +x) and `/reload`. A workflow is
-a JSON graph of nodes (agent / tool / router / parallel / human / subgraph)
-connected by edges; each agent node names its own model, thinking level and
-tool subset, and runs as a real `yak --json` child — so model resolution,
-approvals, retries, usage and the blacklist stay the core's, never a
-re-implementation. The graph shape, state mapping, routing and persistence
-live here:
+Copy to `~/.yak/extensions/workflow/main.py` (a directory extension, chmod +x)
+and `/reload`. A workflow is a JSON graph of nodes (agent / tool / router /
+parallel / human / subgraph) connected by edges; each agent node names its
+own model, thinking level and tool subset, and runs as a real `yak --json`
+child — so model resolution, approvals, retries, usage and the blacklist
+stay the core's, never a re-implementation. The graph shape, state mapping,
+routing and persistence live here:
 
-    ~/.yak/workflows/<run_id>.jsonl     one append-only event per line
+    ~/.yak/extensions/workflow/graphs/<name>.json       graph definitions
+    ~/.yak/extensions/workflow/runs/<run_id>.jsonl     one append-only event per line
+
+Graphs are project-local under `.yak/extensions/workflow/graphs`, walking up
+from cwd, and user-global under the home above. The pre-plugin-owned
+`~/.yak/workflows/` (graphs and run logs) is still read in place with a
+warning; nothing there is copied, moved or deleted automatically, and a run
+resumed from it keeps appending to its own file so its history stays whole.
 
 State is declarative: the graph declares its fields and types, a node reads
 them through `$.path` inputs, writes only fields it declared in `writes`,
@@ -39,8 +46,8 @@ mid-flight resumes as `interrupted` and only an explicit `retry` or `skip`
 clears it — an indeterminate node is never silently re-run.
 
 The persistence layout, the event vocabulary and the routing grammar are
-frozen by `extensions/workflow/README.md`: graphs, event logs and resume
-semantics keep working across reloads and replacement of this file.
+frozen by the workflow README beside this extension: graphs, event logs and
+resume semantics keep working across reloads and replacement of this file.
 """
 
 import json
@@ -146,6 +153,18 @@ def note(line):
             pass
 
 
+# Legacy homes stay readable but are never migrated silently: every one is
+# named once per process, so a resuming run or a listing cannot spam.
+_LEGACY_WARNED = set()
+
+
+def warn_legacy(key, message):
+    if key in _LEGACY_WARNED:
+        return
+    _LEGACY_WARNED.add(key)
+    note("warning: " + message)
+
+
 # paths and identity
 
 
@@ -153,34 +172,72 @@ def user_dir():
     return os.environ.get("YAK_USER_PATH") or os.path.join(os.path.expanduser("~"), ".yak")
 
 
+def workflow_home():
+    return os.path.join(user_dir(), "extensions", "workflow")
+
+
+def graphs_dir():
+    return os.path.join(workflow_home(), "graphs")
+
+
+def runs_dir():
+    return os.path.join(workflow_home(), "runs")
+
+
+def legacy_graphs_dir():
+    return os.path.join(user_dir(), "workflows")
+
+
+def legacy_runs_dir():
+    return os.path.join(user_dir(), "workflows")
+
+
 def graph_homes():
-    """Project `.yak/workflows` walking up from cwd (nearest last), then the
-    user-global home: same layering as agents and extensions, so a project
-    shadows a user graph by name."""
+    """Graph homes in load order: each tier contributes its legacy
+    `.yak/workflows` and its plugin-owned `.yak/extensions/workflow/graphs`,
+    walking up from cwd, then the user home. Within a tier the plugin-owned
+    home wins; the legacy home is still read, with a warning, so an
+    unmigrated checkout keeps finding its graphs."""
     homes = []
     path = os.path.abspath(os.getcwd())
-    homes.append(os.path.join(path, ".yak", "workflows"))
     while True:
+        homes.append((os.path.join(path, ".yak", "workflows"), True))
+        homes.append((os.path.join(path, ".yak", "extensions", "workflow", "graphs"), False))
         parent = os.path.dirname(path)
         if parent == path:
             break
         path = parent
-        homes.append(os.path.join(path, ".yak", "workflows"))
-    homes.append(os.path.join(user_dir(), "workflows"))
+    homes.append((legacy_graphs_dir(), True))
+    homes.append((graphs_dir(), False))
     return homes
 
 
-def runs_dir():
-    return os.path.join(user_dir(), "workflows")
-
-
 def run_path(run_id):
-    return os.path.join(runs_dir(), run_id + ".jsonl")
+    """New runs land in the plugin-owned runs home. A run that exists only in
+    the legacy home resolves to that file, in place, so resuming it appends
+    to its own history instead of forking it."""
+    path = os.path.join(runs_dir(), run_id + ".jsonl")
+    legacy = os.path.join(legacy_runs_dir(), run_id + ".jsonl")
+    if not os.path.exists(path) and os.path.exists(legacy):
+        return legacy
+    return path
+
+
+def ensure_runs_home():
+    """The plugin-owned home is the extension's own directory. A leftover
+    single-file install at that path would collide, so name the move."""
+    home = workflow_home()
+    if os.path.isfile(home):
+        raise WorkflowError(
+            "workflow is installed as a single file at %s; move it to %s so "
+            "graphs/ and runs/ can live beside it" % (home, os.path.join(home, "main.py"))
+        )
+    os.makedirs(runs_dir(), exist_ok=True)
 
 
 def new_ulid():
     """Run ids share the thread store's ULID shape (Crockford 32,
-    time-ordered): a workflows/ listing reads like a threads/ listing."""
+    time-ordered): a runs/ listing reads like a threads/ listing."""
     ms = int(time.time() * 1000)
     rand = int.from_bytes(os.urandom(10), "big")
     alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
@@ -268,7 +325,7 @@ def _unescape(text):
 
 class _ExprParser:
     """or > and > not > comparison > (expr) / literal / $.path. The grammar
-    is frozen by extensions/workflow/README.md."""
+    is frozen by the workflow README beside this extension."""
 
     def __init__(self, toks, state):
         self.toks = toks
@@ -370,10 +427,12 @@ def eval_route(src, state):
 
 def load_graphs():
     """Every discoverable graph keyed by name. A malformed file surfaces with
-    its path; same-name graphs collapse outermost-in, so the nearest project
-    dir wins."""
+    its path; same-name graphs collapse in home order, so a later home wins.
+    Legacy `workflows/` homes are read but named in a warning; nothing is
+    copied or moved."""
     graphs = {}
-    for home in graph_homes():
+    legacy_used = []
+    for home, legacy in graph_homes():
         if not os.path.isdir(home):
             continue
         for entry in sorted(os.listdir(home)):
@@ -389,6 +448,14 @@ def load_graphs():
             if not isinstance(name, str) or not name:
                 raise WorkflowError("%s: the graph needs a string name" % path)
             graphs[name] = graph
+            if legacy and home not in legacy_used:
+                legacy_used.append(home)
+    for home in legacy_used:
+        warn_legacy(
+            ("graphs", home),
+            "workflow graphs are read from the legacy %s; move them to the "
+            "plugin-owned extensions/workflow/graphs beside it" % home,
+        )
     return graphs
 
 
@@ -611,8 +678,10 @@ def append_event(run_id, event):
     event = dict(event)
     event.setdefault("v", EVENT_FORMAT_VERSION)
     event.setdefault("ts", now_iso())
-    os.makedirs(runs_dir(), exist_ok=True)
-    with open(run_path(run_id), "a", encoding="utf-8") as f:
+    path = run_path(run_id)
+    if os.path.dirname(path) == runs_dir():
+        ensure_runs_home()
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -644,11 +713,18 @@ class Replay:
         self._graphs = None
 
     def load(self):
+        path = run_path(self.run_id)
         try:
-            with open(run_path(self.run_id), encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 lines = f.read().splitlines()
         except FileNotFoundError:
             raise WorkflowError("run %s not found" % self.run_id)
+        if os.path.dirname(path) == legacy_runs_dir():
+            warn_legacy(
+                ("runs", legacy_runs_dir()),
+                "workflow runs are read from the legacy %s; move them to %s "
+                "(nothing is moved automatically)" % (legacy_runs_dir(), runs_dir()),
+            )
         events = []
         for i, line in enumerate(lines):
             if not line.strip():
@@ -1372,7 +1448,7 @@ def cancel_run(run_id):
 
 def graph_report(graphs):
     if not graphs:
-        return "no workflow graphs (drop .json files into .yak/workflows/ or %s)" % os.path.join(user_dir(), "workflows")
+        return "no workflow graphs (drop .json files into .yak/extensions/workflow/graphs/ or %s)" % graphs_dir()
     rows = ["graphs:"]
     for name in sorted(graphs):
         g = graphs[name]
@@ -1405,17 +1481,22 @@ def run_report(run_id):
 
 
 def list_runs():
-    d = runs_dir()
-    if not os.path.isdir(d):
-        return []
-    out = []
-    for entry in sorted(os.listdir(d)):
-        if not entry.endswith(".jsonl"):
+    """Runs from the plugin-owned home plus, with a warning, the legacy one;
+    an id present in both resolves to the plugin-owned file."""
+    out, seen = [], set()
+    for directory in (runs_dir(), legacy_runs_dir()):
+        if not os.path.isdir(directory):
             continue
-        try:
-            out.append(Replay(entry[:-6]).load())
-        except WorkflowError:
-            continue  # a broken foreign file never hides the runnable runs
+        for entry in sorted(os.listdir(directory)):
+            if not entry.endswith(".jsonl") or entry[:-6] in seen:
+                continue
+            try:
+                run = Replay(entry[:-6]).load()
+            except WorkflowError:
+                continue  # a broken foreign file never hides the runnable runs
+            seen.add(run.run_id)
+            out.append(run)
+    out.sort(key=lambda run: run.run_id)
     return out
 
 

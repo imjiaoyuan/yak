@@ -1,9 +1,22 @@
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / "extensions/workflow/main.py"
+PROBE_GRAPH = {
+    "name": "probe",
+    "version": 1,
+    "entry": "approve",
+    "state": {},
+    "nodes": {"approve": {"kind": "human", "prompt": "ok"}},
+}
 
 
 class ExtensionLayoutTests(unittest.TestCase):
@@ -75,6 +88,78 @@ class ExtensionLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             with patch.dict(os.environ, {"YAK_USER_PATH": scratch}):
                 self.assertEqual(Path(module["pins_path"]()), Path(scratch) / "extensions/model_pin/pins.json")
+
+    def test_workflow_uses_plugin_owned_graph_and_run_homes(self):
+        module = runpy.run_path(str(WORKFLOW))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            user, work = root / "user", root / "work"
+            work.mkdir()
+            with patch.dict(os.environ, {"YAK_USER_PATH": str(user)}), \
+                    patch.object(os, "getcwd", return_value=str(work)):
+                self.assertEqual(Path(module["graphs_dir"]()), user / "extensions/workflow/graphs")
+                self.assertEqual(Path(module["runs_dir"]()), user / "extensions/workflow/runs")
+                self.assertEqual(Path(module["run_path"]("01sample")),
+                                 user / "extensions/workflow/runs/01sample.jsonl")
+                homes = [Path(home) for home, _ in module["graph_homes"]()]
+                self.assertIn(work / ".yak/extensions/workflow/graphs", homes)
+                self.assertIn(user / "extensions/workflow/graphs", homes)
+
+                # a leftover single-file install collides with the plugin home
+                # and is refused loudly instead of half-creating the layout
+                (user / "extensions").mkdir(parents=True)
+                (user / "extensions/workflow").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+                with self.assertRaises(module["WorkflowError"]):
+                    module["ensure_runs_home"]()
+                (user / "extensions/workflow").unlink()
+
+                project_graphs = work / ".yak/extensions/workflow/graphs"
+                project_graphs.mkdir(parents=True)
+                (project_graphs / "probe.json").write_text(json.dumps(PROBE_GRAPH), encoding="utf-8")
+                self.assertIn("probe", module["load_graphs"]())
+
+                started = module["start_run"](PROBE_GRAPH, {}, graphs={"probe": PROBE_GRAPH})
+                self.assertTrue((user / "extensions/workflow/runs" / (started["run_id"] + ".jsonl")).is_file())
+
+    def test_workflow_reads_legacy_homes_in_place(self):
+        module = runpy.run_path(str(WORKFLOW))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            user = root / "user"
+            legacy = user / "workflows"
+            legacy.mkdir(parents=True)
+            (legacy / "probe.json").write_text(json.dumps(PROBE_GRAPH), encoding="utf-8")
+            run_id = "01legacyprobe"
+            log = legacy / (run_id + ".jsonl")
+            log.write_text("".join(json.dumps(event) + "\n" for event in (
+                {"type": "graph_start", "v": 1, "seq": 1, "graph": "probe", "graph_version": 1,
+                 "entry": "approve", "models": {}, "input": {}},
+                {"type": "node_start", "v": 1, "seq": 2, "node": "approve"},
+                {"type": "human_interrupt", "v": 1, "seq": 3, "node": "approve", "prompt": "ok"},
+                {"type": "graph_wait", "v": 1, "seq": 4, "node": "approve", "reason": "human"},
+            )), encoding="utf-8")
+            with patch.dict(os.environ, {"YAK_USER_PATH": str(user)}), \
+                    patch.object(os, "getcwd", return_value=str(root)):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertIn("probe", module["load_graphs"]())
+                    # a same-name plugin-owned graph wins over the legacy file
+                    plugin_graphs = user / "extensions/workflow/graphs"
+                    plugin_graphs.mkdir(parents=True)
+                    (plugin_graphs / "probe.json").write_text(
+                        json.dumps(dict(PROBE_GRAPH, version=2)), encoding="utf-8")
+                    self.assertEqual(module["load_graphs"]()["probe"]["version"], 2)
+                    self.assertEqual(Path(module["run_path"]("01legacyprobe")), log)
+                    outcome = module["resume_run"](run_id, answer="ok")
+                    runs = module["list_runs"]()
+                self.assertEqual(outcome["status"], "completed")
+                self.assertTrue(log.is_file())  # legacy history stays in place
+                self.assertFalse((user / "extensions/workflow/runs" / (run_id + ".jsonl")).exists())
+                self.assertIn(run_id, [run.run_id for run in runs])
+                warnings = stderr.getvalue()
+                self.assertIn("legacy", warnings)
+                self.assertIn(str(legacy), warnings)
+                self.assertIn(str(user / "extensions/workflow/runs"), warnings)
 
 
 if __name__ == "__main__":
