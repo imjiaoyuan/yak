@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Contributor rules and navigation for `yak`, a single-binary, plugin-based LLM harness in Rust: one synchronous agent loop, four built-in tools, an interactive REPL, append-only thread files and out-of-process extensions. Optional surfaces ship in `examples/extensions/`; the core knows their protocol, not their implementation.
+Contributor rules and navigation for `yak`, a single-binary, plugin-based LLM harness in Rust: one synchronous agent loop, four built-in tools, an interactive REPL, append-only thread files and out-of-process extensions. Optional surfaces ship in `extensions/`; the core knows their protocol, not their implementation.
 
 ## Read on demand
 
@@ -16,7 +16,7 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | storage formats, permissions, config, history, attachments | [storage internals](docs/architecture.md#storage-ownership) |
 | plugin wire protocol, manifests, plugin-owned files | [extensions](docs/extensions.md) |
 | request-time extension context and its failure semantics | [request context](docs/extensions.md#request-context) |
-| independent-window coordination, file claims and messages | [collab](examples/extensions/collab/README.md) |
+| independent-window coordination, file claims and messages | [collab](extensions/collab/README.md) |
 | testing, local mocks, CI, release and installer maintenance | [development](docs/development.md) |
 | flags and verbatim help output | [README](README.md) |
 | user-facing behavior and environment variables | [usage](docs/usage.md) |
@@ -44,7 +44,7 @@ YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
 
 ## Hard constraints
 
-- **Core mechanisms, plugin surfaces.** Keep optional features in `examples/extensions/`, not in the core registry or loop. Core owns shared execution, persistence and protocol mechanisms; installed plugin code/data are not rewritten by a binary update. Follow [plugin installation and migration](docs/extensions.md#plugin-owned-files) and ask before installing each migrated feature or changing installed user plugins.
+- **Core mechanisms, plugin surfaces.** Keep optional features in `extensions/`, not in the core registry or loop. Core owns shared execution, persistence and protocol mechanisms; installed plugin code/data are not rewritten by a binary update. Follow [plugin installation and migration](docs/extensions.md#plugin-owned-files) and ask before installing each migrated feature or changing installed user plugins.
 - **Minimal dependencies.** Use only the existing dependency families: `ureq` (sync HTTP/TLS), `serde`/`serde_json` (`preserve_order` is required for JSON output parity), and `unicode-width` (terminal cell widths). Extend the handwritten helpers below instead of adding crates. A genuinely justified dependency needs its correctness/efficiency rationale recorded here and in the commit; handwritten reference-compatible behavior is intentional, not tech debt.
 - **Sync throughout.** No async runtime or `block_on`. Blocking work uses a worker thread polled through `platform::interrupt`, following `core/http.rs`, never a second executor. Take every mutex through `core::sync::lock` so a poisoned guard cannot cascade failures.
 - **Escapes belong in `theme.rs`.** Never hand-write color or cursor escape sequences elsewhere, including color-off paths; a literal `\x1b[` outside that module is a bug.
@@ -102,7 +102,7 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | `extensions/model_pin/pins.json` | directory pins, written by the extension and read by core |
 | `tmp/` | pasted images, editor buffers, spilled output, Rust script cache |
 
-Project-local configuration, memory, the ask-list and extensions live under `.yak/`; content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `subagent.py`/`team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
+Project-local configuration, memory, the ask-list and extensions live under `.yak/`; content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `extensions/subagent/main.py`/`extensions/team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
 
 ## Workflow
 

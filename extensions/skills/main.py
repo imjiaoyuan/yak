@@ -69,8 +69,8 @@ from pathlib import Path
 
 def _extension_root():
     """The directory that contains the shared `_learning` package. The source
-    example is a single file directly under examples/extensions; an installed
-    plugin is <extensions>/skills/main.py."""
+    plugin lives at extensions/skills/main.py; an installed plugin is
+    <extensions>/skills/main.py."""
     here = Path(__file__).resolve()
     return here.parent.parent if here.name == "main.py" else here.parent
 
@@ -83,7 +83,7 @@ try:
 except ImportError as exc:  # a missing shared package is a loud install error
     raise ImportError(
         "skills needs the shared _learning.storage package under %s "
-        "(install examples/extensions/_learning beside the plugin)" % _EXTENSION_ROOT
+        "(install extensions/_learning beside the plugin)" % _EXTENSION_ROOT
     ) from exc
 
 

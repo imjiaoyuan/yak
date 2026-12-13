@@ -39,7 +39,7 @@ mid-flight resumes as `interrupted` and only an explicit `retry` or `skip`
 clears it — an indeterminate node is never silently re-run.
 
 The persistence layout, the event vocabulary and the routing grammar are
-frozen by `examples/workflows/README.md`: graphs, event logs and resume
+frozen by `extensions/workflow/README.md`: graphs, event logs and resume
 semantics keep working across reloads and replacement of this file.
 """
 
@@ -268,7 +268,7 @@ def _unescape(text):
 
 class _ExprParser:
     """or > and > not > comparison > (expr) / literal / $.path. The grammar
-    is frozen by examples/workflows/README.md."""
+    is frozen by extensions/workflow/README.md."""
 
     def __init__(self, toks, state):
         self.toks = toks

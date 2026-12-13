@@ -15,8 +15,8 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS_PATH = ROOT / "examples" / "extensions" / "skills"
-MEMORY_PATH = ROOT / "examples" / "extensions" / "memory"
+SKILLS_PATH = ROOT / "extensions" / "skills" / "main.py"
+MEMORY_PATH = ROOT / "extensions" / "memory"
 
 SKILLS = runpy.run_path(str(SKILLS_PATH))
 STORAGE = SKILLS["storage"]
@@ -364,7 +364,7 @@ class SkillManageTests(TempProject):
                 sys.executable,
                 "-c",
                 "import sys, time\n"
-                "sys.path.insert(0, %r)\n" % str(ROOT / "examples" / "extensions")
+                "sys.path.insert(0, %r)\n" % str(ROOT / "extensions")
                 + "from _learning import storage\n"
                 # writes and the curator lock the skill directory, so a
                 # foreign holder of that directory is what blocks a write

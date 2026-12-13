@@ -282,7 +282,7 @@ def model_default_lane(binary, env):
                 original_pins = f.read()
             if enabled:
                 extensions = os.path.join(user, "extensions")
-                source = os.path.join(os.path.dirname(__file__), "..", "examples", "extensions", "model_pin")
+                source = os.path.join(os.path.dirname(__file__), "..", "extensions", "model_pin")
                 target = os.path.join(extensions, "model_pin", "main.py")
                 shutil.copyfile(source, target)
             child_env = dict(env, YAK_USER_PATH=user)
@@ -442,10 +442,10 @@ def main():
     # way /trust would
     with open(os.path.join(user, "trusted-projects.json"), "w") as f:
         json.dump({work: "ci"}, f)
-    shutil.copyfile(os.path.join(here, "examples", "extensions", "skills"),
-                    os.path.join(proj_ext, "skills"))
-    os.chmod(os.path.join(proj_ext, "skills"), 0o755)
-    shutil.copytree(os.path.join(here, "examples", "extensions", "_learning"),
+    os.makedirs(os.path.join(proj_ext, "skills"), exist_ok=True)
+    shutil.copyfile(os.path.join(here, "extensions", "skills", "main.py"),
+                    os.path.join(proj_ext, "skills", "main.py"))
+    shutil.copytree(os.path.join(here, "extensions", "_learning"),
                     os.path.join(proj_ext, "_learning"))
     skill_dir = os.path.join(work, ".yak", "skills", "probe")
     os.makedirs(os.path.join(skill_dir, "references"))
@@ -459,11 +459,11 @@ def main():
     user_ext = os.path.join(user, "extensions")
     os.makedirs(user_ext, exist_ok=True)
     for extension in ("status", "export"):
-        shutil.copyfile(os.path.join(here, "examples", "extensions", extension),
+        shutil.copyfile(os.path.join(here, "extensions", extension),
                         os.path.join(user_ext, extension))
         os.chmod(os.path.join(user_ext, extension), 0o755)
     os.makedirs(os.path.join(user_ext, "commands"))
-    shutil.copyfile(os.path.join(here, "examples", "extensions", "commands"),
+    shutil.copyfile(os.path.join(here, "extensions", "commands", "main.py"),
                     os.path.join(user_ext, "commands", "main.py"))
     cmds = os.path.join(user_ext, "commands", "templates")
     os.makedirs(cmds)
@@ -700,7 +700,7 @@ def main():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ckpt = os.path.join(user, "extensions", "workspace_checkpoint.py")
     os.makedirs(os.path.join(user, "extensions"), exist_ok=True)
-    with open(os.path.join(here, "examples", "extensions",
+    with open(os.path.join(here, "extensions",
                            "workspace_checkpoint.py")) as fsrc, open(ckpt, "w") as fdst:
         fdst.write(fsrc.read())
     os.chmod(ckpt, 0o755)

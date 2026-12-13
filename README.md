@@ -85,13 +85,13 @@ The plugin wire protocol has its own full reference: [`docs/extensions.md`](docs
 
 ## Extension examples
 
-Runnable examples of all kinds ship in this repo — copy what you need; nothing mounts unless you install it:
+Plugins and their bundled content live together under `extensions/` — copy only what you need; nothing mounts unless you install it.
 
-- [`examples/extensions/`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, a [native bioinformatics plugin](examples/extensions/bioinformatics/README.md), subagents and more
-- [`examples/workflows/`](https://github.com/imjiaoyuan/yak/tree/main/examples/workflows): JSON graphs for the `workflow.py` orchestration extension — see its README
-- [`examples/skills/`](https://github.com/imjiaoyuan/yak/tree/main/examples/skills): `release-checklist` and `commit-hygiene` — plain SKILL.md folders the skills extension mounts
-- [`examples/agents/`](https://github.com/imjiaoyuan/yak/tree/main/examples/agents): subagent definitions
-- [`examples/commands/`](https://github.com/imjiaoyuan/yak/tree/main/examples/commands): `init`, a prompt template that refreshes a repository's `AGENTS.md` from its current tree
+- [`extensions/`](https://github.com/imjiaoyuan/yak/tree/main/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, a [native bioinformatics plugin](extensions/bioinformatics/README.md), subagents and more
+- [`extensions/workflow/graphs/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/workflow/graphs): JSON graphs for the `workflow/main.py` orchestration extension — see [its README](extensions/workflow/README.md)
+- [`extensions/skills/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/skills): `release-checklist` and `commit-hygiene` — plain SKILL.md folders the skills extension mounts
+- [`extensions/subagent/agents/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/subagent/agents): subagent definitions
+- [`extensions/commands/templates/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/commands/templates): `init`, a prompt template that refreshes a repository's `AGENTS.md` from its current tree
 
 Copy only trusted extensions: they run with your user permissions. See [plugin installation and migration](docs/extensions.md).
 

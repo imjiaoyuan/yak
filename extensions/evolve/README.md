@@ -2,7 +2,7 @@
 
 A Python-standard-library resident extension for automatic task-end reflection. `main.py` handles the protocol, `review.py` defines the review policy, and `worker.py` manages the restricted child and state. Memory and skill maintenance stay in their existing extensions.
 
-See [Automatic learning](../../../docs/usage.md#automatic-learning) for installation, behavior, commands, storage, cost and cancellation limits. See the [extension protocol](../../../docs/extensions.md#events) for the event context it consumes.
+See [Automatic learning](../../docs/usage.md#automatic-learning) for installation, behavior, commands, storage, cost and cancellation limits. See the [extension protocol](../../docs/extensions.md#events) for the event context it consumes.
 
 Run the hermetic tests from the repository root:
 

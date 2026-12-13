@@ -4,7 +4,7 @@ Coordinate independent yak windows in the same project using Python's standard-l
 
 ## Install
 
-Copy this directory to `<project>/.yak/extensions/collab/`, then restart each participating window with a yak build supporting [`before_request`](../../../docs/extensions.md#request-context). `/reload` installs the plugin into a running compatible build; it cannot upgrade an older binary.
+Copy this directory to `<project>/.yak/extensions/collab/`, then restart each participating window with a yak build supporting [`before_request`](../../docs/extensions.md#request-context). `/reload` installs the plugin into a running compatible build; it cannot upgrade an older binary.
 
 A user-global installation at `~/.yak/extensions/collab/` also works: it uses the nearest `.yak` above the working directory, or the working directory itself when none exists. A project-local installation determines the root from its own installation path, so windows in project subdirectories share the same board.
 

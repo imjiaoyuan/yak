@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-BRIDGE = Path(__file__).resolve().parents[1] / "examples" / "extensions" / "mcp_bridge.py"
+BRIDGE = Path(__file__).resolve().parents[1] / "extensions" / "mcp_bridge.py"
 
 
 def fake_server(caps, pages, reads):

@@ -8,7 +8,7 @@ Coverage includes sequence/genome annotation; proteins and structures; pathways,
 
 ## Install
 
-From a yak checkout, copy `examples/extensions/bioinformatics/` into your yak user directory's `extensions/` directory. The default destination is `~/.yak/extensions/bioinformatics/`; if `YAK_USER_PATH` is set, use that directory instead. Do not overwrite an existing installation or its configuration without reviewing it first.
+From a yak checkout, copy `extensions/bioinformatics/` into your yak user directory's `extensions/` directory. The default destination is `~/.yak/extensions/bioinformatics/`; if `YAK_USER_PATH` is set, use that directory instead. Do not overwrite an existing installation or its configuration without reviewing it first.
 
 On Unix, for a new installation:
 
@@ -19,7 +19,7 @@ import shutil
 from pathlib import Path
 
 shutil.copytree(
-    "examples/extensions/bioinformatics",
+    "extensions/bioinformatics",
     Path(os.environ.get("YAK_USER_PATH", str(Path.home() / ".yak"))) / "extensions" / "bioinformatics",
     ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
 )
