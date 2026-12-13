@@ -22,23 +22,25 @@ const INTERPRETED: &[&str] = &[
 ];
 
 /// The event names of the `### Events` table in `docs/extensions.md`.
-fn documented_events() -> Vec<&'static str> {
-    const DOC: &str = include_str!("../../../docs/extensions.md");
-    const HEAD: &str = "\n### Events\n";
-    let start = DOC
-        .find(HEAD)
-        .map(|i| i + HEAD.len())
-        .expect("docs/extensions.md has an `### Events` section");
-    let rest = &DOC[start..];
-    let section = match rest.find("\n### ") {
-        Some(end) => &rest[..end],
-        None => rest,
-    };
-    section
-        .lines()
+fn documented_events(doc: &str) -> Vec<&str> {
+    let mut lines = doc.lines();
+    assert!(
+        lines.any(|line| line == "### Events"),
+        "docs/extensions.md has an `### Events` section"
+    );
+    lines
+        .take_while(|line| !line.starts_with("### "))
         .filter_map(|line| line.strip_prefix("| `"))
         .filter_map(|row| row.split_once("` |").map(|(name, _)| name))
         .collect()
+}
+
+#[test]
+fn documented_event_names_do_not_depend_on_checkout_line_endings() {
+    let lf = include_str!("../../../docs/extensions.md").replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    assert!(!documented_events(&lf).is_empty());
+    assert_eq!(documented_events(&lf), documented_events(&crlf));
 }
 
 #[test]
@@ -52,7 +54,7 @@ fn event_names_are_unique() {
 
 #[test]
 fn the_table_matches_the_documented_events() {
-    let documented = documented_events();
+    let documented = documented_events(include_str!("../../../docs/extensions.md"));
     assert!(
         !documented.is_empty(),
         "the `### Events` table parsed empty"
