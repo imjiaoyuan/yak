@@ -44,7 +44,9 @@ fn seed(home: &Path, id: &str, cwd: &Path, ts: &str) {
 
 #[test]
 fn list_aliases_forward_scope_and_limit_flags() {
-    let home = testutil::scratch_dir("cli-list-aliases");
+    let home = testutil::scratch_dir("cli-list-aliases")
+        .canonicalize()
+        .unwrap();
     seed(
         &home,
         "01m99k00000000000000000000",
@@ -81,7 +83,9 @@ fn list_aliases_forward_scope_and_limit_flags() {
 
 #[test]
 fn session_aliases_restore_the_stored_model_in_agent_and_rpc() {
-    let home = testutil::scratch_dir("cli-session-aliases");
+    let home = testutil::scratch_dir("cli-session-aliases")
+        .canonicalize()
+        .unwrap();
     let id = "01m99k00000000000000000000";
     seed(&home, id, &home, "2026-10-20T10:00:00+00:00");
     for rpc in [false, true] {
