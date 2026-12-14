@@ -147,6 +147,19 @@ fn test_change_hunks_trailing_newline_no_artifact() {
 }
 
 #[test]
+fn truncate_tail_returns_whole_output_already_within_its_caps() {
+    let text: String = (0..1500).map(|i| format!("line {i}\n")).collect();
+    let (tail, truncated) = truncate_tail(&text, MAX_LINES, MAX_BYTES, MAX_TOKENS);
+    assert!(!truncated);
+    assert_eq!(tail, text.trim_end());
+    // a CJK payload within the byte and line caps still crosses the token cap
+    let cjk = "汉".repeat(13_000);
+    let (tail, truncated) = truncate_tail(&cjk, MAX_LINES, usize::MAX, MAX_TOKENS);
+    assert!(truncated);
+    assert!(crate::agent::compact::text_tokens(&tail) <= MAX_TOKENS);
+}
+
+#[test]
 fn truncate_tail_caps_lines_and_bytes() {
     let text = (1..=3000)
         .map(|i| i.to_string())
@@ -981,6 +994,12 @@ fn repeat_folding_preserves_unique_lines_and_the_full_original() {
 #[test]
 fn repeat_folding_leaves_short_runs_and_small_results_alone() {
     assert!(fold_repeated_lines(&"same\n".repeat(20)).is_none());
+    // past the size gate, an actual run folds; varied output does not build
+    // the folded candidate at all
+    let long = "same\n".repeat(1200);
+    assert!(fold_repeated_lines(&long).is_some());
+    let varied: String = (0..2000).map(|i| format!("row {i}\n")).collect();
+    assert!(fold_repeated_lines(&varied).is_none());
     let text = format!("{}\n{}\nunique", "x".repeat(2500), "x".repeat(2500));
     assert!(
         fold_repeated_lines(&text).is_none(),

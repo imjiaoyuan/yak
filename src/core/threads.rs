@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -337,24 +337,44 @@ impl Store {
     /// writes is refused with the upgrade path named.
     pub fn read_thread(&self, id: &str) -> Result<Vec<StoredTurn>, String> {
         let path = self.thread_path(id);
-        let text =
-            fs::read_to_string(&path).map_err(|e| format!("cannot read thread {id}: {e}"))?;
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let file = fs::File::open(&path).map_err(|e| format!("cannot read thread {id}: {e}"))?;
+        // stream one line at a time: resume should not need two copies of a
+        // long transcript (the whole file plus a vector of its line slices)
+        let mut reader = BufReader::new(file);
         let mut turns = Vec::new();
-        for (n, line) in lines.iter().enumerate() {
+        let mut raw = Vec::new();
+        let mut numbered = 0usize;
+        loop {
+            raw.clear();
+            let read = reader
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("cannot read thread {id}: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            numbered += 1;
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                return Err(format!(
+                    "cannot read thread {id}: line {numbered} is not valid UTF-8"
+                ));
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
             let turn: StoredTurn = match serde_json::from_str(line) {
                 Ok(t) => t,
-                Err(e) if n + 1 == lines.len() => {
-                    eprintln!(
-                        "Warning: thread {id}: repaired unsealed tail — dropped the incomplete \
-                         last line ({e})"
-                    );
-                    break;
-                }
                 Err(e) => {
+                    // a torn final line is the one bounded repair; the
+                    // previous chain survives whole
+                    if reader.fill_buf().map(|b| b.is_empty()).unwrap_or(true) {
+                        eprintln!(
+                            "Warning: thread {id}: repaired unsealed tail — dropped the incomplete \
+                             last line ({e})"
+                        );
+                        break;
+                    }
                     return Err(format!(
-                        "thread {id}: corrupt turn on line {} ({e}) — refusing a damaged thread",
-                        n + 1
+                        "thread {id}: corrupt turn on line {numbered} ({e}) — refusing a damaged thread"
                     ));
                 }
             };

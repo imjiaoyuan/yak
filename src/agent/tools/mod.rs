@@ -375,6 +375,19 @@ pub(crate) fn truncate_tail(
     max_bytes: usize,
     max_tokens: u64,
 ) -> (String, bool) {
+    // the common case first: the whole output already fits every cap, so
+    // return it without the line vector, the tail join or the escape scans.
+    // `text` minus its one terminator is exactly what the line-join below
+    // would build; a CR anywhere still takes the normalizing path.
+    let view = text.strip_suffix('\n').unwrap_or(text);
+    if view.len() <= max_bytes
+        && !view.contains('\r')
+        && text.lines().count() <= max_lines
+        && crate::agent::compact::text_tokens(text) <= max_tokens
+        && json_escaped_len(text) <= max_bytes
+    {
+        return (view.to_owned(), false);
+    }
     let lines: Vec<&str> = text.lines().collect();
     let mut out = lines[lines.len().saturating_sub(max_lines)..].join("\n");
     let mut truncated = lines.len() > max_lines;
@@ -499,6 +512,17 @@ pub(crate) fn extension_output(text: &str, name: &str) -> String {
 /// the count removed. Preserve the original unless folding actually saves bytes.
 fn fold_repeated_lines(text: &str) -> Option<String> {
     if text.chars().take(4001).count() <= 4000 {
+        return None;
+    }
+    // look for the first adjacent repeat before allocating anything: the
+    // common chatty-but-varied output has runs of none, and building the
+    // folded form just to compare lengths wasted a String per line
+    let mut previous: Option<&str> = None;
+    if !text.lines().any(|line| {
+        let repeat = previous == Some(line);
+        previous = Some(line);
+        repeat
+    }) {
         return None;
     }
     let mut lines = text.split('\n').peekable();

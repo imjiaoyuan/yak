@@ -91,7 +91,7 @@ pub fn write_token(name: &str, token: &Token) -> Result<(), String> {
         }),
     );
     let body = crate::jsonfmt::dumps_indent(&root, 2) + "\n";
-    crate::core::fsx::write_atomic(&path, body.as_bytes(), Some(0o600))
+    crate::core::fsx::write_atomic_synced(&path, body.as_bytes(), Some(0o600))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -106,7 +106,7 @@ pub fn remove_token(name: &str) -> Result<(), String> {
     if let Some(map) = root.as_object_mut() {
         map.remove(name);
         let body = crate::jsonfmt::dumps_indent(&root, 2) + "\n";
-        crate::core::fsx::write_atomic(&path, body.as_bytes(), Some(0o600))
+        crate::core::fsx::write_atomic_synced(&path, body.as_bytes(), Some(0o600))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
