@@ -11,7 +11,7 @@ unicode-width = "0.2"
 ureq = { version = "3.4.0", default-features = false, features = ["json", "rustls"] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 strip = true
 codegen-units = 1
 # Dependency frames are rarely stepped through; their debug info was most of a

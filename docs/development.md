@@ -4,7 +4,7 @@ Build, test and release procedures for contributors. Read [AGENTS.md](../AGENTS.
 
 ## Build and test
 
-The command checklist lives in [AGENTS.md](../AGENTS.md#commands-and-test-discipline). `cargo test` runs inline `#[cfg(test)]` modules and `tests/readme_help.rs`; `cargo test <name>` selects a behavior by name. The release profile uses thin LTO, stripping and `codegen-units=1`.
+The command checklist lives in [AGENTS.md](../AGENTS.md#commands-and-test-discipline). `cargo test` runs inline `#[cfg(test)]` modules and `tests/readme_help.rs`; `cargo test <name>` selects a behavior by name. The release profile uses full LTO, stripping and `codegen-units=1`.
 
 ### Hermetic smoke tests
 
