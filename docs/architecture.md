@@ -42,7 +42,8 @@ Retries resend with ±10%-jittered backoff — 1s→30s for response errors, a s
 
 ### Interrupts, timeouts and the read worker
 
-- The body read runs on its own thread with 100 ms `recv_timeout` slices checking the interrupt flag, so esc works during silent thinking stretches. The whole blocking request phase (DNS, TCP, TLS, body upload, response headers, plus attachment GETs) runs on a worker polled the same way (`send_raw_interruptible`/`get_with`), because a connect black-holed by a dead network offers no other hook for the flag — Linux SYN retransmits take ≈ 2 minutes and a TLS handshake to a black-holed host would sit out the 1800 s global ceiling.
+- The body read runs on its own thread with 100 ms `recv_timeout` slices checking the interrupt flag, so esc works during silent thinking stretches. The whole blocking request phase (DNS, TCP, TLS, body upload, response headers, plus attachment GETs) runs on a worker polled the same way (`send_raw_interruptible_flag`/
+  `get_with`), because a connect black-holed by a dead network offers no other hook for the flag — Linux SYN retransmits take ≈ 2 minutes and a TLS handshake to a black-holed host would sit out the 1800 s global ceiling.
 - The dial itself is bounded too: `timeout_resolve(5s)`/`timeout_connect(10s)` on the shared agent (ureq leaves them unlimited), so a dead endpoint fails into the retry path in seconds. A real stream is untouched — those bound dialing only; the global 1800 s still covers generation.
 - A stream silent past 300 s is an idle error, not a hung task. Activity is measured on body bytes before line buffering, so a partially received SSE line still resets the idle timer.
 - The read worker waits for the consumer after each line, so completing or rejecting a frame releases the body before another blocking read. An explicit SSE completion marker ends the read immediately without waiting for HTTP EOF, and SSE errors or provider-decoder errors surface immediately too.
@@ -136,7 +137,13 @@ Providers cache by request prefix (DeepSeek context caching, Anthropic prompt ca
 
 ## The agent loop
 
-The agent is the whole CLI: `main.rs::dispatch` routes only `--version`/`--help`; everything else is `commands/agent.rs::run(argv)`. Bare `yak` on a terminal is the interactive REPL; text and piped stdin are one-shot tasks; there is no typo guard — an unknown word is a task. The remaining subcommand modules are `pub fn run(argv: &[String]) -> i32` parsing their own flags via `args.rs` specs; only three are left:
+`main.rs::dispatch` routes `--version`/`--help` directly, sends `export` and
+`threads` to their command modules, diverts `--rpc` to the long-lived control
+mode, and hands everything else to `commands/agent.rs::run(argv)`. Bare `yak`
+on a terminal is the interactive REPL; text and piped stdin are one-shot
+tasks; there is no typo guard — an unknown word is a task. The command modules
+are `pub fn run(argv: &[String]) -> i32` parsing their own flags via `args.rs`
+specs:
 
 - `commands/export.rs` — `yak export [PATH]` writes the working directory's newest thread, else the newest anywhere (i.e. what `-c` would continue): as markdown through `core/export.rs`, or with `--html` as one self-contained HTML document (`export_html_thread`: every branch in a sidebar, the active branch as the transcript, images inline base64, the viewer's color scheme, one column under 48em — no external asset). The REPL's `/export [PATH]` extension forwards the live session id to `yak export --thread`, defaulting to `yak-<id>.md`.
 - `commands/threads.rs` — `yak threads [--all] [--json] [-n N]` prints the summaries the picker offers — `Store::recent_threads`, scoped to the working directory unless `--all`, as `{id, turns, turns_exact, last, preview, cwd}` objects under `--json`. `resolve_prefix` is the non-interactive half of `/resume <id|prefix>`, preferring this directory's match and refusing an ambiguous prefix with the candidates listed.
@@ -296,7 +303,8 @@ All core state resolves under `user_dir()` (`~/.yak` on every platform, relocate
 
 The mechanics:
 
-- One line per agent **round**, appended at the round boundary (`AgentUpdate::RoundEnd`) with a `v` format stamp first, so a crash loses only the round in flight and a compaction can never retract work the transcript already wrote. `THREAD_FORMAT_VERSION` is 2 (version 1 files predate the `parent` edge, which is absent on pre-versioning lines); a turn stamped with a future format is refused with the upgrade path named.
+- One line per agent **round**, appended at the round boundary (`RunCallbacks::on_round_end`, which hands the
+  loop's borrowed round slice to persistence) with a `v` format stamp first, so a crash loses only the round in flight and a compaction can never retract work the transcript already wrote. `THREAD_FORMAT_VERSION` is 2 (version 1 files predate the `parent` edge, which is absent on pre-versioning lines); a turn stamped with a future format is refused with the upgrade path named.
 - The `parent` edge (optional: the turn this one branches off; absent means "the line before", so a linear thread and an old file read identically) makes the thread a tree, and the store never rewrites a line. The *active branch* is `chain_indices(turns, last)` — the walk from the last line back to the root along `parent` edges (a missing or forward-pointing edge, or a duplicate id, fails loudly; a `parent` on the first line stops at the root), and a `/tree` jump's next round is the one turn that carries an edge.
 - `usage` is `[input, output, cached, cached_write]` (`threads::TurnUsage`): the `[input, output]` pair older lines hold still reads, and any other length is refused rather than filled with zeros.
 - `rebuild_turns` returns that usage summed along the active chain with the replay (`rebuild_chain` replays any explicit chain — what a jump seeds the session from), so a resumed session starts its `/status` totals from what the transcript already spent. The replay folds on a summary: a turn whose `messages` open on `Msg::Summary` (a persisted manual `/compact`) clears everything replayed before it — the dropped prefix stays archived in its earlier lines, append-only, and the context the session resumes from is the summary, the kept tail, and every round after.

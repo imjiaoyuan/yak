@@ -5,6 +5,19 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+
   test:
     strategy:
       fail-fast: false
