@@ -9,6 +9,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # a missed bump would ship a binary reporting the previous version under
+      # a new tag, and the installers' version compare would then never update
+      - name: Check the tag against the Cargo version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml v$version" >&2
+            exit 1
+          fi
       # the body is handwritten and published afterwards with `gh release
       # edit` (docs/development.md): the release is created bare so the matrix can
       # upload its assets, never with notes derived from the commits
