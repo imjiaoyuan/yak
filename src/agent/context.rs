@@ -47,8 +47,17 @@ pub fn measure(
             .sum(),
         messages: compact::estimate_tokens(history, None),
     };
+    // one full history scan builds the breakdown; the calibrated total needs
+    // only the tail the provider's report did not cover, priced from the same
+    // history without a second pass over the covered prefix
     let tokens = match marker {
-        Some(_) => compact::estimate_tokens(history, marker),
+        Some((covered, usage)) => {
+            let covered = covered.min(history.len());
+            usage
+                .input
+                .saturating_add(usage.output)
+                .saturating_add(compact::estimate_tokens(&history[covered..], None))
+        }
         None => breakdown.system + breakdown.tools + breakdown.messages,
     };
     let trigger = compact::effective_trigger(config.trigger_tokens, window);

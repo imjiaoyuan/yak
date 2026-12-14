@@ -440,6 +440,25 @@ mod tests {
     }
 
     #[test]
+    fn run_shell_stream_keeps_line_order_through_a_capped_flood() {
+        let mut lines = Vec::new();
+        let outcome = super::super::run_shell_stream(
+            "seq 1 100000",
+            Path::new("."),
+            30,
+            &AtomicBool::new(false),
+            &mut |l: &str| lines.push(l.to_string()),
+        );
+        assert_eq!(outcome.code, 0);
+        assert_eq!(lines.len(), 100000);
+        assert_eq!(lines[0], "1");
+        assert_eq!(lines[99999], "100000");
+        // the retained capture is the documented tail, not the whole flood
+        assert!(outcome.stdout.len() <= 512 * 1024);
+        assert!(String::from_utf8_lossy(&outcome.stdout).ends_with("100000\n"));
+    }
+
+    #[test]
     fn term_size_is_positive() {
         let size = super::term_size();
         assert!(size.cols > 0);

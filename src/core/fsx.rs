@@ -1,9 +1,10 @@
 //! Atomic file replacement: write a same-directory temp file, then rename it
-//! over the target. A crash or power loss mid-write leaves the previous file
-//! intact instead of a truncated one — which matters for `config.json` (it
-//! holds API keys) and for thread files the model is told it can rely on.
-//! Also the two private-write helpers: everything under the user directory
-//! (transcripts, pasted images, spilled command output) is the user's alone.
+//! over the target. A crash mid-write leaves the previous file intact instead
+//! of a truncated one — which matters for edited files, exports and history.
+//! Power-loss durability is opt-in through [`write_atomic_synced`], for the
+//! secret-bearing state whose loss is not recoverable. Also the two
+//! private-write helpers: everything under the user directory (transcripts,
+//! pasted images, spilled command output) is the user's alone.
 
 use std::io;
 use std::io::Write;
@@ -13,11 +14,29 @@ use std::path::Path;
 /// permissions (`Some(0o600)` for a secret-bearing config); `None` carries
 /// over whatever the target already had, so the executable bit on an edited
 /// script survives the fresh inode. The temp file is removed on failure.
+/// A crash mid-write keeps the old contents; power loss is not awaited — use
+/// [`write_atomic_synced`] where the old contents must survive it.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    write_atomic_inner(path, bytes, mode, false)
+}
+
+/// The power-loss-durable twin of [`write_atomic`]: fsync the complete temp
+/// file before the rename, then best-effort fsync the directory so the new
+/// name itself is durable. Use it for credentials and other state that cannot
+/// be regenerated; the per-write cost is unnecessary for scratch and exports.
+pub fn write_atomic_synced(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    write_atomic_inner(path, bytes, mode, true)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>, sync: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".{}.tmp", crate::core::db::ulid()));
     let attempt = || -> io::Result<()> {
-        std::fs::write(&tmp, bytes)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -32,7 +51,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<
         }
         #[cfg(not(unix))]
         let _ = mode;
-        std::fs::rename(&tmp, path)
+        if sync {
+            file.sync_all()?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        // the rename's directory entry needs its own fsync to survive power
+        // loss; filesystems without a syncable directory just keep the
+        // best-effort contract (the file data itself is already synced)
+        if sync {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
+        }
+        Ok(())
     };
     match attempt() {
         Ok(()) => Ok(()),
@@ -128,6 +161,23 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["target".to_string()], "stray files: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synced_write_replaces_content_and_leaves_no_temp_behind() {
+        let dir = tmp_dir("synced");
+        let path = dir.join("secret");
+        write_atomic_synced(&path, b"old", Some(0o600)).unwrap();
+        write_atomic_synced(&path, b"new", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["secret".to_string()], "stray files: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

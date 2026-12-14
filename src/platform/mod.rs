@@ -436,6 +436,19 @@ fn tail_cap(buf: &mut Vec<u8>, cap: usize) {
     }
 }
 
+/// Leave room to grow between trims: once a buffer is full, shifting the
+/// retained tail on every 8 KiB chunk turns a chatty command into a memcpy
+/// storm. Trim only when it is a slack past the cap, and enforce the exact
+/// cap once at EOF.
+const PIPE_TRIM_SLACK: usize = 64 * 1024;
+
+fn trim_tail(buf: &mut Vec<u8>, cap: usize, slack: usize) {
+    if buf.len() > cap + slack {
+        let drop = buf.len() - cap;
+        buf.drain(..drop);
+    }
+}
+
 impl Pipes {
     fn new(
         stdout: Option<std::process::ChildStdout>,
@@ -472,22 +485,30 @@ impl Pipes {
     fn drain(&mut self, on_stdout_line: &mut dyn FnMut(&str)) {
         if let Some(rx) = &self.out_rx {
             for chunk in rx.try_iter() {
-                tail_cap(&mut self.stdout, PIPE_TAIL_CAP);
+                trim_tail(&mut self.stdout, PIPE_TAIL_CAP, PIPE_TRIM_SLACK);
                 self.stdout.extend_from_slice(&chunk);
                 self.residue.extend_from_slice(&chunk);
                 // a child flooding output without a newline must not grow the
                 // partial-line buffer without bound
-                tail_cap(&mut self.residue, PIPE_TAIL_CAP);
-                while let Some(nl) = self.residue.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = self.residue.drain(..=nl).collect();
-                    let text = String::from_utf8_lossy(&line);
+                trim_tail(&mut self.residue, PIPE_TAIL_CAP, PIPE_TRIM_SLACK);
+                // emit every complete line without shifting the buffer per
+                // line: one pass records the ends, one final drain removes
+                // everything they covered, leaving only the partial tail
+                let mut consumed = 0usize;
+                while let Some(nl) = self.residue[consumed..].iter().position(|&b| b == b'\n') {
+                    let end = consumed + nl + 1;
+                    let text = String::from_utf8_lossy(&self.residue[consumed..end]);
                     on_stdout_line(text.trim_end_matches(['\n', '\r']));
+                    consumed = end;
+                }
+                if consumed > 0 {
+                    self.residue.drain(..consumed);
                 }
             }
         }
         if let Some(rx) = &self.err_rx {
             for chunk in rx.try_iter() {
-                tail_cap(&mut self.stderr, PIPE_TAIL_CAP);
+                trim_tail(&mut self.stderr, PIPE_TAIL_CAP, PIPE_TRIM_SLACK);
                 self.stderr.extend_from_slice(&chunk);
             }
         }
@@ -536,6 +557,10 @@ impl Pipes {
             }
         }
         self.drain(on_stdout_line);
+        // EOF is where the retained buffers go back to their documented cap
+        tail_cap(&mut self.stdout, PIPE_TAIL_CAP);
+        tail_cap(&mut self.stderr, PIPE_TAIL_CAP);
+        tail_cap(&mut self.residue, PIPE_TAIL_CAP);
         if !self.residue.is_empty() {
             let text = String::from_utf8_lossy(&self.residue);
             on_stdout_line(text.trim_end_matches(['\n', '\r']));
