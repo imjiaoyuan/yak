@@ -90,6 +90,9 @@ pub struct LazyTool {
     pub description: String,
     pub schema: Value,
     pub tier: Tier,
+    /// per-tool timeout in seconds (`timeout_secs`); `None` follows the
+    /// extension or the configured default
+    pub timeout: Option<u64>,
 }
 
 impl ExtManifest {
@@ -318,11 +321,19 @@ fn parse_lazy_tool(value: &Value, path: &Path) -> Result<LazyTool, String> {
             Tier::parse(text).unwrap_or(Tier::Exec)
         }
     };
+    // a GUI surface legitimately waits longer than a shell command; the
+    // value is a comfort knob, so a wrong type is ignored rather than
+    // failing discovery, and zero means "no override"
+    let timeout = match object.get("timeout_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => v.as_u64().filter(|secs| *secs > 0),
+    };
     Ok(LazyTool {
         name,
         description,
         schema,
         tier,
+        timeout,
     })
 }
 

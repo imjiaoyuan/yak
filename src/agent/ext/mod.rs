@@ -49,6 +49,14 @@ use script::ScriptTool;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-tool-call timeout (config `extensions.tool_timeout` overrides).
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Ceiling for a per-tool `timeout_secs`, so a sidecar cannot pin a call open
+/// for the rest of the session.
+const TOOL_TIMEOUT_MAX: Duration = Duration::from_secs(3600);
+/// Images one tool result may carry, and the byte cap on each: a screenshot
+/// surface returns pixels, but a result is not a file transfer. Over either
+/// limit the call fails loudly instead of dropping an image.
+const TOOL_ATTACHMENT_MAX: usize = 4;
+const TOOL_ATTACHMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// stderr lines kept for diagnostics.
 const TAIL_LINES: usize = 20;
 /// stderr lines held for the live tool log while a call is in flight; a
@@ -65,6 +73,9 @@ pub struct ToolMeta {
     pub schema: Value,
     /// declared trust tier; an absent or unknown value stays exec
     pub tier: Tier,
+    /// per-tool timeout override in seconds (`timeout_secs` in the initialize
+    /// reply); `None` follows the extension/default timeout
+    pub timeout: Option<Duration>,
 }
 
 /// One skill advertised by the initialize reply: name, description and
@@ -575,22 +586,25 @@ impl Ext {
         }
     }
 
-    /// Run one extension tool: the result string is the tool output.
+    /// Run one extension tool: the reply's text is the tool output, and any
+    /// images it names ride the same attachment channel the built-in `read`
+    /// tool uses.
     pub fn call_tool(
         &self,
         name: &str,
         args: &Value,
         call_id: Option<&str>,
+        timeout: Option<Duration>,
         log: &mut dyn FnMut(crate::agent::tools::ToolProgress),
-    ) -> Result<String, String> {
+    ) -> Result<ToolReply, String> {
         // a lazy plugin is verified on every call, including one that
         // follows a crash respawn: the static manifest is the contract
         if self.lazy.is_some() {
             self.ensure_lazy_started()?;
         }
         let timeout = match &*crate::core::sync::lock(&self.state) {
-            Ok(state) => state.tool_timeout,
-            Err(_) => TOOL_TIMEOUT,
+            Ok(state) => timeout.unwrap_or(state.tool_timeout),
+            Err(_) => timeout.unwrap_or(TOOL_TIMEOUT),
         };
         let mut frame = json!({"id": next_id(), "type": "call_tool", "v": proto::FRAME_VERSION, "name": name, "args": args});
         if let Some(call_id) = call_id {
@@ -609,23 +623,7 @@ impl Ext {
         } else {
             self.request(&frame, timeout, Some(log))?
         };
-        Ok(match result.get("result") {
-            Some(Value::String(s)) => s.clone(),
-            // a segment list: each item is a string, or `{"text": ..,
-            // "console": true}` for console lines — laid out
-            // segmented way, so several output items cannot run together
-            Some(Value::Array(items)) if !items.is_empty() => format_segments(items),
-            Some(other) => crate::jsonfmt::dumps_indent(other, 2),
-            // an error frame already surfaced as Err from `request`, so a
-            // reply with neither result nor error broke the protocol — say
-            // so instead of handing the model an empty success
-            None => {
-                return Err(format!(
-                    "extension '{}' replied without a result",
-                    self.name
-                ));
-            }
-        })
+        tool_reply(result.get("result"), &self.name)
     }
 
     /// Run one extension-registered slash command. The envelope's `result`
@@ -774,6 +772,136 @@ fn tier_label(tier: Tier) -> &'static str {
         Tier::Write => "write",
         Tier::Exec => "exec",
     }
+}
+
+/// One `call_tool` answer: the text the model reads plus images the call
+/// produced. Attachments ride `Msg::ToolResult` into the next request, where
+/// each provider places them by its own wire rules (anthropic inside the
+/// tool result, openai-compatible in a user message after the run).
+#[derive(Debug, PartialEq)]
+pub struct ToolReply {
+    pub text: String,
+    pub attachments: Vec<crate::providers::Attachment>,
+}
+
+/// Interpret a `call_tool` reply. Three shapes share the field: a string (the
+/// tool's text), a segment list (several outputs), and an image envelope —
+/// `{"text": .., "attachments": [absolute image paths]}`. An object with
+/// neither `text` nor `attachments` (or with extra keys) stays pretty JSON,
+/// so a tool that answers structured data keeps answering structured data.
+fn tool_reply(result: Option<&Value>, ext: &str) -> Result<ToolReply, String> {
+    let plain = |text: String| ToolReply {
+        attachments: Vec::new(),
+        text,
+    };
+    Ok(match result {
+        Some(Value::String(s)) => plain(s.clone()),
+        // a segment list: each item is a string, or `{"text": ..,
+        // "console": true}` for console lines — laid out
+        // segmented way, so several output items cannot run together
+        Some(Value::Array(items)) if !items.is_empty() => plain(format_segments(items)),
+        Some(Value::Object(object)) if is_reply_envelope(object) => {
+            let text = match object.get("text") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => crate::jsonfmt::dumps_indent(other, 2),
+            };
+            let attachments = load_tool_attachments(object.get("attachments"))?;
+            // an image-only reply still needs one line of text: the model
+            // reads the result before it sees the pixels, and a provider
+            // rejects an empty text block next to an image
+            let text = if text.trim().is_empty() && !attachments.is_empty() {
+                format!(
+                    "[{} image attachment{} — passed to the model as vision input]",
+                    attachments.len(),
+                    if attachments.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                text
+            };
+            ToolReply { text, attachments }
+        }
+        Some(other) => plain(crate::jsonfmt::dumps_indent(other, 2)),
+        // an error frame already surfaced as Err from `request`, so a
+        // reply with neither result nor error broke the protocol — say
+        // so instead of handing the model an empty success
+        None => return Err(format!("extension '{ext}' replied without a result")),
+    })
+}
+
+/// `{"text": ..}` alone, or anything carrying `attachments`, is the image
+/// envelope. Extra keys alongside `text` mean the tool's own structured
+/// answer, which the model should see whole.
+fn is_reply_envelope(object: &serde_json::Map<String, Value>) -> bool {
+    object.contains_key("attachments")
+        || (object.contains_key("text")
+            && object
+                .keys()
+                .all(|key| key == "text" || key == "attachments"))
+}
+
+/// Load the images a reply names. Paths only: a tool result is not a fetcher,
+/// so a URL, a relative path, a non-image file or an oversized image is the
+/// extension's bug and fails the call. The bytes are sniffed, never trusted
+/// from the file name.
+fn load_tool_attachments(
+    value: Option<&Value>,
+) -> Result<Vec<crate::providers::Attachment>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or("\"attachments\" must be an array of absolute image paths")?;
+    if items.len() > TOOL_ATTACHMENT_MAX {
+        return Err(format!(
+            "\"attachments\" carries {} images; a tool result takes at most {TOOL_ATTACHMENT_MAX}",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let path = item
+            .as_str()
+            .ok_or("every \"attachments\" entry must be an absolute image path")?;
+        if !Path::new(path).is_absolute() {
+            return Err(format!(
+                "attachment '{path}' must be an absolute path (a tool result never resolves one)"
+            ));
+        }
+        let size = std::fs::metadata(path)
+            .map_err(|e| format!("attachment '{path}' cannot be read ({e})"))?
+            .len();
+        if size as usize > TOOL_ATTACHMENT_MAX_BYTES {
+            return Err(format!(
+                "attachment '{path}' is {} (over the {} image limit)",
+                crate::core::text::human_bytes(size),
+                crate::core::text::human_bytes(TOOL_ATTACHMENT_MAX_BYTES as u64)
+            ));
+        }
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("attachment '{path}' cannot be read ({e})"))?;
+        let mime = crate::core::attachments::sniff_mime(&bytes)
+            .ok_or_else(|| format!("attachment '{path}' is not an image the model APIs accept"))?;
+        if !matches!(
+            crate::core::attachments::kind_of(mime),
+            Some(crate::core::attachments::Kind::Image)
+        ) {
+            return Err(format!(
+                "attachment '{path}' is {mime}; a tool result carries images only"
+            ));
+        }
+        out.push(crate::providers::Attachment {
+            mime_type: mime.to_string(),
+            base64_data: crate::b64::encode(&bytes),
+            filename: Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            path: Some(path.to_string()),
+            url: None,
+        });
+    }
+    Ok(out)
 }
 
 /// Lay out a segmented tool result so the model can tell items apart when
@@ -1555,6 +1683,7 @@ impl Extensions {
                     description,
                     schema: meta.schema.clone(),
                     tier: meta.tier,
+                    timeout: meta.timeout,
                 }));
             }
         }
@@ -2362,6 +2491,13 @@ fn parse_tools(result: &Value) -> Vec<ToolMeta> {
                             .and_then(Value::as_str)
                             .and_then(Tier::parse)
                             .unwrap_or(Tier::Exec),
+                        // an unreadable value is ignored: the timeout is a
+                        // comfort knob, never a correctness one
+                        timeout: t
+                            .get("timeout_secs")
+                            .and_then(Value::as_u64)
+                            .filter(|secs| *secs > 0)
+                            .map(|secs| Duration::from_secs(secs).min(TOOL_TIMEOUT_MAX)),
                     })
                 })
                 .collect()
@@ -2381,6 +2517,8 @@ struct ExtTool {
     description: String,
     schema: Value,
     tier: Tier,
+    /// per-tool timeout (`timeout_secs`); `None` follows the extension's own
+    timeout: Option<Duration>,
 }
 
 impl Tool for ExtTool {
@@ -2428,8 +2566,14 @@ impl ExtTool {
         _cwd: &Path,
         log: &mut dyn FnMut(crate::agent::tools::ToolProgress),
     ) -> ToolOutput {
-        match self.ext.call_tool(&self.tool_name, args, call_id, log) {
-            Ok(text) => ToolOutput::ok(super::tools::extension_output(&text, &self.tool_name)),
+        match self
+            .ext
+            .call_tool(&self.tool_name, args, call_id, self.timeout, log)
+        {
+            Ok(reply) => {
+                ToolOutput::ok(super::tools::extension_output(&reply.text, &self.tool_name))
+                    .with_attachments(reply.attachments)
+            }
             Err(e) => ToolOutput::err(e),
         }
     }

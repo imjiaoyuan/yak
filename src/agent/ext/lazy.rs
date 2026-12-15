@@ -156,6 +156,9 @@ pub(super) fn catalog(exts: &[Arc<Ext>], scripts: &[ExecToolSpec]) -> Vec<LazyEn
                 description: spec.description.clone(),
                 schema: spec.schema.clone(),
                 tier: spec.tier,
+                // a script's timeout lives in its own sidecar and is applied
+                // by `ScriptTool`, which owns the spawn
+                timeout: None,
             },
             source: LazySource::Script(Box::new(spec.clone())),
         });
@@ -504,11 +507,13 @@ impl LazyCallTool {
         }
         match &entry.source {
             LazySource::Resident(ext) => {
-                match ext.call_tool(&entry.tool.name, &arguments, call_id, log) {
-                    Ok(text) => ToolOutput::ok(crate::agent::tools::extension_output(
-                        &text,
+                let timeout = entry.tool.timeout.map(std::time::Duration::from_secs);
+                match ext.call_tool(&entry.tool.name, &arguments, call_id, timeout, log) {
+                    Ok(reply) => ToolOutput::ok(crate::agent::tools::extension_output(
+                        &reply.text,
                         &entry.tool.name,
-                    )),
+                    ))
+                    .with_attachments(reply.attachments),
                     Err(e) => ToolOutput::err_kind(crate::providers::ToolError::Failed, e),
                 }
             }

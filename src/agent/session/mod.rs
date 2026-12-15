@@ -204,6 +204,13 @@ impl Session {
             "cwd": self.cwd,
             "model": self.model.as_ref().map(|model| model.model_id.clone()),
             "qualified_model": self.model.as_ref().map(|model| model.qualified_id()),
+            // whether a tool's image attachment is worth producing at all:
+            // a text-only model gets it back as an "image omitted" note
+            "images": self
+                .model
+                .as_ref()
+                .map(|model| model.supports_images())
+                .unwrap_or(true),
             "context_tokens": context.tokens,
             "context": context,
             "messages": self.seed.len(),
@@ -469,9 +476,7 @@ impl Session {
                     }
                 }
                 AgentUpdate::ToolEnd {
-                    summary,
-                    is_error,
-                    duration: _,
+                    summary, is_error, ..
                 } => {
                     {
                         erase_lanes(&lanes_painted);

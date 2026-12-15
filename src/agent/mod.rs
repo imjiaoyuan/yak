@@ -48,6 +48,10 @@ pub enum AgentUpdate {
         /// rendered as a dim `Took 1.2s` line and carried on the `--json`
         /// `tool_end` event
         duration: std::time::Duration,
+        /// images the call produced (payload stripped: a supervising process
+        /// reads the path), so the `tool_end` event names what the model got
+        /// beside a text-only summary
+        attachments: Vec<crate::providers::Attachment>,
     },
     TurnEnd {
         usage: Option<Usage>,
@@ -1603,6 +1607,11 @@ fn finish_call(
         summary: summarize(&out.content),
         is_error: out.is_error(),
         duration,
+        attachments: out
+            .attachments
+            .iter()
+            .map(|attachment| attachment.without_payload())
+            .collect(),
     });
     history.push(Msg::ToolResult {
         call_id: call.id.clone(),

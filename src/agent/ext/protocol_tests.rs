@@ -223,7 +223,7 @@ done
     );
 
     let call_err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .unwrap_err();
     assert!(
         call_err.contains("extension 'future'"),
@@ -302,7 +302,7 @@ done
     assert!(ext.is_dormant(), "the lazy plugin must not start eagerly");
 
     let err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .unwrap_err();
     assert!(err.contains("unsupported protocol_version 2"), "{err}");
     assert!(
@@ -313,7 +313,7 @@ done
     assert_eq!(count_lines(&calls), 0, "the refused call never ran");
 
     let err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .unwrap_err();
     assert!(err.contains("unsupported protocol_version 2"), "{err}");
     assert!(
@@ -373,14 +373,15 @@ done
         "the first supported handshake must succeed"
     );
     assert_eq!(
-        ext.call_tool("ping", &json!({}), None, &mut |_| {})
-            .unwrap(),
+        ext.call_tool("ping", &json!({}), None, None, &mut |_| {})
+            .unwrap()
+            .text,
         "ran"
     );
     assert_eq!(count_lines(&calls), 1);
 
     let err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .unwrap_err();
     assert!(err.contains("unsupported protocol_version 2"), "{err}");
     assert_eq!(
@@ -423,7 +424,7 @@ done
         "an absent protocol_version is the accepted legacy shape"
     );
     let err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .unwrap_err();
     assert!(err.contains("frame version"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -539,7 +540,7 @@ done
     };
     assert!(err.contains("unsupported protocol_version 2"), "{err}");
     let call_err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .unwrap_err();
     assert!(
         call_err.contains("unsupported protocol_version 2")
@@ -577,8 +578,9 @@ done
     );
     assert_eq!(
         host.exts[0]
-            .call_tool("ping", &json!({}), None, &mut |_| {})
-            .unwrap(),
+            .call_tool("ping", &json!({}), None, None, &mut |_| {})
+            .unwrap()
+            .text,
         "ran"
     );
     assert_eq!(count_lines(&calls), 1);

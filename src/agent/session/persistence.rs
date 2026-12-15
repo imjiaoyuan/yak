@@ -153,12 +153,26 @@ pub(crate) fn event_json(u: &AgentUpdate) -> serde_json::Value {
             summary,
             is_error,
             duration,
-        } => serde_json::json!({
-            "type": "tool_end",
-            "summary": summary,
-            "is_error": is_error,
-            "durationMs": duration.as_millis() as u64
-        }),
+            attachments,
+        } => {
+            let mut event = serde_json::json!({
+                "type": "tool_end",
+                "summary": summary,
+                "is_error": is_error,
+                "durationMs": duration.as_millis() as u64
+            });
+            // metadata only, and only when something rode: a supervising
+            // process learns the image path without a base64 payload it
+            // would never use
+            if !attachments.is_empty() {
+                let metadata: Vec<_> = attachments
+                    .iter()
+                    .map(|attachment| attachment.without_payload())
+                    .collect();
+                event["attachments"] = serde_json::json!(metadata);
+            }
+            event
+        }
         AgentUpdate::TurnEnd { usage } => {
             serde_json::json!({"type": "turn_end", "usage": usage_json(usage.as_ref())})
         }
