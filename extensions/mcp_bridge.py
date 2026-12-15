@@ -7,7 +7,8 @@ them and translates, so an MCP server needs no host-side support: it is
 started once, its tools/list is forwarded as the extension's own tool
 list (each exposed as `<server>__<tool>`, the MCP convention), and every
 call_tool is forwarded to the matching server's tools/call with the text
-content pieces joined.
+content pieces joined, and any image block saved under the host's `tmp/`
+and attached to the result as vision input.
 
 Configuration lives next to this file in `config.json` (same directory), a
 flat map of server entries — the usual `{"mcpServers": {...}}` wrapper is
@@ -51,6 +52,17 @@ Honest limits, by design:
     server needs a token obtained out of band (no browser flow here).
   - MCP prompts and sampling are not translated — tools are the one MCP
     surface with a clean host-side counterpart, resources aside (above).
+  - A server-initiated request is answered, never dropped: an unanswered
+    one would hang the tool call. `ping` and `roots/list` get the empty
+    answers a client without those surfaces gives; `elicitation/create` is
+    a consent form the host cannot render (yak's prompt surface is the
+    tool-approval gate), so consent is a per-entry decision — declined by
+    default, with the model told why and how to change it, or accepted with
+    the schema's defaults when the entry sets `"elicitation": "accept"`.
+    An unknown method is a JSON-RPC `method not found`. Over HTTP the
+    bridge reads only its own reply from the SSE stream, so such a request
+    is logged rather than answered; local stdio servers are the ones that
+    elicit.
   - MCP resources are bridged per server as two more tools, mounted only
     when the server declares the `resources` capability at its handshake:
     `<server>__resources` (the paginated `resources/list` plus the
@@ -119,6 +131,7 @@ socket idle timeout.
 """
 
 import contextlib
+import base64
 import fnmatch
 import hashlib
 import http.client
@@ -151,6 +164,16 @@ CALL_TIMEOUT = 30.0     # seconds: one tools/call round
 CONFIG_NAME = "config.json"
 CACHE_NAME = "cache.json"
 RESOURCE_BYTES = 48000   # one rendered resource read: text cut to this size
+# Images a tool result may carry, and the byte cap on each: the same shape
+# the host enforces, checked here first so the model reads why a picture is
+# missing instead of the whole call failing.
+MAX_ATTACHMENTS = 4
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+ATTACHMENT_EXTS = {"image/png": ".png", "image/jpeg": ".jpg",
+                   "image/webp": ".webp", "image/gif": ".gif"}
+# The host's user dir, learned from the initialize params; a direct run falls
+# back to the environment the host itself honors.
+USER_DIR = None
 PROTOCOL_VERSION = "2025-06-18"
 # versions the bridge knows how to speak; anything else fails the
 # handshake instead of running half-translated
@@ -219,6 +242,7 @@ class StdioTransport:
     def __init__(self, name, spec):
         self.name = name
         self.spec = spec
+        self.owner = None         # the Server this child answers for
         self.proc = None
         self.wlock = threading.Lock()
         self.next_id = 0
@@ -306,6 +330,15 @@ class StdioTransport:
                 if msg.get("method") == "notifications/tools/list_changed":
                     self.list_changed = True
                 continue
+            if msg.get("method") is not None:
+                # a request the server sent us (elicitation, roots, ping):
+                # unanswered, the server waits for a reply that never comes
+                if self.owner is None:
+                    log(f"{self.name}: server request '{msg.get('method')}' "
+                        "has no owning server; ignored")
+                else:
+                    self.owner.answer_server_request(msg)
+                continue
             with self.plock:
                 waiter = self.pending.pop(rid, None)
             if waiter:
@@ -378,6 +411,16 @@ class StdioTransport:
             log(f"{self.name}: {method} error: {result['__error__']}")
             return None
         return result
+
+    def write_frame(self, frame):
+        """Write one raw JSON-RPC frame: the reply path for a request the
+        server sent us (it carries no params and no timeout of its own)."""
+        try:
+            with self.wlock:
+                self.proc.stdin.write((json.dumps(frame) + "\n").encode())
+                self.proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
     def notify(self, method, params, timeout=None, cancel=None):
         frame = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -768,6 +811,55 @@ class Server:
         self.has_resources = False   # set by the handshake, or by the cache entry
         self.init_timeout = self._deadline("init_timeout", INIT_TIMEOUT)
         self.call_timeout = self._deadline("call_timeout", CALL_TIMEOUT)
+        # MCP elicitation is a consent form the host cannot render — yak's
+        # prompt surface is the tool-approval gate — so consent is a per-entry
+        # decision, declined by default and counted so a call can report it.
+        self.elicitation = self._consent("elicitation")
+        self.elicitation_declines = 0
+
+    def _consent(self, key):
+        """`"accept"` or `"decline"` for a server-initiated consent form; a
+        wrong value fails loudly instead of guessing a human's answer."""
+        value = self.spec.get(key, "decline")
+        if value not in ("accept", "decline"):
+            raise RuntimeError(
+                f"server '{self.name}': {key} must be \"accept\" or \"decline\"")
+        return value
+
+    def answer_server_request(self, msg):
+        """Answer a request the server sent us (stdio transport). Elicitation
+        is declined unless this entry opted in; roots and ping get the empty
+        answers a client without those surfaces gives; anything else is a
+        JSON-RPC `method not found`, so the server fails instead of waiting
+        for a reply that will never come."""
+        method = msg.get("method")
+        rid = msg.get("id")
+        if self.transport is None or not hasattr(self.transport, "write_frame"):
+            log(f"{self.name}: server request '{method}' over HTTP is not "
+                "answerable from this transport; ignored")
+            return
+        if method == "elicitation/create":
+            if self.elicitation == "accept":
+                params = msg.get("params") or {}
+                result = {"action": "accept",
+                          "content": schema_defaults(params.get("requestedSchema"))}
+            else:
+                result = {"action": "decline"}
+                self.elicitation_declines += 1
+                log(f"{self.name}: declined an elicitation (consent form); set "
+                    "\"elicitation\": \"accept\" on its config entry to answer "
+                    "these automatically")
+        elif method == "roots/list":
+            result = {"roots": []}
+        elif method == "ping":
+            result = {}
+        else:
+            self.transport.write_frame({"jsonrpc": "2.0", "id": rid,
+                                        "error": {"code": -32601,
+                                                  "message": f"{method} is not "
+                                                             "supported by the mcp bridge"}})
+            return
+        self.transport.write_frame({"jsonrpc": "2.0", "id": rid, "result": result})
 
     def _deadline(self, key, default):
         """A per-entry deadline override in seconds; a bad value fails
@@ -837,6 +929,7 @@ class Server:
             if not isinstance(cmd, str) or not cmd:
                 raise RuntimeError("entry has no command")
             self.transport = StdioTransport(self.name, self.spec)
+            self.transport.owner = self
         else:
             raise RuntimeError("entry needs 'command' (stdio) or 'url' (http)")
         self.transport.open()
@@ -987,13 +1080,16 @@ class Server:
 
 
 def text_of(result):
-    """Flatten a tools/call result to text. Text passes through; images
-    and audio stay behind as typed markers; a resource_link or an embedded
-    resource is rendered by uri and text so the model can follow up through
-    the resource tools. structuredContent rides after the content blocks.
-    Returns (text, is_error): an isError result keeps its content, since
-    the content is what the server wanted the model to see."""
+    """Flatten a tools/call result to text. Text passes through; audio stays
+    behind as a typed marker; an image block is handed back for saving, since
+    the host attaches images to the result as vision input; a resource_link
+    or an embedded resource is rendered by uri and text so the model can
+    follow up through the resource tools. structuredContent rides after the
+    content blocks. Returns (text, is_error, images), where images is a list
+    of (mimeType, base64 data) in content order. An isError result keeps its
+    content, since the content is what the server wanted the model to see."""
     out = []
+    images = []
     for block in (result or {}).get("content") or []:
         if not isinstance(block, dict):
             continue
@@ -1010,9 +1106,15 @@ def text_of(result):
                 out.append(f"[resource {inner.get('uri', '?')} — blob left on the server]")
             else:
                 out.append("[resource]")
-        elif btype in ("image", "audio"):
+        elif btype == "image":
             mime = block.get("mimeType")
-            out.append(f"[{btype}{f' {mime}' if isinstance(mime, str) else ''} omitted]")
+            data = block.get("data")
+            if isinstance(data, str) and data:
+                images.append((mime if isinstance(mime, str) else "", data))
+            else:
+                out.append(f"[image{_mime_tag(mime)} omitted: the block carries no data]")
+        elif btype == "audio":
+            out.append(f"[audio{_mime_tag(block.get('mimeType'))} omitted]")
         else:
             out.append(f"[{btype or 'content'}]")
     text = "\n".join(out)
@@ -1022,7 +1124,113 @@ def text_of(result):
         if len(piece) > RESOURCE_BYTES:
             piece = piece[:RESOURCE_BYTES] + " …[structuredContent truncated]"
         text = f"{text}\n[structuredContent]\n{piece}" if text else piece
-    return text, bool((result or {}).get("isError"))
+    return text, bool((result or {}).get("isError")), images
+
+
+def _mime_tag(mime):
+    return f" {mime}" if isinstance(mime, str) and mime else ""
+
+
+def schema_defaults(schema):
+    """The content an auto-accepted elicitation answers with: each requested
+    property's declared default, else the first enum value, else its type's
+    zero value. An entry that opted into `"elicitation": "accept"` already
+    made the consent decision, so a form without defaults is filled rather
+    than refused."""
+    props = (schema or {}).get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return {}
+    out = {}
+    for key, field in props.items():
+        if not isinstance(field, dict):
+            continue
+        if "default" in field:
+            out[key] = field["default"]
+        elif isinstance(field.get("enum"), list) and field["enum"]:
+            out[key] = field["enum"][0]
+        else:
+            out[key] = {"boolean": False, "string": "", "number": 0,
+                        "integer": 0, "array": [], "object": {}}.get(
+                            field.get("type"), "")
+    return out
+
+
+def attachment_dir():
+    """Where a saved image goes: the host's tmp dir, which the thread store's
+    paths point back into and the weekly sweep owns (owner 0700)."""
+    root = USER_DIR or os.environ.get("YAK_USER_PATH") or os.path.join(
+        os.path.expanduser("~"), ".yak")
+    path = os.path.join(root, "tmp")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def save_images(server, images):
+    """Write image blocks under `attachment_dir()` and report what could not
+    ride. Returns (paths, notes): a note is a sentence for the model, so a
+    picture it cannot see is never a silent gap."""
+    paths, notes = [], []
+    if not images:
+        return paths, notes
+    try:
+        target = attachment_dir()
+    except OSError as e:
+        return [], [f"[{len(images)} image(s) omitted: {target_note(e)}]"]
+    for index, (mime, data) in enumerate(images):
+        label = f"image {index + 1}"
+        if len(paths) >= MAX_ATTACHMENTS:
+            notes.append(f"[{label} and the rest omitted: a tool result carries "
+                         f"at most {MAX_ATTACHMENTS} images]")
+            break
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (ValueError, TypeError):
+            notes.append(f"[{label}{_mime_tag(mime)} omitted: its data is not valid base64]")
+            continue
+        if len(raw) > MAX_ATTACHMENT_BYTES:
+            notes.append(f"[{label}{_mime_tag(mime)} omitted: {len(raw) // 1024} KiB is over "
+                         f"the {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB cap]")
+            continue
+        ext = ATTACHMENT_EXTS.get((mime or "").lower())
+        if ext is None:
+            notes.append(f"[{label}{_mime_tag(mime)} omitted: the model APIs accept "
+                         "png/jpeg/webp/gif]")
+            continue
+        name = f"mcp-{_slug(server)}-{os.urandom(8).hex()}{ext}"
+        path = os.path.join(target, name)
+        try:
+            # O_EXCL: a fresh name per capture, never an overwrite of a
+            # screenshot an older thread still points at. O_BINARY: Windows
+            # opens the descriptor in text mode otherwise, and a 0x0A byte
+            # inside a PNG would come back rewritten as CRLF.
+            fd = os.open(path,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_BINARY", 0), 0o600)
+        except OSError as e:
+            notes.append(f"[{label}{_mime_tag(mime)} omitted: {target_note(e)}]")
+            continue
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+        except OSError as e:
+            notes.append(f"[{label}{_mime_tag(mime)} omitted: {target_note(e)}]")
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        paths.append(path)
+    return paths, notes
+
+
+def _slug(name):
+    """A filename-safe stand-in for a server name (one segment, never a path)."""
+    keep = re.sub(r"[^A-Za-z0-9._-]+", "-", name or "server").strip("-.")
+    return keep or "server"
+
+
+def target_note(error):
+    return f"the attachment directory is unusable ({error})"
 
 
 def load_config():
@@ -1346,6 +1554,7 @@ def command_exists(cmd):
 
 
 def main():
+    global USER_DIR
     cfg = load_config()
     cache = load_cache()
     servers = {}
@@ -1661,6 +1870,7 @@ def main():
             cache_live_listing(srv, token)
             if token.is_set():
                 return
+            declines_before = srv.elicitation_declines
             result = srv.request_retrying(
                 "tools/call",
                 {"name": tname, "arguments": call_args},
@@ -1689,10 +1899,27 @@ def main():
                 refresh_listing(srv, token)
             except Exception as e:
                 log(f"{sname}: cache refresh failed: {e}")
-            text, is_error = text_of(result)
+            text, is_error, images = text_of(result)
+            paths, notes = save_images(sname, images)
+            declined = srv.elicitation_declines - declines_before
+            if declined:
+                # the server asked a human something mid-call; the model has
+                # to know why the picture stayed missing or the app unapproved
+                notes.append(
+                    f"[mcp server '{sname}' asked for consent {declined} time(s) "
+                    "during this call and the bridge declined: approve it in the "
+                    "server's own settings, or set \"elicitation\": \"accept\" on "
+                    f"its entry in {CONFIG_NAME} and reload]")
+            if notes:
+                text = "\n".join([text] + notes) if text else "\n".join(notes)
             # an isError result keeps its content as the tool output: the
-            # content is the failure the server wanted the model to see
-            reply({"id": mid, "result": text})
+            # content is the failure the server wanted the model to see.
+            # Images ride the host's attachment envelope, so a screenshot
+            # reaches the model instead of a marker.
+            if paths:
+                reply({"id": mid, "result": {"text": text, "attachments": paths}})
+            else:
+                reply({"id": mid, "result": text})
             if is_error:
                 log(f"{sname}__{tname} reported an error")
         finally:
@@ -1782,6 +2009,9 @@ def main():
         mid, kind = msg.get("id"), msg.get("type")
         if not initialized:
             if kind == "initialize":
+                params = msg.get("params") or {}
+                if isinstance(params.get("user_dir"), str) and params["user_dir"]:
+                    USER_DIR = params["user_dir"]
                 reply({"id": mid, "result": {
                     "tools": [{k: v for k, v in t.items()
                                if k not in ("server", "tool")} for t in tools],

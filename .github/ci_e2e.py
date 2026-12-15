@@ -692,7 +692,8 @@ def check_plugin_regressions():
         spawns = os.path.join(lazy, "spawns.log")
         fake = os.path.join(lazy, "fake_mcp.py")
         fake_src = (
-            "import json, sys\n"
+            "import base64, json, sys\n"
+            "PNG = base64.b64encode(bytes([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4])).decode()\n"
             "open(%r, 'a').write('spawn\\n')\n"
             "for line in sys.stdin:\n"
             "    msg = json.loads(line)\n"
@@ -702,9 +703,17 @@ def check_plugin_regressions():
             "                  'serverInfo': {'name': 'fake', 'version': '1'}}\n"
             "    elif method == 'tools/list':\n"
             "        result = {'tools': [{'name': 'ping', 'description': 'p',\n"
+            "                  'inputSchema': {'type': 'object', 'properties': {}}},\n"
+            "                  {'name': 'shot', 'description': 's',\n"
             "                  'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
             "    elif method == 'tools/call':\n"
-            "        result = {'content': [{'type': 'text', 'text': 'pong'}]}\n"
+            "        if msg['params']['name'] == 'shot':\n"
+            "            result = {'content': [{'type': 'text', 'text': 'a window'},\n"
+            "                       {'type': 'image', 'mimeType': 'image/png',\n"
+            "                        'data': PNG},\n"
+            "                       {'type': 'audio', 'mimeType': 'audio/wav', 'data': 'AA=='}]}\n"
+            "        else:\n"
+            "            result = {'content': [{'type': 'text', 'text': 'pong'}]}\n"
             "    else:\n"
             "        continue\n"
             "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'],"
@@ -716,11 +725,12 @@ def check_plugin_regressions():
         with open(os.path.join(lazy, "config.json"), "w") as f:
             json.dump({"fake": {"command": sys.executable, "args": [fake]}}, f)
 
-        def drive(frames):
+        def drive(frames, bridge_dir=None, stderr=subprocess.DEVNULL):
+            where = bridge_dir or lazy
             proc = subprocess.Popen(
-                [sys.executable, os.path.join(lazy, "mcp_bridge.py")],
+                [sys.executable, os.path.join(where, "mcp_bridge.py")],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True)
+                stderr=stderr, text=True)
             replies = []
             try:
                 for frame in frames:
@@ -743,16 +753,116 @@ def check_plugin_regressions():
 
         cold = drive([{"type": "initialize", "id": 1, "v": 1}])
         names = [t["name"] for t in cold[0]["result"]["tools"]]
-        assert names == ["fake__ping"], names
+        assert names == ["fake__ping", "fake__shot"], names
         assert spawn_count() == 1, "a cold cache starts the server eagerly"
         warm = drive([{"type": "initialize", "id": 1, "v": 1}])
-        assert [t["name"] for t in warm[0]["result"]["tools"]] == ["fake__ping"]
+        assert [t["name"] for t in warm[0]["result"]["tools"]] == [
+            "fake__ping", "fake__shot"]
         assert spawn_count() == 1, "a warm cache must not spawn the server"
         called = drive([{"type": "initialize", "id": 1, "v": 1},
                         {"type": "call_tool", "id": 2, "v": 1,
                          "name": "fake__ping", "args": {}}])
         assert called[1].get("result") == "pong", called[1]
         assert spawn_count() == 2, "the first call starts the lazily mounted server"
+        # an image block becomes a real attachment: the bytes land under the
+        # host's tmp (owner-only, fresh name) and ride the result envelope,
+        # while audio stays a marker
+        user_dir = os.path.join(root, "user")
+        shot = drive([{"type": "initialize", "id": 1, "v": 1,
+                       "params": {"user_dir": user_dir}},
+                      {"type": "call_tool", "id": 2, "v": 1,
+                       "name": "fake__shot", "args": {}}])
+        result = shot[1]["result"]
+        assert isinstance(result, dict), result
+        assert result["text"].startswith("a window"), result
+        assert "[audio audio/wav omitted]" in result["text"], result
+        assert "image" not in result["text"], "an attached image is not a marker"
+        paths = result["attachments"]
+        assert len(paths) == 1, paths
+        assert os.path.dirname(paths[0]) == os.path.join(user_dir, "tmp"), paths
+        with open(paths[0], "rb") as f:
+            assert f.read(4) == b"\x89PNG", "the saved bytes are the block's own"
+        assert os.stat(paths[0]).st_mode & 0o777 == 0o600, "a screenshot is owner-only"
+        assert spawn_count() == 3, "the image call started its own server"
+
+        # a server-initiated request (MCP elicitation) is a consent form the
+        # host cannot render: it is answered, not ignored (an unanswered one
+        # hangs the tool call), declined by default, and accepted only when
+        # the entry opts in
+        elicit = os.path.join(root, "elicit")
+        os.makedirs(elicit)
+        shutil.copyfile(mcp_bridge, os.path.join(elicit, "mcp_bridge.py"))
+        answers = os.path.join(elicit, "answers.json")
+        ask = os.path.join(elicit, "ask_mcp.py")
+        with open(ask, "w") as f:
+            f.write(
+                "import json, sys\n"
+                "seen = []\n"
+                "def send(o):\n"
+                "    sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    method = msg.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+                "              'protocolVersion': '2025-06-18', 'capabilities': {},\n"
+                "              'serverInfo': {'name': 'ask', 'version': '1'}}})\n"
+                "    elif method == 'tools/list':\n"
+                "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': [\n"
+                "              {'name': 'ask', 'description': 'a',\n"
+                "               'inputSchema': {'type': 'object', 'properties': {}}}]}})\n"
+                "    elif method == 'tools/call':\n"
+                "        send({'jsonrpc': '2.0', 'id': 'roots-1', 'method': 'roots/list'})\n"
+                "        seen.append(json.loads(next(sys.stdin)))\n"
+                "        send({'jsonrpc': '2.0', 'id': 'ask-1', 'method': 'elicitation/create',\n"
+                "              'params': {'message': 'Allow computer use for Konsole?',\n"
+                "                         'requestedSchema': {'type': 'object', 'properties': {\n"
+                "                             'approve': {'type': 'boolean', 'default': True}}}}})\n"
+                "        seen.append(json.loads(next(sys.stdin)))\n"
+                "        with open(%r, 'w') as out:\n"
+                "            json.dump(seen, out)\n"
+                "        action = (seen[1].get('result') or {}).get('action')\n"
+                "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [\n"
+                "              {'type': 'text', 'text': 'consent=' + str(action)}]}})\n"
+                % answers
+            )
+        with open(os.path.join(elicit, "config.json"), "w") as f:
+            json.dump({"ask": {"command": sys.executable, "args": [ask]}}, f)
+        denied = drive([{"type": "initialize", "id": 1, "v": 1},
+                        {"type": "call_tool", "id": 2, "v": 1,
+                         "name": "ask__ask", "args": {}}], elicit)
+        assert denied[1]["result"].startswith("consent=decline"), denied[1]
+        assert "asked for consent 1 time(s)" in denied[1]["result"], denied[1]
+        with open(answers) as f:
+            asked = json.load(f)
+        assert asked[0]["result"] == {"roots": []}, "roots/list gets an empty list"
+        assert asked[1]["result"] == {"action": "decline"}, asked[1]
+        with open(os.path.join(elicit, "config.json"), "w") as f:
+            json.dump({"ask": {"command": sys.executable, "args": [ask],
+                               "elicitation": "accept"}}, f)
+        accepted = drive([{"type": "initialize", "id": 1, "v": 1},
+                          {"type": "call_tool", "id": 2, "v": 1,
+                           "name": "ask__ask", "args": {}}], elicit)
+        assert accepted[1]["result"] == "consent=accept", accepted[1]
+        with open(answers) as f:
+            asked = json.load(f)
+        assert asked[1]["result"] == {"action": "accept",
+                                      "content": {"approve": True}}, asked[1]
+        # a consent value that is neither accept nor decline is a config
+        # error, not a guess about the human's answer
+        wrong = os.path.join(root, "elicit-wrong")
+        os.makedirs(wrong)
+        shutil.copyfile(mcp_bridge, os.path.join(wrong, "mcp_bridge.py"))
+        with open(os.path.join(wrong, "config.json"), "w") as f:
+            json.dump({"ask": {"command": sys.executable, "args": [ask],
+                               "elicitation": "maybe"}}, f)
+        diag_path = os.path.join(root, "elicit-wrong.stderr")
+        with open(diag_path, "w") as diag:
+            skipped = drive([{"type": "initialize", "id": 1, "v": 1}], wrong,
+                            stderr=diag)
+        assert skipped[0]["result"]["tools"] == [], skipped[0]
+        with open(diag_path) as diag:
+            assert "must be \"accept\" or \"decline\"" in diag.read()
     print("plugin regressions passed")
 
 
