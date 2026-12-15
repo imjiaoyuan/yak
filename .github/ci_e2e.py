@@ -782,7 +782,9 @@ def check_plugin_regressions():
         assert os.path.dirname(paths[0]) == os.path.join(user_dir, "tmp"), paths
         with open(paths[0], "rb") as f:
             assert f.read(4) == b"\x89PNG", "the saved bytes are the block's own"
-        assert os.stat(paths[0]).st_mode & 0o777 == 0o600, "a screenshot is owner-only"
+        # the 0600 is POSIX file-mode semantics; Windows carries no mode bits
+        if os.name != "nt":
+            assert os.stat(paths[0]).st_mode & 0o777 == 0o600, "a screenshot is owner-only"
         assert spawn_count() == 3, "the image call started its own server"
 
         # a server-initiated request (MCP elicitation) is a consent form the
