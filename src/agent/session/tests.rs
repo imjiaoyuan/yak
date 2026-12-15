@@ -1692,6 +1692,7 @@ fn json_events_name_every_update() {
                 summary: "ok".into(),
                 is_error: false,
                 duration: std::time::Duration::from_millis(1500),
+                attachments: Vec::new(),
             },
             json!({"type": "tool_end", "summary": "ok", "is_error": false, "durationMs": 1500}),
         ),
@@ -1833,5 +1834,51 @@ fn rebuild_reapplies_the_tools_filter_and_fails_closed_on_a_removed_lazy_target(
         out.content.contains("no lazy extension tools match"),
         "{}",
         out.content
+    );
+}
+
+/// A tool that produces images asks the session first: a text-only model
+/// turns a screenshot into an "image omitted" note, so the capability has to
+/// be visible to the plugin before it captures anything.
+#[test]
+fn extension_context_reports_whether_the_model_takes_images() {
+    let mut session = tight_session(vec![Msg::user("hello")]);
+    let model = |provider: &str, model_id: &str| crate::providers::ResolvedModel {
+        provider_name: provider.to_string(),
+        kind: "openai".to_string(),
+        base_url: String::new(),
+        api_key: None,
+        model_id: model_id.to_string(),
+        context_window: None,
+        options: Vec::new(),
+    };
+    session.model = Some(model("deepseek", "deepseek-v4-pro"));
+    assert_eq!(session.context_json()["images"], false);
+    session.model = Some(model("anthropic", "claude-sonnet-4-5"));
+    assert_eq!(session.context_json()["images"], true);
+}
+
+/// The `--json` tool_end event names the images a call produced — metadata
+/// only, since a supervising process reads the path, not a base64 payload.
+#[test]
+fn tool_end_json_names_attachments_without_their_bytes() {
+    let event = crate::agent::session::persistence::event_json(&AgentUpdate::ToolEnd {
+        summary: "shot".into(),
+        is_error: false,
+        duration: std::time::Duration::from_millis(10),
+        attachments: vec![crate::providers::Attachment {
+            mime_type: "image/png".into(),
+            base64_data: "AAAA".into(),
+            filename: Some("shot.png".into()),
+            path: Some("/tmp/shot.png".into()),
+            url: None,
+        }],
+    });
+    assert_eq!(event["type"], "tool_end");
+    assert_eq!(event["attachments"][0]["mime_type"], "image/png");
+    assert_eq!(event["attachments"][0]["path"], "/tmp/shot.png");
+    assert!(
+        event["attachments"][0].get("base64_data").is_none(),
+        "payloads never ride the event stream: {event}"
     );
 }

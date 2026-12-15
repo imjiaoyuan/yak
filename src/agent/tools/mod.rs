@@ -62,6 +62,17 @@ impl ToolOutput {
     pub fn is_error(&self) -> bool {
         self.error.is_some()
     }
+
+    /// Lift a result that also carries images (a screenshot, a rendered
+    /// chart): the text stays the model-visible output, the attachments ride
+    /// the next request as vision input.
+    pub fn with_attachments(
+        mut self,
+        attachments: Vec<crate::providers::Attachment>,
+    ) -> ToolOutput {
+        self.attachments = attachments;
+        self
+    }
 }
 
 /// Cap on previewed diff rows; the block folds beyond this.

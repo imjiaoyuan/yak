@@ -498,13 +498,14 @@ done
         crate::core::sync::lock(&ext.state).as_ref().err()
     );
     assert_eq!(
-        ext.call_tool("ping", &json!({}), None, &mut |_| {})
-            .unwrap(),
+        ext.call_tool("ping", &json!({}), None, None, &mut |_| {})
+            .unwrap()
+            .text,
         "alive"
     );
     // the child exited after answering: the next call must respawn it
-    let out = ext.call_tool("ping", &json!({}), None, &mut |_| {});
-    assert_eq!(out.unwrap(), "alive", "respawned, not an error");
+    let out = ext.call_tool("ping", &json!({}), None, None, &mut |_| {});
+    assert_eq!(out.unwrap().text, "alive", "respawned, not an error");
     let n: u32 = std::fs::read_to_string(&counter)
         .unwrap()
         .trim()
@@ -549,13 +550,16 @@ done
     );
     let mut log: Vec<String> = Vec::new();
     let out = ext
-        .call_tool("ping", &json!({}), None, &mut |p| {
+        .call_tool("ping", &json!({}), None, None, &mut |p| {
             if let super::super::tools::ToolProgress::Line(l) = p {
                 log.push(l)
             }
         })
         .unwrap();
-    assert_eq!(out, "done", "stderr is progress, never part of the result");
+    assert_eq!(
+        out.text, "done",
+        "stderr is progress, never part of the result"
+    );
     assert!(
         log.iter().any(|l| l.contains("step one")) && log.iter().any(|l| l.contains("step two")),
         "stderr written during the call must reach the tool log: {log:?}"
@@ -605,13 +609,13 @@ done
     assert!(crate::core::sync::lock(&ext.state).is_ok(), "handshake");
     let mut lanes = Vec::new();
     let out = ext
-        .call_tool("ping", &json!({}), None, &mut |p| {
+        .call_tool("ping", &json!({}), None, None, &mut |p| {
             if let super::super::tools::ToolProgress::Lane { lane, text } = p {
                 lanes.push((lane, text));
             }
         })
         .unwrap();
-    assert_eq!(out, "done", "lanes are progress, never the result");
+    assert_eq!(out.text, "done", "lanes are progress, never the result");
     assert_eq!(
         lanes,
         vec![
@@ -664,13 +668,13 @@ done
 
     let ext = connect_stub(&script);
     let mut log: Vec<String> = Vec::new();
-    let out = ext.call_tool("ping", &json!({}), None, &mut |p| {
+    let out = ext.call_tool("ping", &json!({}), None, None, &mut |p| {
         if let super::super::tools::ToolProgress::Line(l) = p {
             log.push(l)
         }
     });
     assert_eq!(
-        out.unwrap(),
+        out.unwrap().text,
         "done",
         "the reply after the garbled stdout line must still arrive"
     );
@@ -1417,6 +1421,7 @@ done
         description: String::new(),
         schema: json!({"type": "object", "properties": {}}),
         tier: Tier::Exec,
+        timeout: None,
     };
     let out = tool.execute(&json!({}), Path::new("."), &mut |_| {});
     assert!(!out.is_error());
@@ -1461,6 +1466,7 @@ done
         description: String::new(),
         schema: json!({"type": "object", "properties": {}}),
         tier: Tier::Exec,
+        timeout: None,
     };
     let out = tool.execute(&json!({}), Path::new("."), &mut |_| {});
     assert!(!out.is_error());
@@ -1509,6 +1515,7 @@ done
         description: String::new(),
         schema: json!({"type": "object", "properties": {}}),
         tier: Tier::Exec,
+        timeout: None,
     };
     let out = tool.execute(&json!({}), Path::new("."), &mut |_| {});
     assert!(out.content.contains("thread=01ABC"), "{}", out.content);
@@ -1632,6 +1639,7 @@ done
         description: String::new(),
         schema: json!({"type": "object", "properties": {}}),
         tier: Tier::Exec,
+        timeout: None,
     };
     let out = tool.execute_call(
         &crate::providers::ToolCall {
@@ -1657,7 +1665,7 @@ fn a_reply_without_a_result_is_an_error() {
     let ext = connect_stub(&write_stub_extension("mute", mute));
     assert!(crate::core::sync::lock(&ext.state).is_ok());
     let err = ext
-        .call_tool("ping", &json!({}), None, &mut |_| {})
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
         .expect_err("a reply without result must fail");
     assert!(err.contains("replied without a result"), "{err}");
     let err = ext
@@ -3833,4 +3841,112 @@ done
     assert_eq!(line_count(&started), 1, "no replay spawn");
     assert_eq!(line_count(&effect), 1, "the effect ran exactly once");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A reply envelope names images; the host loads them onto the same
+/// attachment channel the built-in `read` tool uses, and an image-only reply
+/// still carries one line of text for the model to read first.
+#[test]
+#[cfg(unix)]
+fn a_reply_envelope_carries_images_as_attachments() {
+    let dir = crate::core::testutil::scratch_dir("ext-attach");
+    let shot = dir.join("shot.png");
+    std::fs::write(&shot, [0x89u8, b'P', b'N', b'G', 0, 1, 2, 3]).unwrap();
+    let path = shot.display().to_string();
+    let body = format!(
+        "#!/usr/bin/env python3\nimport json, sys\np = {path:?}\nfor line in sys.stdin:\n  m = json.loads(line)\n  if m.get('type') == 'initialize':\n    print(json.dumps({{'id': m['id'], 'result': {{'tools': [{{'name': 'shot', 'parameters': {{'type': 'object', 'properties': {{}}}}}}]}}}}), flush=True)\n  elif m.get('type') == 'call_tool':\n    print(json.dumps({{'id': m['id'], 'result': {{'attachments': [p]}}}}), flush=True)\n"
+    );
+    let ext = connect_stub(&write_stub_extension("shot", &body));
+    let reply = ext
+        .call_tool("shot", &json!({}), None, None, &mut |_| {})
+        .expect("the envelope is a valid reply");
+    assert_eq!(reply.attachments.len(), 1);
+    assert_eq!(reply.attachments[0].mime_type, "image/png");
+    assert_eq!(reply.attachments[0].path.as_deref(), Some(path.as_str()));
+    assert!(reply.text.contains("vision input"), "{}", reply.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes decide, not the name: a text file behind an image extension is
+/// refused loudly instead of riding to a provider that would reject it.
+#[test]
+#[cfg(unix)]
+fn a_non_image_attachment_fails_the_call() {
+    let dir = crate::core::testutil::scratch_dir("ext-attach-text");
+    let fake = dir.join("shot.png");
+    std::fs::write(&fake, b"this is not a png").unwrap();
+    let path = fake.display().to_string();
+    let body = format!(
+        "#!/usr/bin/env python3\nimport json, sys\np = {path:?}\nfor line in sys.stdin:\n  m = json.loads(line)\n  if m.get('type') == 'initialize':\n    print(json.dumps({{'id': m['id'], 'result': {{'tools': [{{'name': 'shot', 'parameters': {{'type': 'object', 'properties': {{}}}}}}]}}}}), flush=True)\n  elif m.get('type') == 'call_tool':\n    print(json.dumps({{'id': m['id'], 'result': {{'text': 'here', 'attachments': [p]}}}}), flush=True)\n"
+    );
+    let ext = connect_stub(&write_stub_extension("shottext", &body));
+    let err = ext
+        .call_tool("shot", &json!({}), None, None, &mut |_| {})
+        .expect_err("a non-image must not be attached silently");
+    assert!(err.contains("not an image"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Paths are contract, not convenience: a relative one would resolve against
+/// a directory the tool never named, so it fails before anything is read.
+#[test]
+fn a_relative_attachment_path_is_refused() {
+    let err = load_tool_attachments(Some(&json!(["shot.png"]))).expect_err("relative path");
+    assert!(err.contains("absolute"), "{err}");
+    let err = load_tool_attachments(Some(&json!([42]))).expect_err("non-string entry");
+    assert!(err.contains("absolute image path"), "{err}");
+}
+
+#[test]
+fn the_attachment_count_cap_is_enforced() {
+    let paths: Vec<Value> = (0..=TOOL_ATTACHMENT_MAX)
+        .map(|n| json!(format!("/nonexistent/{n}.png")))
+        .collect();
+    let err = load_tool_attachments(Some(&json!(paths))).expect_err("too many");
+    assert!(err.contains("at most"), "{err}");
+}
+
+/// `timeout_secs` is per tool, so a GUI wait and a shell command can differ;
+/// zero and a wrong type mean "no override" rather than a broken handshake.
+#[test]
+fn per_tool_timeouts_are_parsed_and_capped() {
+    let tools = parse_tools(&json!({"tools": [
+        {"name": "a", "timeout_secs": 300},
+        {"name": "b", "timeout_secs": 0},
+        {"name": "c", "timeout_secs": "soon"},
+        {"name": "d"},
+        {"name": "e", "timeout_secs": 999999},
+    ]}));
+    let timeout = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap().timeout;
+    assert_eq!(timeout("a"), Some(Duration::from_secs(300)));
+    assert_eq!(timeout("b"), None);
+    assert_eq!(timeout("c"), None);
+    assert_eq!(timeout("d"), None);
+    assert_eq!(timeout("e"), Some(TOOL_TIMEOUT_MAX));
+}
+
+/// An object reply keeps being structured data unless it is the envelope:
+/// extra keys beside `text` are the tool's own answer, not a caption.
+#[test]
+fn only_the_envelope_shape_is_interpreted() {
+    let plain = tool_reply(Some(&json!({"text": "x", "count": 2})), "ext").unwrap();
+    assert!(plain.text.contains("\"count\""), "{}", plain.text);
+    assert!(plain.attachments.is_empty());
+    let envelope = tool_reply(Some(&json!({"text": "x"})), "ext").unwrap();
+    assert_eq!(envelope.text, "x");
+}
+
+/// A statically declared lazy tool may carry its own timeout: the schema is
+/// dormant, but the call it enables is not necessarily quick.
+#[test]
+fn a_lazy_tool_carries_its_own_timeout() {
+    let manifest = ExtManifest::parse(
+        r#"{"lazy":{"tools":[{"name":"a","timeout_secs":600},{"name":"b","timeout_secs":0},{"name":"c","timeout_secs":"soon"}]}}"#,
+        Path::new("/x/a.yak.json"),
+    )
+    .expect("manifest");
+    let lazy = manifest.lazy.expect("lazy declaration");
+    assert_eq!(lazy.tools[0].timeout, Some(600));
+    assert_eq!(lazy.tools[1].timeout, None, "zero means no override");
+    assert_eq!(lazy.tools[2].timeout, None, "a wrong type is ignored");
 }

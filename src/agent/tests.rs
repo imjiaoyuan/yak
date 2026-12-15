@@ -2309,3 +2309,127 @@ done
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A tool's image attachment reaches the next request as vision input: the
+/// extension envelope and the builtin `read` share this one channel, and an
+/// openai-compatible wire cannot carry it inside the tool message, so it
+/// rides a user message after the run of results.
+#[test]
+fn a_tool_result_image_reaches_the_next_request() {
+    use std::io::Write as _;
+    struct ShotTool;
+    impl tools::Tool for ShotTool {
+        fn name(&self) -> &str {
+            "shot"
+        }
+        fn tier(&self) -> super::approval::Tier {
+            super::approval::Tier::Read
+        }
+        fn description(&self) -> &str {
+            "shot"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn preview(&self, _args: &serde_json::Value) -> String {
+            "shot".into()
+        }
+        fn execute(
+            &self,
+            _args: &serde_json::Value,
+            _cwd: &std::path::Path,
+            _log: &mut dyn FnMut(tools::ToolProgress),
+        ) -> tools::ToolOutput {
+            tools::ToolOutput::ok("a window").with_attachments(vec![crate::providers::Attachment {
+                mime_type: "image/png".into(),
+                base64_data: crate::b64::encode(b"\x89PNG"),
+                filename: Some("shot.png".into()),
+                path: Some("/tmp/shot.png".into()),
+                url: None,
+            }])
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for n in 0..2 {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut connection);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                use std::io::BufRead as _;
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut request = vec![0; length.expect("request body length")];
+            use std::io::Read as _;
+            reader.read_exact(&mut request).unwrap();
+            requests.push(serde_json::from_slice::<serde_json::Value>(&request).unwrap());
+            let body = if n == 0 {
+                format!(
+                    "data: {}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                        {"index":0,"id":"c1","function":{"name":"shot","arguments":"{}"}}
+                    ]}}]})
+                )
+            } else {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n".to_string()
+            };
+            let _ = connection.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+        requests
+    });
+
+    let model = mock_model(port);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(ShotTool)];
+    let opts = test_opts();
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "screenshot it",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        deny_callbacks(),
+    )
+    .expect("an image tool result is not a failure");
+    let requests = server.join().unwrap();
+    assert_eq!(outcome.final_text, "done");
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().expect("messages");
+    let tool_message = messages
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("the tool message stays");
+    assert_eq!(
+        tool_message["content"], "a window",
+        "no image in the tool role"
+    );
+    let image = messages
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .find(|part| part["type"] == "image_url")
+        .expect("the image rides a user message");
+    assert!(
+        image["image_url"]["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+        "{image}"
+    );
+}

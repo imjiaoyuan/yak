@@ -131,6 +131,7 @@ A resident can opt into deferred startup with a `lazy` object in its sidecar. It
       "name": "lookup",
       "description": "Look up a record by its identifier",
       "tier": "read",
+      "timeout_secs": 600,
       "parameters": {
         "type": "object",
         "properties": {"id": {"type": "string"}},
@@ -141,7 +142,7 @@ A resident can opt into deferred startup with a `lazy` object in its sidecar. It
 }
 ```
 
-Discovery reads the declaration, not the runtime: no process starts and the individual schemas are not mounted. If any lazy tools exist, the host mounts two shared tools instead:
+Discovery reads the declaration, not the runtime: no process starts and the individual schemas are not mounted. A declaration carries the same per-tool knobs a live handshake does — `tier` and `timeout_secs` — because the call it enables is not necessarily quick (a GUI wait, a remote build). If any lazy tools exist, the host mounts two shared tools instead:
 
 - `extension_search` searches the static catalog by plugin/tool name and descriptions and returns matching argument schemas. Searching does not start plugins.
 - `extension_call` accepts `plugin`, `tool` and an `args` object. It validates the selected arguments, starts only that plugin, performs the normal `initialize` handshake, then forwards the call and session context. Subsequent calls reuse the process. A dispatched lazy call is never automatically replayed after a lost reply: its effect may already have happened. A later, separate call may restart the failed process.
@@ -277,7 +278,7 @@ Every request carries `id` (and `"v": 1`), every reply echoes it. Requests you d
    }}
 ```
 
-`parameters` is JSON Schema; `commands` and `events` may be empty lists or omitted. Each tool may carry an optional `"tier": "read" | "write" | "exec"` (default `exec`).
+`parameters` is JSON Schema; `commands` and `events` may be empty lists or omitted. Each tool may carry an optional `"tier": "read" | "write" | "exec"` (default `exec`) and an optional `"timeout_secs"` override for its own `call_tool` deadline (clamped to one hour; zero or a wrong type means "use the extension/default timeout").
 
 `params.user_dir` is the resolved yak user directory (honors `YAK_USER_PATH`), so an extension can find its global homes without guessing at `~`.
 
@@ -301,11 +302,22 @@ Tool names are registry-wide: a name that collides with a built-in or another ex
 
 `tool_call_id` is the model's own id for this call: key per-call state on it when several calls of your tool can be in flight (the read-only batch runs them concurrently). A script tool (`# --- yak-tool:`) does not see it: the host feeds those the arguments only.
 
-Every `call_tool` frame also carries the live session `context`, the same shape a `run_command` frame has: `thread` (the conversation's thread id — null until the first round persists, and always null under `--no-session`), `cwd`, `model` (bare id), `qualified_model` (`provider/model`), `context_tokens` (the same value as `context.tokens`), `context` (occupancy projection, below), `messages`, `turn` (the last persisted round's turn id; fresh on the round boundary, null otherwise), `usage`, `last_usage`, `tools` (count), `tool_names` (the selected tool names), `thinking`, `persist_error` (a transcript write failure, otherwise null) and `plugins`. Extensions that need the session read it here and never guess it: the thread store is not scanned by name or directory. The host refreshes the shared value at session build and task boundaries, `/clear` and `/resume`; each round also publishes the current turn id, thread id and any persistence error immediately, before subsequent tool calls or `agent_end`. The remaining fields are task-boundary snapshots, not a live model trace.
+Every `call_tool` frame also carries the live session `context`, the same shape a `run_command` frame has: `thread` (the conversation's thread id — null until the first round persists, and always null under `--no-session`), `cwd`, `model` (bare id), `qualified_model` (`provider/model`), `images` (whether the selected model accepts image input — a tool that captures screenshots reads this before it spends the capture), `context_tokens` (the same value as `context.tokens`), `context` (occupancy projection, below), `messages`, `turn` (the last persisted round's turn id; fresh on the round boundary, null otherwise), `usage`, `last_usage`, `tools` (count), `tool_names` (the selected tool names), `thinking`, `persist_error` (a transcript write failure, otherwise null) and `plugins`. Extensions that need the session read it here and never guess it: the thread store is not scanned by name or directory. The host refreshes the shared value at session build and task boundaries, `/clear` and `/resume`; each round also publishes the current turn id, thread id and any persistence error immediately, before subsequent tool calls or `agent_end`. The remaining fields are task-boundary snapshots, not a live model trace.
 
 The nested `context` object is also returned by RPC `get_state`: `tokens` (estimated current occupancy), `window` (model capacity or null), `percent` (unclamped occupancy percentage or null), `remaining` (capacity minus occupancy, floored at zero, or null), `compact_at` (effective automatic compaction threshold or null when off), `source` (`provider_calibrated` or `estimated`), `breakdown` (`system`, `tools`, `messages`, each a local token estimate) and `unpriced_attachments` (number of nonempty attachment payloads omitted from the local heuristic). Provider calibration includes cached input once, not as extra occupancy. The breakdown is independently estimated and need not sum to the calibrated total. All totals remain projections, not exact next-request counts; older hosts omit `context` entirely.
 
 The reply's `result` should be a string; a list lays out as **segments** — strings are text items, `{"text": .., "console": true}` items are console lines — with more than one text item each headed `==> text N/M <==` and console lines following in one `<console_output>` block. Any other JSON value is serialized as its pretty form. A string over the shared caps (2000 lines / 50 KB / a 12k-token estimate) is cut to the tail and the cut **marked in the text** (`[output truncated to fit the context window]`), exactly as the builtin tools mark theirs: the model must be able to tell a complete answer from a truncated one.
+
+A tool that produces pictures — a screenshot, a rendered chart — returns the **image envelope** instead:
+
+```json
+← {"id": 2, "result": {"text": "KWin: 2 windows, Konsole focused",
+                        "attachments": ["/home/me/.yak/tmp/shot-01H.png"]}}
+```
+
+`attachments` is a list of **absolute image paths**, at most 4 per result and 8 MiB each — on Windows that means drive-qualified (`C:\…`) or UNC (`\\host\share\…`), since a rooted-but-driveless path is not absolute there. They ride the same channel the builtin `read` tool uses: the host loads the bytes, sniffs the mime from them (never from the name), and the next request carries them as vision input — anthropic inside the tool result, openai-compatible in a user message after the run of results, and a text-only model as an `[image omitted …]` note. A relative path, a missing file, a non-image, an oversized image or a fifth attachment **fails the call loudly**; a tool result never resolves a path against a directory it did not name, and never drops an image silently. An envelope with `text` empty and images present still gets one line of text, because the model reads the result before it sees the pixels. An object with extra keys beside `text` is not an envelope: it is the tool's own structured answer and is shown whole.
+
+Screenshots belong in `~/.yak/tmp` (`context` names the user dir at `initialize`): the thread file stores an attachment's path as provenance, never its bytes, so a resumed thread reloads the image from that path. The directory is swept weekly, which is exactly how long a resumed screenshot stays readable — write a fresh file name per capture and never delete or reuse the path yourself.
 
 **`run_command`**: the user typed your `/command` (deadline 120s):
 
