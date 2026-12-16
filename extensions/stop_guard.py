@@ -14,8 +14,10 @@
 # human watching each round. (`workflow.py` is the automatic shape, when a
 # graph is what you want.)
 #
-# State lives in `~/.yak/goals.json` (0600), keyed by working directory, so
-# a goal survives restarts and two projects never see each other's goal.
+# State lives in `~/.yak/extensions/stop_guard/goals.json` (0600), keyed by
+# working directory, so a goal survives restarts and two projects never see
+# each other's goal. A pre-layout `~/.yak/goals.json` is moved into the
+# plugin home once, on first start.
 # Subagent children are ignored: their agent_end is a child's machinery,
 # not progress on your goal.
 #
@@ -37,8 +39,34 @@ met, reply with `DONE:` and a one-paragraph summary of what was accomplished.\
 """
 
 
+PLUGIN = "stop_guard"
+
+
+def home(user_dir):
+    base = user_dir or os.path.expanduser("~/.yak")
+    return os.path.join(base, "extensions", PLUGIN)
+
+
 def state_path(user_dir):
-    return os.path.join(user_dir or os.path.expanduser("~/.yak"), "goals.json")
+    return os.path.join(home(user_dir), "goals.json")
+
+
+def migrate_legacy(user_dir):
+    """Move the pre-layout `<user_dir>/goals.json` into the plugin home
+    once; an existing destination wins and nothing is ever deleted."""
+    base = user_dir or os.path.expanduser("~/.yak")
+    legacy = os.path.join(base, "goals.json")
+    target = state_path(user_dir)
+    if not os.path.isfile(legacy) or os.path.exists(target):
+        return
+    try:
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        os.replace(legacy, target)
+        print(f"stop_guard: moved {legacy} to {target}", file=sys.stderr,
+              flush=True)
+    except OSError as e:
+        print(f"stop_guard: cannot migrate {legacy}: {e}", file=sys.stderr,
+              flush=True)
 
 
 def load(user_dir):
@@ -81,6 +109,7 @@ def handle(msg, state):
     kind = msg.get("type")
     if kind == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
+        migrate_legacy(state["user_dir"])
         if "by_cwd" not in state:
             state.update(load(state["user_dir"]))
         return {"events": ["agent_end"], "commands": ["goal", "go"]}
