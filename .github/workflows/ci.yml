@@ -64,3 +64,5 @@ jobs:
         run: python .github/provider_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Workflow extension smoke
         run: python .github/wf_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+      - name: Workflow protocol smoke
+        run: python .github/wf_protocol_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
