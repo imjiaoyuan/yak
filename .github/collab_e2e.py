@@ -54,9 +54,10 @@ def check(binary):
             project, user = Path(temp) / "project", Path(temp) / "user"
             project.mkdir()
             user.mkdir()
-            home = project / ".yak" / "extensions" / "collab"
+            home = project / ".yak" / "extensions"
             home.mkdir(parents=True)
-            shutil.copy2(ROOT / "extensions/collab/main.py", home / "main.py")
+            plugin = home / "collab.py"
+            shutil.copy2(ROOT / "extensions/collab.py", plugin)
             (project / "shared.txt").write_text("original", encoding="utf-8")
             (user / "config.json").write_text(json.dumps({
                 "providers": {"mock": {"kind": "openai-compat",
@@ -68,7 +69,7 @@ def check(binary):
             for key in ("YAK_MODEL", "YAK_SESSION_ID", "YAK_SUBAGENT_DEPTH", "YAK_TEAM_BOARD",
                         "YAK_TEAM_NAME", "YAK_TEAM_ROLE"):
                 env.pop(key, None)
-            peer = subprocess.Popen([sys.executable, "-u", str(home / "main.py")],
+            peer = subprocess.Popen([sys.executable, "-u", str(plugin)],
                                     cwd=project, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, encoding="utf-8")

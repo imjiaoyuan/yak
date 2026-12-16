@@ -17,7 +17,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "extensions" / "collab" / "main.py"
+PLUGIN = ROOT / "extensions" / "collab.py"
 
 
 def load_plugin():
@@ -216,8 +216,8 @@ class CollabCase(TempProject):
         self.assertEqual(released, ["sub/file.txt"])
 
     def test_project_root_prefers_project_installed_plugin(self):
-        local = self.project / ".yak" / "extensions" / "collab" / "main.py"
-        global_plugin = self.user / "extensions" / "collab" / "main.py"
+        local = self.project / ".yak" / "extensions" / "collab.py"
+        global_plugin = self.user / "extensions" / "collab.py"
         outside = self.root / "outside"
         outside.mkdir()
         self.assertEqual(
@@ -559,9 +559,9 @@ class CollabCase(TempProject):
 
 class ProtocolTests(TempProject):
     def installed_plugin(self):
-        target = self.project / ".yak" / "extensions" / "collab"
+        target = self.project / ".yak" / "extensions"
         target.mkdir(parents=True, exist_ok=True)
-        entry = target / "main.py"
+        entry = target / "collab.py"
         shutil.copy2(PLUGIN, entry)
         return entry
 

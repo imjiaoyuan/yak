@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "extensions" / name / "main.py")
+    spec = importlib.util.spec_from_file_location(name, ROOT / "extensions" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -382,7 +382,7 @@ class ProtocolTests(unittest.TestCase):
         for name in ("session_search", "vector_search"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
                 frames = [{"v": 1, "id": 1, "type": "initialize", "params": {"user_dir": root}}, {"v": 1, "id": 2, "type": "call_tool", "name": name, "args": {"action": "reindex" if name == "session_search" else "list"}}, {"v": 1, "id": 3, "type": "call_tool", "name": name, "args": {"action": "invalid"}}, {"v": 1, "id": 4, "type": "shutdown"}]
-                run = subprocess.run([sys.executable, str(ROOT / "extensions" / name / "main.py")], input="".join(json.dumps(frame) + "\n" for frame in frames), capture_output=True, text=True, timeout=10)
+                run = subprocess.run([sys.executable, str(ROOT / "extensions" / f"{name}.py")], input="".join(json.dumps(frame) + "\n" for frame in frames), capture_output=True, text=True, timeout=10)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 replies = [json.loads(line) for line in run.stdout.splitlines()]
                 self.assertEqual(len(replies), 3)

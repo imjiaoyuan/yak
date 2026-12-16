@@ -4,11 +4,11 @@ Coordinate independent yak windows in the same project using Python's standard-l
 
 ## Install
 
-Copy this directory to `<project>/.yak/extensions/collab/`, then restart each participating window with a yak build supporting [`before_request`](../../docs/extensions.md#request-context). `/reload` installs the plugin into a running compatible build; it cannot upgrade an older binary.
+Copy `extensions/collab.py` to `<project>/.yak/extensions/collab.py`, then restart each participating window with a yak build supporting [`before_request`](extensions.md#request-context). `/reload` installs the plugin into a running compatible build; it cannot upgrade an older binary.
 
-A user-global installation at `~/.yak/extensions/collab/` also works: it uses the nearest `.yak` above the working directory, or the working directory itself when none exists. A project-local installation determines the root from its own installation path, so windows in project subdirectories share the same board.
+A user-global installation at `~/.yak/extensions/collab.py` also works: it uses the nearest `.yak` above the working directory, or the working directory itself when none exists. A project-local installation determines the root from its own installation path, so windows in project subdirectories share the same board.
 
-State lives in `<project>/.yak/extensions/collab/state.sqlite3`, with SQLite WAL sidecars beside it. On POSIX the plugin directory is private (0700), and database files use 0600. Updating the plugin means replacing `main.py`, not its database.
+State lives in `<project>/.yak/extensions/collab/state.sqlite3`, with SQLite WAL sidecars beside it. On POSIX the state directory is private (0700), and database files use 0600. Updating the plugin means replacing `collab.py`, not its database.
 
 ## Tool actions
 

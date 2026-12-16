@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """collab — project-local collaboration for concurrent yak windows.
 
-Install this directory as `<project>/.yak/extensions/collab/` or
-`~/.yak/extensions/collab/`, then `/reload` or restart yak. State always lives
-in `<project>/.yak/extensions/collab/state.sqlite3`; see README.md beside this
-file for actions, limits and failure semantics.
+Install this file as `<project>/.yak/extensions/collab.py` or
+`~/.yak/extensions/collab.py`, then `/reload` or restart yak. State always lives
+in `<project>/.yak/extensions/collab/state.sqlite3`; see docs/collab.md for
+actions, limits and failure semantics.
 
 The plugin registers one UUID window per resident process, heartbeats in a
 background thread, claims exact file paths before `write`/`edit` runs, and
@@ -112,13 +112,18 @@ def derive_project_root(cwd, user_dir, plugin_file):
     above cwd, else cwd. Never uses git."""
     cwd = os.path.realpath(cwd)
     plugin_dir = os.path.realpath(os.path.dirname(plugin_file))
-    user_plugin = (
-        os.path.realpath(os.path.join(user_dir, "extensions", "collab"))
-        if user_dir
-        else None
+    user_extensions = (
+        os.path.realpath(os.path.join(user_dir, "extensions")) if user_dir else None
     )
-    if plugin_dir != user_plugin and os.path.basename(plugin_dir) == "collab":
-        extensions = os.path.dirname(plugin_dir)
+    is_user_plugin = (
+        user_extensions is not None
+        and plugin_dir in (user_extensions, os.path.join(user_extensions, "collab"))
+    )
+    if not is_user_plugin:
+        if os.path.basename(plugin_dir) == "collab":
+            extensions = os.path.dirname(plugin_dir)
+        else:
+            extensions = plugin_dir
         yak = os.path.dirname(extensions)
         if os.path.basename(extensions) == "extensions" and os.path.basename(yak) == ".yak":
             return os.path.dirname(yak)
@@ -654,7 +659,7 @@ class Engine:
         self.user_dir = (
             canonical_root(user_dir) if user_dir else canonical_root(default_user_dir())
         )
-        self.plugin_dir = canonical_root(os.path.dirname(plugin_file))
+        self.plugin_path = canonical_root(plugin_file)
         self.state_dir = canonical_root(
             os.path.join(self.project_root, ".yak", "extensions", "collab")
         )
@@ -743,7 +748,7 @@ class Engine:
         return within(path, self.project_root)
 
     def _protected(self, path):
-        return within(path, self.state_dir) or within(path, self.plugin_dir)
+        return path == self.plugin_path or within(path, self.state_dir)
 
     def _claim_targets(self, cwd, raw_paths):
         if not isinstance(raw_paths, list) or not raw_paths:

@@ -35,8 +35,7 @@
 #
 # `/approval` prints the effective mode and the merged policies.
 #
-# Install into ~/.yak/extensions/approval/ (main.yak.json naming
-# `"entry": "approval"`). /reload to mount.
+# Install into ~/.yak/extensions/approval (the executable file), /reload.
 
 import json
 import os

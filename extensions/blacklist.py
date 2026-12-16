@@ -34,11 +34,9 @@
 # original renamed to `blacklist.migrated`); a project `.yak/blacklist` is
 # read in place. `/blacklist` prints the current rules summary.
 #
-# Install into ~/.yak/extensions/blacklist/ as a directory (main.yak.json
-# naming `"entry": "main.py"`, so the rules file can live beside the
-# script under its own name), or run main.py standalone from
-# ~/.yak/extensions/ — the rules home is
-# `<user_dir>/extensions/blacklist/blacklist` either way. /reload to mount.
+# Install into ~/.yak/extensions/blacklist.py (the executable file); the
+# rules home is `<user_dir>/extensions/blacklist/blacklist` either way.
+# /reload to mount.
 
 import json
 import os
@@ -438,13 +436,12 @@ def setup_rules(user_dir, cwd):
     rules = os.path.join(home, "blacklist")
     legacy = os.path.join(user_dir, "blacklist")
     if os.path.isfile(os.path.join(user_dir, "extensions", "blacklist")):
-        # a single-file install (`extensions/blacklist` as a file) collides
-        # with the data directory: discovery prefers the directory, so the
-        # fix is to install as extensions/blacklist/main.yak.json + main.py
+        # a legacy single-file install at extensions/blacklist collides
+        # with the rules directory; install it as extensions/blacklist.py
         sys.stderr.write(
             f"blacklist: {os.path.join(user_dir, 'extensions', 'blacklist')} is a "
             f"file, so the rules directory {home} cannot exist — install the "
-            f"extension as a directory (main.yak.json with \"entry\": \"main.py\")\n"
+            f"extension as extensions/blacklist.py\n"
         )
     try:
         os.makedirs(home, exist_ok=True)

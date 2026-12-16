@@ -36,7 +36,7 @@ Design notes:
   exec tool; the blacklist gate inspects any tool's `command` argument,
   so its hard refusals and ask-list cover `bash_bg` too.
 
-Install into ~/.yak/extensions/bash_bg/ (main.py is the entry), /reload.
+Install into ~/.yak/extensions/bash_bg.py, /reload.
 """
 
 import json
