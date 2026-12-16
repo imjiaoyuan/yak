@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """model_pin — a resident yak extension: no commands, one file.
 
-Copy to ~/.yak/extensions/model_pin, chmod +x, /reload. It listens to
+Copy to ~/.yak/extensions/model_pin.py, chmod +x, /reload. It listens to
 `agent_start` and writes `<cwd>: <model>` into `extensions/model_pin/pins.json` under the user directory
 —the table yak's startup model resolution already reads (the nearest
 pinned ancestor of cwd wins). Each non-subagent task thus records the model it ran on

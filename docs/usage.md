@@ -96,7 +96,7 @@ The check is lexical: a command a shell builds at runtime is not seen, and neith
 
 ## Tools
 
-Four built-ins: `read`, `write`, `edit`, `bash`. The agent picks them itself; `--tools` narrows the set: plain names or `*` patterns (`read,grep`, `re*`) replace the default set wholesale, while `+name`/`-name` entries edit it in place (`-bash,-edit` runs with the write tools off; `+read` adds `read` back). A pattern must match a whole tool name, mixing the two forms is refused, and an unknown plain name is an error that lists what exists. The `plan` checklist tool (the former `update_plan`), the `ls` listing tool, the `grep`/`glob` search pair, the `memory` tool (the former `remember`) and the `webfetch` page fetcher ship as [`extensions/`](https://github.com/imjiaoyuan/yak/tree/main/extensions) `plan`, `ls`, `search`, `memory` and `webfetch` — copy them into `~/.yak/extensions/` (or the project's `.yak/extensions/`) and they mount like the built-ins (`memory` is write-tier, `webfetch` exec-tier, the others read).
+Four built-ins: `read`, `write`, `edit`, `bash`. The agent picks them itself; `--tools` narrows the set: plain names or `*` patterns (`read,grep`, `re*`) replace the default set wholesale, while `+name`/`-name` entries edit it in place (`-bash,-edit` runs with the write tools off; `+read` adds `read` back). A pattern must match a whole tool name, mixing the two forms is refused, and an unknown plain name is an error that lists what exists. The `plan` checklist tool (the former `update_plan`), the `ls` listing tool, the `grep`/`glob` search pair, the `memory` tool (the former `remember`) and the `webfetch` page fetcher ship as [`extensions/`](https://github.com/imjiaoyuan/yak/tree/main/extensions) `plan`, `ls`, `search`, `memory.py` and `webfetch` — copy them into `~/.yak/extensions/` (or the project's `.yak/extensions/`) and they mount like the built-ins (`memory` is write-tier, `webfetch` exec-tier, the others read).
 
 Tool calls are timed: the whole call's clock runs in the spinner row while it executes (streamed output beyond the first lines folds into that row as a `+N lines` phase, so the clock stays visible through chatty tools), and `--json` carries `durationMs` on each `tool_end`. Calls in the read-only batch share one clock: every concurrent call reports the batch's span.
 
@@ -189,8 +189,8 @@ The optional [`evolve`](../extensions/evolve/) extension reviews completed user 
 From a checkout, install the current versions together (back up any locally modified extension code first):
 
 ```bash
-mkdir -p ~/.yak/extensions/{memory,skills,evolve}
-cp extensions/memory ~/.yak/extensions/memory/main.py
+mkdir -p ~/.yak/extensions/skills ~/.yak/extensions/evolve
+cp extensions/memory.py ~/.yak/extensions/memory.py
 cp extensions/skills/main.py ~/.yak/extensions/skills/main.py
 cp extensions/evolve/{main.py,review.py,worker.py} ~/.yak/extensions/evolve/
 cp -r extensions/_learning ~/.yak/extensions/_learning

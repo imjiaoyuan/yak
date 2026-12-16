@@ -282,9 +282,9 @@ def model_default_lane(binary, env):
                 original_pins = f.read()
             if enabled:
                 extensions = os.path.join(user, "extensions")
-                source = os.path.join(os.path.dirname(__file__), "..", "extensions", "model_pin")
-                target = os.path.join(extensions, "model_pin", "main.py")
-                shutil.copyfile(source, target)
+                source = os.path.join(os.path.dirname(__file__), "..", "extensions", "model_pin.py")
+                target = os.path.join(extensions, "model_pin.py")
+                shutil.copy2(source, target)
             child_env = dict(env, YAK_USER_PATH=user)
             child_env.pop("YAK_MODEL", None)
             OUT.clear()
