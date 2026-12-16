@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-# A usage ledger: every `turn_end` appends one line to `~/.yak/usage.jsonl`,
+# A usage ledger: every `turn_end` appends one line to
+# `~/.yak/extensions/usage_tracker/usage.jsonl` (a pre-layout
+# `~/.yak/usage.jsonl` is moved into the plugin home once, on first start),
 # and `/usage [today|month|all]` totals the ledger — tokens by model and
 # (when prices are known) an estimated cost. The shape every provider
 # reports rides the event as `usage: [input, output, cached, cached_write?]`
@@ -24,6 +26,7 @@ import threading
 from datetime import datetime, timezone
 
 LEDGER = "usage.jsonl"
+PLUGIN = "usage_tracker"
 
 # USD per million tokens by model-name substring; absent keys mean "no
 # price known — report tokens only". Or drop a prices.json beside the script.
@@ -32,8 +35,31 @@ PRICES = {}
 _lock = threading.Lock()
 
 
+def home(user_dir):
+    base = user_dir or os.path.expanduser("~/.yak")
+    return os.path.join(base, "extensions", PLUGIN)
+
+
 def ledger_path(user_dir):
-    return os.path.join(user_dir or os.path.expanduser("~/.yak"), LEDGER)
+    return os.path.join(home(user_dir), LEDGER)
+
+
+def migrate_legacy(user_dir):
+    """Move the pre-layout `<user_dir>/usage.jsonl` into the plugin home
+    once; an existing destination wins and nothing is ever deleted."""
+    base = user_dir or os.path.expanduser("~/.yak")
+    legacy = os.path.join(base, LEDGER)
+    target = ledger_path(user_dir)
+    if not os.path.isfile(legacy) or os.path.exists(target):
+        return
+    try:
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        os.replace(legacy, target)
+        print(f"usage_tracker: moved {legacy} to {target}", file=sys.stderr,
+              flush=True)
+    except OSError as e:
+        print(f"usage_tracker: cannot migrate {legacy}: {e}", file=sys.stderr,
+              flush=True)
 
 
 def prices_path():
@@ -169,6 +195,7 @@ def handle(msg, state):
     kind = msg.get("type")
     if kind == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
+        migrate_legacy(state["user_dir"])
         return {"events": ["agent_start", "turn_end"], "commands": ["usage"]}
     if kind == "event":
         params = msg.get("params") or {}

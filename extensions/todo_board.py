@@ -4,8 +4,10 @@
 # as the built-in `plan` — and while a write is in flight the board is
 # rendered as a lane row ("2/5 done · next: …"), the same live surface
 # subagent.py drives. Unlike `plan`, the board survives across tasks and
-# sessions: state lives in `~/.yak/todos.json` keyed by working directory
-# (0600, atomic replace), so `/todos` shows what was left open here.
+# sessions: state lives in `~/.yak/extensions/todo_board/todos.json` keyed
+# by working directory (0600, atomic replace), so `/todos` shows what was
+# left open here. A pre-layout `~/.yak/todos.json` is moved into the plugin
+# home once, on first start.
 #
 # Commands:
 #   /todos          the board as it stands (or "no open todos")
@@ -21,8 +23,34 @@ import os
 import sys
 
 
+PLUGIN = "todo_board"
+
+
+def home(user_dir):
+    base = user_dir or os.path.expanduser("~/.yak")
+    return os.path.join(base, "extensions", PLUGIN)
+
+
 def state_path(user_dir):
-    return os.path.join(user_dir or os.path.expanduser("~/.yak"), "todos.json")
+    return os.path.join(home(user_dir), "todos.json")
+
+
+def migrate_legacy(user_dir):
+    """Move the pre-layout `<user_dir>/todos.json` into the plugin home
+    once; an existing destination wins and nothing is ever deleted."""
+    base = user_dir or os.path.expanduser("~/.yak")
+    legacy = os.path.join(base, "todos.json")
+    target = state_path(user_dir)
+    if not os.path.isfile(legacy) or os.path.exists(target):
+        return
+    try:
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        os.replace(legacy, target)
+        print(f"todo_board: moved {legacy} to {target}", file=sys.stderr,
+              flush=True)
+    except OSError as e:
+        print(f"todo_board: cannot migrate {legacy}: {e}", file=sys.stderr,
+              flush=True)
 
 
 def load(user_dir):
@@ -81,6 +109,7 @@ def handle(msg, state):
     kind = msg.get("type")
     if kind == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
+        migrate_legacy(state.get("user_dir"))
         persisted = load(state.get("user_dir"))
         state.setdefault("by_cwd", {}).update(persisted.get("by_cwd") or {})
         schema = {
