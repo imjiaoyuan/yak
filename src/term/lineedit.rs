@@ -1712,6 +1712,52 @@ mod tests {
     }
 
     #[test]
+    fn csi_sequences_map_arrows_paste_and_kitty_keys() {
+        assert!(matches!(csi_final(b'A', 0, 0), Some(Esc::Up)));
+        assert!(matches!(csi_final(b'B', 0, 0), Some(Esc::Down)));
+        assert!(matches!(csi_final(b'C', 0, 0), Some(Esc::Right)));
+        assert!(matches!(csi_final(b'D', 0, 0), Some(Esc::Left)));
+        assert!(matches!(csi_final(b'H', 0, 0), Some(Esc::Home)));
+        assert!(matches!(csi_final(b'F', 0, 0), Some(Esc::End)));
+        // modified arrows carry the modifier clamped to the parser's range
+        assert!(matches!(csi_final(b'C', 1, 5), Some(Esc::Mod(b'C', 5))));
+        assert!(matches!(csi_final(b'D', 1, 99), Some(Esc::Mod(b'D', 16))));
+        // bracketed paste markers and delete
+        assert!(matches!(csi_final(b'~', 200, 0), Some(Esc::PasteStart)));
+        assert!(matches!(csi_final(b'~', 201, 0), Some(Esc::PasteEnd)));
+        assert!(matches!(csi_final(b'~', 3, 0), Some(Esc::Delete)));
+        assert!(matches!(csi_final(b'~', 3, 5), Some(Esc::Key(127, 5))));
+        // kitty CSI-u keys: codepoint plus modifier, defaults and clamps
+        assert!(matches!(csi_final(b'u', 13, 5), Some(Esc::Key(13, 5))));
+        assert!(matches!(csi_final(b'u', 97, 0), Some(Esc::Key(97, 1))));
+        assert!(matches!(csi_final(b'u', 0, 20), Some(Esc::Key(1, 16))));
+        // unknown finals and unknown ~ codes are not keys
+        assert!(csi_final(b'Z', 0, 0).is_none());
+        assert!(csi_final(b'~', 15, 0).is_none());
+        assert!(csi_final(b'p', 0, 0).is_none());
+    }
+
+    #[test]
+    fn tab_completion_prefix_is_shared_and_char_safe() {
+        assert_eq!(common_prefix(&[]), "");
+        assert_eq!(common_prefix(&["only".to_string()]), "only");
+        assert_eq!(
+            common_prefix(&["src/a.rs".to_string(), "src/b.rs".to_string()]),
+            "src/"
+        );
+        assert_eq!(
+            common_prefix(&["a".to_string(), "ab".to_string()]),
+            "a",
+            "a shorter candidate ends the prefix"
+        );
+        assert_eq!(common_prefix(&["foo".to_string(), "bar".to_string()]), "");
+        assert_eq!(
+            common_prefix(&["测试/a".to_string(), "测试/b".to_string()]),
+            "测试/"
+        );
+    }
+
+    #[test]
     fn focus_reports_map_to_their_variants_and_stay_parameterless() {
         assert!(matches!(csi_final(b'I', 0, 0), Some(Esc::FocusIn)));
         assert!(matches!(csi_final(b'O', 0, 0), Some(Esc::FocusOut)));
