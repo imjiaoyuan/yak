@@ -279,6 +279,125 @@ fn edit_requires_unique_matches_and_no_overlap() {
 }
 
 #[test]
+fn edit_result_echoes_the_edited_region_with_new_line_numbers() {
+    let dir = crate::core::testutil::scratch_dir("edit-echo");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(),
+                "edits": [{"oldText": "two", "newText": "TWO\nTWO-2"}]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert!(
+        out.content.starts_with("Successfully replaced 1 block(s)"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("lines 2\u{2013}3:\n2: TWO\n3: TWO-2"),
+        "{}",
+        out.content
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_result_echo_names_later_edits_with_shifted_line_numbers() {
+    let dir = crate::core::testutil::scratch_dir("edit-echo-shift");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "a\nb\nc\nd\n").unwrap();
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(), "edits": [
+            {"oldText": "b", "newText": "B1\nB2"},
+            {"oldText": "d", "newText": "D"}
+        ]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert!(
+        out.content
+            .contains("edits[0] lines 2\u{2013}3:\n2: B1\n3: B2"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("edits[1] line 5:\n5: D"),
+        "{}",
+        out.content
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_result_echo_caps_at_the_line_limit() {
+    let dir = crate::core::testutil::scratch_dir("edit-echo-cap");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "x\ny\n").unwrap();
+    let new_text = (0..100)
+        .map(|i| format!("row{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(),
+                "edits": [{"oldText": "y", "newText": new_text}]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert!(
+        out.content.contains("lines 2\u{2013}101"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("\u{b7} more lines not shown"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.matches('\n').count() < 60, "{}", out.content);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_result_echo_reports_a_removal_without_lines() {
+    let dir = crate::core::testutil::scratch_dir("edit-echo-remove");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(),
+                "edits": [{"oldText": "two", "newText": ""}]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert!(
+        out.content.contains("edits[0] removed the text at line 2"),
+        "{}",
+        out.content
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_result_echo_line_numbers_hold_for_crlf_files() {
+    let dir = crate::core::testutil::scratch_dir("edit-echo-crlf");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "first\r\nsecond\r\n").unwrap();
+    let out = EditTool.execute(
+        &json!({"path": file.display().to_string(),
+                "edits": [{"oldText": "second", "newText": "2nd"}]}),
+        Path::new("."),
+        &mut |_| {},
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert!(out.content.contains("line 2:\n2: 2nd"), "{}", out.content);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn edit_keeps_crlf_endings_and_a_bom_through_a_rewrite() {
     let dir = crate::core::testutil::scratch_dir("edit-crlf");
     let file = dir.join("win.txt");

@@ -25,7 +25,8 @@ impl Tool for EditTool {
     }
     fn description(&self) -> &str {
         "Edit a single file using exact text replacement (all edits in one call are matched \
-         against the original file, not applied incrementally)."
+         against the original file, not applied incrementally). The result echoes each edited \
+         region with its new line numbers — no need to re-read the file to verify."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -97,11 +98,19 @@ impl Tool for EditTool {
         // and its BOM (both restored after working in LF space)
         let final_text = format!("{}{}", plan.bom, restore_line_endings(&merged, plan.ending));
         match crate::core::fsx::write_atomic(&path, final_text.as_bytes(), None) {
-            Ok(()) => ToolOutput::ok(format!(
-                "Successfully replaced {} block(s) in {}.",
-                plan.spans.len(),
-                path.display()
-            )),
+            Ok(()) => {
+                let mut out = format!(
+                    "Successfully replaced {} block(s) in {}.",
+                    plan.spans.len(),
+                    path.display()
+                );
+                let echo = result_echo(&plan, ECHO_MAX_LINES);
+                if !echo.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(&echo);
+                }
+                ToolOutput::ok(out)
+            }
             Err(e) => ToolOutput::err(format!("write failed: {e}")),
         }
     }
@@ -305,6 +314,88 @@ pub(super) fn plan_edits<'a>(
         fuzzy_base,
         spans,
     })
+}
+
+/// Cap on the echoed edited region: the echo is a confirmation, not a
+/// re-read; a host-side cap bounds the tool result besides.
+const ECHO_MAX_LINES: usize = 40;
+
+/// The edited regions as they now read: each located edit's new text with
+/// the line numbers it landed on, so the result confirms the change and a
+/// verification re-read becomes unnecessary. Line numbers count the produced
+/// file; every span before one shifts its landing line, and the shift is
+/// counted in lines rather than bytes because the fuzzy path keeps untouched
+/// lines' original bytes (base and edited text always split into the same
+/// number of lines). The displayed lines are the replacement text itself —
+/// exact matches reproduce it byte-for-byte; a fuzzy mid-line match may
+/// carry the base line's tail after it on the last line.
+fn result_echo(plan: &EditPlan<'_>, max_lines: usize) -> String {
+    const LINE_CLIP: usize = 500;
+    let base = plan.match_base();
+    let mut out = String::new();
+    let mut line_shift: isize = 0;
+    let mut shown = 0usize;
+    let mut truncated = false;
+    for s in &plan.spans {
+        let old_lines = base[s.start..s.end].matches('\n').count() + 1;
+        let first_line = (base[..s.start].matches('\n').count() + 1) as isize + line_shift;
+        let new_lines: Vec<&str> = s.new_text.split('\n').collect();
+        line_shift += new_lines.len() as isize - old_lines as isize;
+        if shown >= max_lines {
+            truncated = true;
+            break;
+        }
+        if s.new_text.is_empty() {
+            let removed = if old_lines == 1 {
+                format!("line {first_line}")
+            } else {
+                format!(
+                    "lines {first_line}\u{2013}{}",
+                    first_line + old_lines as isize - 1
+                )
+            };
+            out.push_str(&format!(
+                "edits[{}] removed the text at {removed}\n",
+                s.edit_index
+            ));
+            continue;
+        }
+        let last_line = first_line + new_lines.len() as isize - 1;
+        let range = if new_lines.len() == 1 {
+            format!("line {first_line}")
+        } else {
+            format!("lines {first_line}\u{2013}{last_line}")
+        };
+        let label = if plan.spans.len() == 1 {
+            range
+        } else {
+            format!("edits[{}] {range}", s.edit_index)
+        };
+        out.push_str(&format!("{label}:\n"));
+        shown += 1;
+        for (i, line) in new_lines.iter().enumerate() {
+            if shown >= max_lines {
+                truncated = true;
+                break;
+            }
+            let text: String = line.chars().take(LINE_CLIP).collect();
+            let suffix = if line.chars().count() > LINE_CLIP {
+                "\u{2026}"
+            } else {
+                ""
+            };
+            out.push_str(&format!("{}: {text}{suffix}\n", first_line + i as isize));
+            shown += 1;
+        }
+    }
+    if truncated {
+        out.push_str("\u{b7} more lines not shown\n");
+    }
+    // the caller joins with one leading "\n\n", so trim the trailing one
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
 /// Apply a planned batch: exact matches replace back-to-front on the match
