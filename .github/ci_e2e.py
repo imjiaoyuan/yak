@@ -786,6 +786,21 @@ def check_plugin_regressions():
         if os.name != "nt":
             assert os.stat(paths[0]).st_mode & 0o777 == 0o600, "a screenshot is owner-only"
         assert spawn_count() == 3, "the image call started its own server"
+        # a text-only session: the host says so on the call frame, and the
+        # bridge keeps the bytes out of tmp/ (the provider would only turn
+        # them into an "image omitted" note, leaving an orphan file)
+        blind_dir = os.path.join(root, "user-blind")
+        blind = drive([{"type": "initialize", "id": 1, "v": 1,
+                        "params": {"user_dir": blind_dir}},
+                       {"type": "call_tool", "id": 2, "v": 1,
+                        "name": "fake__shot", "args": {},
+                        "context": {"images": False}}])
+        blind_result = blind[1]["result"]
+        assert isinstance(blind_result, str), blind_result
+        assert ("[image image/png omitted: the current model does not "
+                "support images]") in blind_result, blind_result
+        assert not os.path.exists(os.path.join(blind_dir, "tmp")), \
+            "a text-only model must not get orphan image files in tmp"
 
         # a server-initiated request (MCP elicitation) is a consent form the
         # host cannot render: it is answered, not ignored (an unanswered one
