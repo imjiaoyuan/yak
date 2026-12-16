@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# The approval mode gate as a plugin: a stateless, fail-closed `tool_call`
-# subscriber driven entirely by config.json — no rule files, no migration,
-# no session spares (whole-tool "always" answers change nothing here: the
-# mode is the policy, so re-asking per call is the point).
+# The approval mode gate as a plugin: a fail-closed `tool_call` subscriber
+# driven by config.json — no rule files, no migration, no session spares
+# (whole-tool "always" answers change nothing here: the mode is the policy,
+# so re-asking per call is the point).
 #
 # Two config knobs, both under `agent`:
 #
@@ -17,11 +17,23 @@
 #
 # An unknown mode string warns on stderr and behaves like `off`.
 #
+# Two ways to tighten that policy without editing the user config:
+#
+# - a session override: `/approval off|exec|write` switches the mode for
+#   this process only (config.json is untouched, `/approval reset` returns
+#   to config, a `/reload` restarts the extension and clears it);
+# - the project's `.yak/config.json` (nearest `.yak` walking up from the
+#   call frame's cwd, bounded by the git root): its `agent` section is
+#   layered on top of the user config and can only make the policy
+#   stricter — a stricter mode wins, a stricter per-tool policy wins, and
+#   a project `allow` that would loosen a user policy is ignored with a
+#   warning on stderr. The project file is never written.
+#
 # Hard refusals and the command ask-list are separate gates — install the
 # `blacklist` example beside this one; the core merges the verdicts
 # (any deny wins, else any ask prompts).
 #
-# `/approval` prints the effective mode and the per-tool policies.
+# `/approval` prints the effective mode and the merged policies.
 #
 # Install into ~/.yak/extensions/approval/ (main.yak.json naming
 # `"entry": "approval"`). /reload to mount.
@@ -31,32 +43,70 @@ import os
 import sys
 
 MODES = ("off", "exec", "write")
+MODE_RANK = {"off": 0, "exec": 1, "write": 2}
+POLICY_RANK = {"allow": 0, "prompt": 1, "deny": 2}
+
+# session-only override set by `/approval <mode>`; None follows config
+SESSION_MODE = None
+
+# per-process warnings already printed (a project file trying to loosen the
+# user policy would otherwise repeat on every call)
+WARNED = set()
+
+
+def read_agent_file(path):
+    """The `agent` section of one config file; a missing or malformed file
+    is no policy (the user config is read on every gate call, so an edit
+    takes effect without /reload)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            root = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(root, dict):
+        return {}
+    agent = root.get("agent")
+    return agent if isinstance(agent, dict) else {}
 
 
 def read_config(user_dir):
-    """The `agent` section of config.json: per-tool policies and the
-    approval mode. Read on every gate call, so a config edit takes effect
-    without /reload; a missing or malformed file is no policy and `off`."""
-    path = os.path.join(user_dir, "config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            return (json.load(f).get("agent") or {}) or {}
-    except (OSError, ValueError):
-        return {}
+    return read_agent_file(os.path.join(user_dir, "config.json"))
+
+
+def find_project_config(cwd):
+    """`<dir>/.yak/config.json` for the nearest `.yak` walking up from cwd,
+    never past the git root (the same walk the project memory and skills
+    follow). None when no `.yak` is in reach or it carries no config."""
+    if not cwd:
+        return None
+    path = os.path.abspath(cwd)
+    while True:
+        candidate = os.path.join(path, ".yak")
+        if os.path.isdir(candidate):
+            config = os.path.join(candidate, "config.json")
+            return config if os.path.isfile(config) else None
+        if os.path.exists(os.path.join(path, ".git")):
+            return None
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
 
 
 def load_policies(agent):
     """Per-tool policies from `agent.tools`: deny/prompt/allow; anything
     else is not a policy and is ignored."""
-    tools = agent.get("tools") or {}
+    tools = agent.get("tools")
+    if not isinstance(tools, dict):
+        return {}
     return {
         name: pol
         for name, pol in tools.items()
-        if pol in ("allow", "deny", "prompt")
+        if isinstance(name, str) and pol in ("allow", "deny", "prompt")
     }
 
 
-def load_mode(agent):
+def load_mode(agent, source=None):
     """`agent.approval`: off (default) / exec / write. An unknown value
     warns loudly and behaves like off."""
     mode = agent.get("approval")
@@ -64,11 +114,70 @@ def load_mode(agent):
         return "off"
     if mode in MODES:
         return mode
-    sys.stderr.write(
-        f"approval: unknown agent.approval mode {mode!r} — "
-        f"expected one of {', '.join(MODES)}; behaving as 'off'\n"
+    where = f" in {source}" if source else ""
+    warn_once(
+        ("unknown-mode", source or "", repr(mode)),
+        f"unknown agent.approval mode {mode!r}{where} — expected one of "
+        f"{', '.join(MODES)}; behaving as 'off'",
     )
     return "off"
+
+
+def warn_once(key, text):
+    if key in WARNED:
+        return
+    WARNED.add(key)
+    sys.stderr.write(f"approval: {text}\n")
+
+
+def merged_policy(user_agent, project_agent, project_path):
+    """The effective per-tool policies and where each came from: filename
+    → (policy, source) with source 'user', 'project', or 'both'. The user
+    config sets the floor; the project file can only raise it."""
+    policies = {}
+    for tool, pol in load_policies(user_agent).items():
+        policies[tool] = (pol, "user")
+    for tool, pol in load_policies(project_agent).items():
+        current = policies.get(tool)
+        if current is None:
+            if pol == "allow":
+                # nothing to loosen, and an allow answers nothing here
+                warn_once(
+                    ("project-allow", project_path, tool),
+                    f"project {project_path} sets tools.{tool} = 'allow' — "
+                    "project policy can only tighten; ignored",
+                )
+                continue
+            policies[tool] = (pol, "project")
+            continue
+        if POLICY_RANK[pol] > POLICY_RANK[current[0]]:
+            policies[tool] = (pol, "project" if current[1] == "user" else "both")
+        elif pol == "allow" and current[0] != "allow":
+            warn_once(
+                ("project-loosen", project_path, tool),
+                f"project {project_path} sets tools.{tool} = 'allow' but the "
+                f"user config says '{current[0]}' — project policy can only "
+                "tighten; keeping the stricter user policy",
+            )
+    return policies
+
+
+def effective(user_dir, cwd):
+    """(mode, policies, project_path, user_mode, project_mode) for one
+    gate call: user config tightened by the project config, then the
+    session override on top for the mode."""
+    user_agent = read_config(user_dir)
+    project_path = find_project_config(cwd)
+    project_agent = read_agent_file(project_path) if project_path else {}
+    user_mode = load_mode(user_agent, os.path.join(user_dir, "config.json"))
+    project_mode = load_mode(project_agent, project_path) if project_path else "off"
+    mode = user_mode
+    if MODE_RANK[project_mode] > MODE_RANK[mode]:
+        mode = project_mode
+    if SESSION_MODE is not None:
+        mode = SESSION_MODE
+    policies = merged_policy(user_agent, project_agent, project_path)
+    return mode, policies, project_path, user_mode, project_mode
 
 
 # The user-dir root, learned from the initialize params (event frames do
@@ -77,43 +186,65 @@ def load_mode(agent):
 USER_DIR = None
 
 
-def gate(params, agent):
+def gate(params, context):
     """The authoritative tool_call reply for one call."""
     tool = params.get("tool") or ""
     tier = params.get("tier") or ""
+    cwd = (context or {}).get("cwd") or os.getcwd()
+    mode, policies, project_path, _user_mode, _project_mode = effective(
+        USER_DIR or os.path.expanduser("~/.yak"), cwd)
     # per-tool policies first: deny refuses, prompt asks, allow answers
     # allow (falling through to any other installed gate)
-    policy = load_policies(agent).get(tool)
-    if policy == "deny":
-        return {"decision": "deny", "reason": f"tool '{tool}' is denied by configuration"}
-    if policy == "prompt":
-        return {"decision": "ask", "reason": f"tool '{tool}' is set to prompt"}
+    policy = policies.get(tool)
+    if policy:
+        verdict, source = policy
+        where = f" ({project_path})" if source in ("project", "both") and project_path else ""
+        if verdict == "deny":
+            return {"decision": "deny",
+                    "reason": f"tool '{tool}' is denied by configuration{where}"}
+        if verdict == "prompt":
+            return {"decision": "ask",
+                    "reason": f"tool '{tool}' is set to prompt{where}"}
     # then the mode, on the frame's tier
-    mode = load_mode(agent)
+    override = " (session override)" if SESSION_MODE is not None else ""
     if mode == "exec" and tier == "exec":
-        return {"decision": "ask", "reason": f"approval mode is exec: '{tool}' is exec-tier"}
+        return {"decision": "ask",
+                "reason": f"approval mode is exec{override}: '{tool}' is exec-tier"}
     if mode == "write" and tier in ("write", "exec"):
-        return {"decision": "ask", "reason": f"approval mode is write: '{tool}' is {tier or 'exec'}-tier"}
+        return {"decision": "ask",
+                "reason": f"approval mode is write{override}: '{tool}' is {tier or 'exec'}-tier"}
     return {"decision": "allow"}
 
 
-def approval_summary():
-    agent = read_config(USER_DIR or os.path.expanduser("~/.yak"))
-    mode = load_mode(agent)
-    policies = load_policies(agent)
-    lines = [f"approval gate — mode: {mode} (ask thresholds: "
-             f"off = nothing, exec = exec-tier, write = write and exec tier)"]
-    denied = [t for t, p in policies.items() if p == "deny"]
-    prompted = [t for t, p in policies.items() if p == "prompt"]
-    allowed = [t for t, p in policies.items() if p == "allow"]
+def approval_summary(cwd):
+    user_dir = USER_DIR or os.path.expanduser("~/.yak")
+    config_path = os.path.join(user_dir, "config.json")
+    mode, policies, project_path, user_mode, project_mode = effective(user_dir, cwd)
+    override = " (session override)" if SESSION_MODE is not None else ""
+    lines = [
+        f"approval gate — effective mode: {mode}{override}",
+        "  ask thresholds: off = nothing, exec = exec-tier, write = write and exec tier",
+        f"  user config    : {config_path} (mode: {user_mode})",
+    ]
+    if project_path:
+        lines.append(f"  project config : {project_path} (mode: {project_mode}; tightens only)")
+    else:
+        lines.append("  project config : none up from cwd (bounded by the git root)")
+    denied, prompted, allowed = [], [], []
+    for tool, (pol, source) in sorted(policies.items()):
+        label = f"{tool} ({source})" if source != "user" else tool
+        {"deny": denied, "prompt": prompted, "allow": allowed}[pol].append(label)
     if denied:
-        lines.append(f"  config deny   : {', '.join(denied)}")
+        lines.append(f"  deny   : {', '.join(denied)}")
     if prompted:
-        lines.append(f"  config prompt : {', '.join(prompted)}")
+        lines.append(f"  prompt : {', '.join(prompted)}")
     if allowed:
-        lines.append(f"  config allow  : {', '.join(allowed)}")
+        lines.append(f"  allow  : {', '.join(allowed)}")
     if not policies:
         lines.append("  no per-tool policies configured")
+    if SESSION_MODE is not None:
+        lines.append("  (session override: /approval reset returns to config.json; "
+                     "/reload clears it)")
     return "\n".join(lines)
 
 
@@ -145,11 +276,11 @@ def run():
 
 
 def handle(req):
+    global USER_DIR, SESSION_MODE
     kind = req.get("type")
     if kind == "initialize":
-        global USER_DIR
-        params = req.get("params") or {}
-        USER_DIR = params.get("user_dir") or os.path.expanduser("~/.yak")
+        USER_DIR = (req.get("params") or {}).get("user_dir") or os.path.expanduser("~/.yak")
+        SESSION_MODE = None
         return {
             "tools": [],
             "commands": ["approval"],
@@ -157,19 +288,34 @@ def handle(req):
             "gate": True,
             "system": (
                 "Approval mode gate: tools denied or set to prompt in "
-                "config.json `agent.tools`, and — depending on the "
-                "`agent.approval` mode (off / exec / write) — exec-tier "
+                "config.json `agent.tools` (a project `.yak/config.json` may "
+                "tighten the user policy, never loosen it), and — depending "
+                "on the `agent.approval` mode (off / exec / write) — exec-tier "
                 "(and write-tier) tool calls ask for approval first; "
-                "everything else runs. Run /approval to review the "
-                "effective mode and policies."
+                "everything else runs. Run /approval to review the effective "
+                "mode and policies, or /approval off|exec|write to override "
+                "the mode for this session."
             ),
         }
     if kind == "event":
         if req.get("name") == "tool_call":
-            return gate(req.get("params") or {}, read_config(USER_DIR or os.path.expanduser("~/.yak")))
+            return gate(req.get("params") or {}, req.get("context") or {})
         return None
     if kind == "run_command" and req.get("name") == "approval":
-        return approval_summary()
+        arg = str(req.get("args") or "").strip().lower()
+        if not arg:
+            cwd = (req.get("context") or {}).get("cwd") or os.getcwd()
+            return approval_summary(cwd)
+        if arg == "reset":
+            SESSION_MODE = None
+            return "approval mode override cleared — following config.json again"
+        if arg in MODES:
+            SESSION_MODE = arg
+            return (f"approval mode set to {arg} for this session (config.json "
+                    "unchanged; /approval reset returns to config; /reload "
+                    "clears the override)")
+        return (f"unknown /approval argument {arg!r} — use {', '.join(MODES)}, "
+                "reset, or no argument for the summary")
     return None
 
 
