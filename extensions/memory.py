@@ -237,8 +237,12 @@ def memory_section(path, tag):
     return (
         "Memory: durable, reusable facts about the user (preferences, "
         "environment, ways of working) live in the file below. Append with "
-        "the `memory` tool only when the user asks or the fact is clearly "
-        "durable — never secrets or one-off task details.\n"
+        "the `memory` tool only after the user explicitly asks in the "
+        "current request — never on your own judgment, and never state the "
+        "filesystem or git already say. Project-scoped facts use "
+        "project=true; global is only for machine-wide facts. One short "
+        "line per fact, essentials only. Never secrets or one-off task "
+        "details.\n"
         f'<{tag} path="{path}">\n{body}\n</{tag}>'
     )
 
@@ -254,15 +258,16 @@ def system_section(params):
 
 DESCRIPTION = (
     "Maintain durable memory, injected into every future session. "
-    "action=add (default) appends one fact: global by default (the user's "
-    "YAK.md, all projects); project=true for a fact only this project's "
-    "sessions need (its .yak/YAK.md). action=list returns the content, its "
-    "sha256 and the recorded facts. patch replaces one exact old_text with "
-    "text, remove deletes one exact old_text, and compact rewrites the whole "
-    "file from content; those three require expected_hash (the sha256 list "
-    "returned) and refuse to drop an existing logical fact. Use them only "
-    "when the user asks to correct, remove or tidy memory — not to record "
-    "one-off task details. Automatic review sessions may only add."
+    "action=add appends one fact and requires the user's explicit ask in "
+    "the current request — never write on your own judgment. Prefer "
+    "project=true (this project's .yak/YAK.md); global (the user's YAK.md) "
+    "only for machine-wide facts. Keep each entry one short line, "
+    "essentials only. action=list returns the content, its sha256 and the "
+    "recorded facts. patch replaces one exact old_text with text, remove "
+    "deletes one exact old_text, and compact rewrites the whole file from "
+    "content; those three require expected_hash (the sha256 list returned) "
+    "and refuse to drop an existing logical fact. Use them only when the "
+    "user asks to correct, remove or tidy memory."
 )
 
 TOOLS = [
