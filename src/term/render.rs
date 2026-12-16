@@ -479,6 +479,17 @@ mod tests {
     /// what the round actually cost — and the write share rides only when the
     /// wire reported writes at all (the OpenAI-compatible ones keep none).
     #[test]
+    fn humanize_tokens_scales_thousands_and_millions() {
+        assert_eq!(humanize_tokens(0), "0");
+        assert_eq!(humanize_tokens(999), "999");
+        assert_eq!(humanize_tokens(1_000), "1k");
+        assert_eq!(humanize_tokens(138_000), "138k");
+        assert_eq!(humanize_tokens(999_999), "999k");
+        assert_eq!(humanize_tokens(1_000_000), "1.0M");
+        assert_eq!(humanize_tokens(1_234_567), "1.2M");
+    }
+
+    #[test]
     fn cache_shares_name_the_read_and_the_write() {
         let mixed = Usage {
             input: 100,
