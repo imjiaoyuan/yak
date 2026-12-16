@@ -97,6 +97,70 @@ class BashBgTests(unittest.TestCase):
         self.module["shutdown_jobs"]()
         self.assertIn("exited", self.call("bash_bg_list", {}))
 
+    def metadata_pid(self, job):
+        with open(self.user / "extensions" / "bash_bg" / "jobs" / (job + ".json"),
+                  encoding="utf-8") as f:
+            return json.load(f)["pid"]
+
+    def test_a_detached_job_survives_shutdown_and_stays_killable(self):
+        job = self.call("bash_bg", {"command": py("import time; print('bg-ready', flush=True); "
+                                                  "time.sleep(30)"),
+                                     "detach": True}).split()[1]
+        reply = self.call("bash_bg", {"command": py("print('x')"), "detach": False})
+        self.assertIn("terminated when the session ends", reply)
+        reply = self.call("bash_bg", {"command": py("print('x')"), "detach": True})
+        self.assertIn("keeps running after this session ends", reply)
+        self.wait_for(lambda: "bg-ready" in self.call("bash_bg_read", {"id": job}),
+                      "the job to print")
+        pid = self.metadata_pid(job)
+        self.module["shutdown_jobs"]()
+        self.assertTrue(self.module["pid_alive"](pid, job),
+                        "a detached job must outlive the host shutdown")
+        listed = self.call("bash_bg_list", {})
+        self.assertIn(job + ": running", listed)
+        self.assertIn("· detached", listed)
+        killed = self.call("bash_bg_kill", {"id": job})
+        self.assertIn("terminated", killed)
+        self.assertFalse(self.module["pid_alive"](pid, job))
+
+    def test_a_job_from_an_earlier_session_is_listed_read_and_killable(self):
+        job = self.call("bash_bg", {"command": py("print('old-ready', flush=True); "
+                                                  "import time; time.sleep(30)"),
+                                     "detach": True}).split()[1]
+        self.wait_for(lambda: "old-ready" in self.call("bash_bg_read", {"id": job}),
+                      "the job to print")
+        # a fresh extension instance over the same user dir: no memory of the job
+        fresh = runpy.run_path(str(ROOT / "bash_bg.py"))
+        fresh["handle"]({"type": "initialize", "id": 1,
+                         "params": {"user_dir": str(self.user), "cwd": str(self.cwd)}})
+        listed = fresh["handle"]({"type": "call_tool", "id": 2, "name": "bash_bg_list",
+                                  "args": {}, "context": {"cwd": str(self.cwd)}})
+        self.assertIn(job + ": running", listed)
+        self.assertIn("· detached", listed)
+        read = fresh["handle"]({"type": "call_tool", "id": 2, "name": "bash_bg_read",
+                                "args": {"id": job}, "context": {"cwd": str(self.cwd)}})
+        self.assertIn("old-ready", read)
+        killed = fresh["handle"]({"type": "call_tool", "id": 2, "name": "bash_bg_kill",
+                                  "args": {"id": job}, "context": {"cwd": str(self.cwd)}})
+        self.assertIn("terminated", killed)
+        # the origin instance polls first: it reaps the killed child so no
+        # platform waits on an unreaped zombie before the fresh list probes
+        self.assertNotIn(job + ": running", self.call("bash_bg_list", {}))
+        listed = fresh["handle"]({"type": "call_tool", "id": 2, "name": "bash_bg_list",
+                                  "args": {}, "context": {"cwd": str(self.cwd)}})
+        self.assertNotIn(job + ": running", listed)
+
+    def test_a_dead_record_reports_dead_not_a_guessed_exit_code(self):
+        jdir = self.user / "extensions" / "bash_bg" / "jobs"
+        jdir.mkdir(parents=True, exist_ok=True)
+        rec = {"id": "bg-0-999", "command": "true", "cwd": str(self.cwd),
+               "pid": 2 ** 22, "started": 0.0,
+               "log": str(jdir / "bg-0-999.log"), "detached": True}
+        with open(jdir / "bg-0-999.json", "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        listed = self.call("bash_bg_list", {})
+        self.assertIn("bg-0-999: dead", listed)
+
     def test_the_blacklist_gate_reads_bash_bg_commands(self):
         blacklist = runpy.run_path(str(ROOT / "blacklist.py"))
         blacklist["handle"]({"type": "initialize", "id": 1,
