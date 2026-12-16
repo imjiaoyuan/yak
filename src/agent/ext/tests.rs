@@ -2349,6 +2349,21 @@ fn a_single_file_sidecar_command_launches_a_non_executable_resident() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Windows has no exec bit: a single-file `.py` resident rides the same
+/// python launcher as a directory `main.py`.
+#[cfg(windows)]
+#[test]
+fn a_single_file_python_resident_uses_the_python_launcher_on_windows() {
+    let dir = crate::core::testutil::scratch_dir("ext-single-python");
+    std::fs::write(dir.join("notify.py"), "import sys\n").unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    assert_eq!(found.resident.len(), 1);
+    let entry = &found.resident[0];
+    assert_eq!(entry.name, "notify");
+    assert!(entry.python);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The command overrides the `main.py` Python launcher, and its fixed
 /// arguments stay ahead of the appended entry path.
 #[cfg(unix)]
