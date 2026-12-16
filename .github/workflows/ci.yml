@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           failed=()
-          for test in lazy_manifest web_context jq js_extensions retrieval_extensions mcp_resource mcp_http bioinformatics learning_storage learning_tools skills_lifecycle evolve collab subagent_registry guard_extensions state_extensions context_extensions ssh approval; do
+          for test in lazy_manifest web_context jq js_extensions retrieval_extensions mcp_resource mcp_http bioinformatics learning_storage learning_tools skills_lifecycle evolve collab subagent_registry guard_extensions state_extensions context_extensions ssh approval permissions; do
             if ! python .github/${test}_test.py; then failed+=("${test}"); fi
           done
           if (( ${#failed[@]} )); then echo "failed: ${failed[*]}"; exit 1; fi
