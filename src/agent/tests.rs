@@ -354,6 +354,8 @@ fn empty_extensions() -> &'static crate::agent::ext::Extensions {
 fn test_opts() -> AgentOptions<'static> {
     AgentOptions {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        max_rounds: None,
+        max_tokens: None,
         system: None,
         cwd: std::env::temp_dir(),
         stream: true,
@@ -363,6 +365,88 @@ fn test_opts() -> AgentOptions<'static> {
         cache_key: None,
         cache_anchor: None,
         cache_ttl: None,
+    }
+}
+
+/// `RunCallbacks` over caller-owned update/deny closures (the two cap tests
+/// need no steering).
+fn deny_callbacks_with<'a>(
+    update: &'a mut dyn FnMut(AgentUpdate),
+    deny: &'a mut dyn FnMut(ApprovalRequest<'_>) -> ApprovalResponse,
+) -> RunCallbacks<'a> {
+    RunCallbacks {
+        on_update: update,
+        on_round_end: Box::leak(Box::new(|_, _| {})),
+        on_approval: deny,
+        steer: Box::leak(Box::new(|| None)),
+    }
+}
+
+/// A read-tier no-op tool: the mock servers below answer every round with a
+/// call to it, so the loop keeps requesting rounds until its cap stops it.
+struct CapProbeTool;
+
+impl tools::Tool for CapProbeTool {
+    fn name(&self) -> &str {
+        "noop"
+    }
+    fn tier(&self) -> super::approval::Tier {
+        super::approval::Tier::Read
+    }
+    fn description(&self) -> &str {
+        "no-op"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    fn preview(&self, _args: &serde_json::Value) -> String {
+        "noop".into()
+    }
+    fn execute(
+        &self,
+        _args: &serde_json::Value,
+        _cwd: &std::path::Path,
+        _log: &mut dyn FnMut(tools::ToolProgress),
+    ) -> tools::ToolOutput {
+        tools::ToolOutput::ok("nothing")
+    }
+}
+
+/// A mock server that answers every request with a tool call (and, when
+/// `usage` is given, a usage report on the finish chunk), serving exactly
+/// `rounds` connections and then closing the listener.
+fn always_tool_call_server(
+    listener: std::net::TcpListener,
+    rounds: usize,
+    usage: Option<(u64, u64)>,
+) {
+    use std::io::Write;
+    for conn in listener.incoming().flatten().take(rounds) {
+        let mut c = conn;
+        read_request(&mut c);
+        let call = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "c1",
+                "function": {"name": "noop", "arguments": "{}"}
+            }]}}]
+        });
+        let finish = match usage {
+            Some((input, output)) => serde_json::json!({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": input, "completion_tokens": output}
+            }),
+            None => serde_json::json!({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+            }),
+        };
+        let out = format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        let _ = c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{out}",
+                out.len()
+            )
+            .as_bytes(),
+        );
     }
 }
 
@@ -2431,5 +2515,78 @@ fn a_tool_result_image_reaches_the_next_request() {
             .as_str()
             .is_some_and(|url| url.starts_with("data:image/png;base64,")),
         "{image}"
+    );
+}
+
+/// A configured round cap stops the loop at its own boundary (the same one
+/// the built-in 500-round cap uses): no request after the cap, every
+/// completed round kept in the failure's history.
+#[test]
+fn a_configured_round_cap_stops_the_loop_at_that_round() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || always_tool_call_server(listener, 2, None));
+    let model = mock_model(port);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
+    let mut opts = test_opts();
+    opts.max_rounds = Some(2);
+    let mut update = |_| {};
+    let mut deny = |_: ApprovalRequest<'_>| ApprovalResponse::Deny;
+    let err = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        deny_callbacks_with(&mut update, &mut deny),
+    )
+    .err()
+    .expect("the cap must stop the loop");
+    server.join().unwrap();
+    assert!(err.message.contains("2-round limit"), "{}", err.message);
+    assert_eq!(
+        err.history.len(),
+        5,
+        "the prompt plus two rounds of assistant call + tool result stay saved"
+    );
+}
+
+/// The token budget is checked at the same loop boundary as the round cap:
+/// the round that crossed it is complete and saved, and no further request
+/// goes out.
+#[test]
+fn the_token_budget_stops_the_run_before_the_next_round() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || always_tool_call_server(listener, 2, Some((60, 40))));
+    let model = mock_model(port);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
+    let mut opts = test_opts();
+    opts.max_tokens = Some(150);
+    let mut update = |_| {};
+    let mut deny = |_: ApprovalRequest<'_>| ApprovalResponse::Deny;
+    let err = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        deny_callbacks_with(&mut update, &mut deny),
+    )
+    .err()
+    .expect("the budget must stop the loop");
+    server.join().unwrap();
+    assert!(err.message.contains("150-token budget"), "{}", err.message);
+    assert!(err.message.contains("200 tokens"), "{}", err.message);
+    assert_eq!(
+        err.history.len(),
+        5,
+        "the prompt plus both completed rounds stay saved"
     );
 }

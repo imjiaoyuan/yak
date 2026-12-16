@@ -54,7 +54,7 @@ Every outbound request carries a real `user-agent` (`yak/<version>`, never ureq'
 
 ## Stream failure policy
 
-- The loop is bounded at 500 rounds per run (`MAX_ROUNDS`): a model stuck repeating itself cannot burn tokens forever, and the run ends as a failure naming the limit while every completed round stays saved.
+- The loop is bounded at 500 rounds per run by default (`agent.max_rounds` / `--max-rounds` change the cap) and, when `agent.max_tokens` is set, at that cumulative input+output token budget: a model stuck repeating itself cannot burn tokens forever, and the run ends as a failure naming the limit while every completed round stays saved. Both checks sit at the top of the loop, before the next model request.
 - A stream that ends without a completion marker (`[DONE]`/`message_stop`) is surfaced as truncation rather than a clean turn: a clean FIN on a half-delivered answer must not be stored as a finished round.
 - Agent-level recovery resends a truncated or failed stream only before any text, thinking, reasoning metadata or tool-call output has been received, bounded at five stream recoveries per run. After any output, the partial assistant and interrupted tool results are preserved and the failure is surfaced; no synthetic user continuation message is added. Local configuration, authentication and provider errors are never retried.
 - An interruption retains received reasoning and native metadata along with the text (Anthropic omits unsigned thinking-only entries from the outgoing request, since they have no replayable content, while the transcript retains them).

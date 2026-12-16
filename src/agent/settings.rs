@@ -24,6 +24,16 @@ pub struct AgentSettings {
     /// file once, and the agent entry then never re-reads it for the
     /// stored reasoning level
     pub default_thinking: Option<String>,
+    /// hard cap on model rounds per run (`agent.max_rounds`); None keeps the
+    /// built-in 500-round cap. The flag `--max-rounds` overrides it
+    pub max_rounds: Option<usize>,
+    /// hard cap on the cumulative input+output tokens one run may spend
+    /// (`agent.max_tokens`); None = no token budget
+    pub max_tokens: Option<u64>,
+    /// configuration problems collected while parsing, reported by
+    /// `validate` so a wrong type or a zero cap fails loudly at load instead
+    /// of silently falling back to the default
+    problems: Vec<String>,
 }
 
 impl AgentSettings {
@@ -63,6 +73,9 @@ pub fn load() -> AgentSettings {
 
 impl AgentSettings {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(problem) = self.problems.first() {
+            return Err(problem.clone());
+        }
         // a lifetime no provider knows is a typo, and the request it shapes looks
         // exactly like one that asked for nothing: refuse it here, where the file
         // is read, rather than quietly caching for five minutes
@@ -78,6 +91,21 @@ impl AgentSettings {
 #[cfg(test)]
 pub fn parse(raw: &str) -> AgentSettings {
     from_value(&serde_json::from_str(raw).unwrap_or(serde_json::Value::Null))
+}
+
+/// A positive integer cap under `agent`; absent stays None, and a wrong
+/// type or a zero is a recorded problem (load refuses it out loud).
+fn positive_cap(agent: &serde_json::Value, key: &str, problems: &mut Vec<String>) -> Option<u64> {
+    match agent.get(key) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                problems.push(format!("agent.{key} must be a positive integer"));
+                None
+            }
+        },
+    }
 }
 
 pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
@@ -100,6 +128,17 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
         .and_then(|m| m.get("thinking"))
         .and_then(|t| t.as_str())
         .map(str::to_string);
+    s.max_rounds =
+        positive_cap(agent, "max_rounds", &mut s.problems).map(|n| match usize::try_from(n) {
+            Ok(n) => n,
+            Err(_) => {
+                s.problems.push(format!(
+                    "agent.max_rounds {n} is too large for this platform"
+                ));
+                500
+            }
+        });
+    s.max_tokens = positive_cap(agent, "max_tokens", &mut s.problems);
     s
 }
 
@@ -137,6 +176,31 @@ mod agent_settings_tests {
         // only the long entry reaches the wire as a field
         assert_eq!(CacheTtl::Hour.field(), Some("1h"));
         assert_eq!(CacheTtl::Default.field(), None);
+    }
+
+    /// The run caps are opt-in: absent means the built-in 500-round cap and
+    /// no token budget; zero or a wrong type is refused at load, never
+    /// silently treated as unset.
+    #[test]
+    fn run_caps_come_from_the_agent_section_and_refuse_zero_or_wrong_types() {
+        let s = parse(r#"{"agent": {"max_rounds": 12, "max_tokens": 250000}}"#);
+        assert_eq!(s.max_rounds, Some(12));
+        assert_eq!(s.max_tokens, Some(250_000));
+        assert!(s.validate().is_ok());
+        let empty = parse("{}");
+        assert_eq!(empty.max_rounds, None);
+        assert_eq!(empty.max_tokens, None);
+        for raw in [
+            r#"{"agent": {"max_rounds": 0}}"#,
+            r#"{"agent": {"max_rounds": "12"}}"#,
+            r#"{"agent": {"max_rounds": -1}}"#,
+            r#"{"agent": {"max_tokens": 0}}"#,
+            r#"{"agent": {"max_tokens": 1.5}}"#,
+            r#"{"agent": {"max_tokens": "lots"}}"#,
+        ] {
+            let err = parse(raw).validate().unwrap_err();
+            assert!(err.contains("positive integer"), "{raw} -> {err}");
+        }
     }
 
     #[test]

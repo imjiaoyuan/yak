@@ -110,6 +110,12 @@ pub struct AgentOptions<'a> {
     /// (`agent.max_request_bytes`); a gateway in front of the model may
     /// refuse far less than the provider itself documents
     pub max_request_bytes: usize,
+    /// hard cap on model rounds for this run (`agent.max_rounds` or
+    /// `--max-rounds`); None keeps the built-in 500-round cap
+    pub max_rounds: Option<usize>,
+    /// hard cap on cumulative input+output tokens for this run
+    /// (`agent.max_tokens`); None = no token budget
+    pub max_tokens: Option<u64>,
     pub stream: bool,
     /// enable compaction with this configuration; None disables it
     pub compact: Option<compact::CompactConfig>,
@@ -288,20 +294,42 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         }),
     );
     // the hard cap on model rounds: enough for any real task, small enough
-    // that a model stuck repeating itself cannot burn tokens forever
-    const MAX_ROUNDS: usize = 500;
+    // that a model stuck repeating itself cannot burn tokens forever;
+    // `agent.max_rounds` / `--max-rounds` lowers or raises it
+    const DEFAULT_MAX_ROUNDS: usize = 500;
+    let max_rounds = opts.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS);
+    // cumulative input+output tokens this run has been billed for: the
+    // configured `agent.max_tokens` budget stops the loop at the same
+    // boundary as the round cap, after the completed round is persisted
+    let mut run_tokens: u64 = 0;
     let mut turn = 0;
     loop {
         turn += 1;
-        if turn > MAX_ROUNDS {
+        if turn > max_rounds {
             // every completed round was already persisted at its round boundary;
             // the empty slice from here persists nothing on top
             let round_start = history.len();
             return Err(AgentFailure {
                 message: format!(
-                    "run stopped at the {MAX_ROUNDS}-round limit without finishing; the model \
+                    "run stopped at the {max_rounds}-round limit without finishing; the model \
                      appears to be looping. Every completed round is saved — resume the \
                      thread with a sharper instruction, or split the task"
+                ),
+                history,
+                final_text,
+                round_start,
+                usage: None,
+            });
+        }
+        if let Some(limit) = opts.max_tokens
+            && run_tokens >= limit
+        {
+            let round_start = history.len();
+            return Err(AgentFailure {
+                message: format!(
+                    "run stopped at the {limit}-token budget (agent.max_tokens) after \
+                     {run_tokens} tokens; every completed round is saved — raise the budget \
+                     or split the task"
                 ),
                 history,
                 final_text,
@@ -444,6 +472,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 last_usage = round.usage;
                 on_update(AgentUpdate::TurnEnd { usage: round.usage });
             }
+            if let Some(u) = round.usage {
+                run_tokens += u.input + u.output;
+            }
             if crate::core::http::interrupted() {
                 interrupted = true;
                 // keep the interrupted round's own messages: the pending
@@ -536,6 +567,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         let tool_calls = round.tool_calls;
         let usage = round.usage;
         let stop = round.stop;
+        if let Some(u) = usage {
+            run_tokens += u.input + u.output;
+        }
         history.push(Msg::Assistant {
             text: text.clone(),
             tool_calls: tool_calls.clone(),
