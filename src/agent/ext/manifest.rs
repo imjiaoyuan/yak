@@ -697,6 +697,21 @@ pub(super) fn discover_in(
                 Some(spec) => Some(spec),
                 None => exec_tool_manifest(&path, default_timeout)?,
             };
+            #[cfg(windows)]
+            if !directory
+                && spec.is_none()
+                && !python
+                && manifest.as_ref().and_then(|m| m.command.as_ref()).is_none()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+            {
+                // Windows has no exec bit and .py is not a native executable
+                // suffix: run single-file Python extensions through the same
+                // launcher as a directory main.py.
+                python = true;
+            }
             if spec.is_none()
                 && !python
                 && !is_executable(&path)
