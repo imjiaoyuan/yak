@@ -75,13 +75,22 @@ pub(super) fn frame_version_ok(frame: &Value) -> bool {
     }
 }
 
+/// Writer sentinel: every host frame is JSON plus a newline, so an empty
+/// string cannot collide. It tells the writer thread to close the child's
+/// stdin, which delivers EOF to a plugin that only exits on end of input.
+pub(super) const CLOSE_STDIN: &str = "";
+
 pub(super) fn writer_loop(mut stdin: ChildStdin, rx: Receiver<String>) {
     while let Ok(line) = rx.recv() {
+        if line == CLOSE_STDIN {
+            break;
+        }
         if stdin.write_all(line.as_bytes()).is_err() {
             return;
         }
         let _ = stdin.flush();
     }
+    // `stdin` drops here: the pipe closes and the child reads EOF
 }
 
 /// Read reply lines, correlate by id, dim non-matching lines into the tail.

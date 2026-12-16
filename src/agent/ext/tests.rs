@@ -1388,6 +1388,46 @@ done
     );
 }
 
+/// Closing stdin right after the shutdown frame lets an EOF-only plugin run
+/// its exit path inside the grace: before, the frame arrived but the pipe
+/// stayed open until the kill, so only the shutdown frame's handlers ran.
+#[test]
+#[cfg(unix)]
+fn shutdown_closes_stdin_so_an_eof_only_resident_exits_on_its_own() {
+    let marker = crate::core::testutil::scratch_path("eof-marker");
+    let stub = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *initialize*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+printf 'eof\n' > {}
+"#,
+        marker.display()
+    );
+    let host = Extensions {
+        model: empty_model_cell(),
+        context: test_host_context(),
+        exts: vec![connect_stub(&write_stub_extension("eof_only", &stub))],
+        script_tools: Vec::new(),
+    };
+    let started = std::time::Instant::now();
+    drop(host);
+    let took = started.elapsed();
+    assert!(
+        std::fs::read_to_string(&marker).unwrap_or_default() == "eof\n",
+        "stdin EOF must reach the plugin before the kill (exit path skipped)"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(700),
+        "an EOF-only exit must not wait out the whole grace: {took:?}"
+    );
+}
+
 /// The model's tool_call_id rides the `call_tool` frame: a stateful
 /// extension keys per-call state on it, which the concurrent read-only
 /// batch makes necessary. The id is echoed back as the result here.

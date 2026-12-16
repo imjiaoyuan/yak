@@ -154,18 +154,24 @@ impl Drop for Conn {
     }
 }
 
-/// How long a shutdown frame may take to reach the child and the child to
-/// exit on its own before it is killed. One grace period covers the whole
-/// host (see `Extensions::drop`), not one per resident.
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+/// How long a shutdown frame (and the stdin EOF behind it) may take to let
+/// the child exit on its own before it is killed. One grace period covers the
+/// whole host (see `Extensions::drop`), not one per resident. EOF-only
+/// plugins exit in milliseconds now, so the grace is sized for a plugin whose
+/// `shutdown` handler runs real cleanup (retiring ssh masters, say) rather
+/// than for process teardown.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(1000);
 
 impl Conn {
-    /// Hand the documented shutdown frame to the writer. Sending alone never
-    /// worked: the writer writes asynchronously, so the kill below always won
-    /// the race and the frame never actually arrived — hence the settle that
-    /// follows.
+    /// Hand the documented shutdown frame to the writer, then close the
+    /// child's stdin behind it. The frame is queued first (the writer is
+    /// asynchronous, so the kill below used to win that race and the frame
+    /// never arrived); the EOF that follows lets a plugin that only leaves
+    /// on end of input exit on its own inside the grace instead of being
+    /// killed. Order is preserved by the writer thread's single queue.
     fn request_shutdown(&self) {
         let _ = self.writer.send("{\"type\":\"shutdown\"}\n".to_string());
+        let _ = self.writer.send(proto::CLOSE_STDIN.to_string());
     }
 
     /// Give the child until `deadline` to exit on its own, then kill it and
@@ -1041,11 +1047,10 @@ pub(crate) fn handle_model_request(
 
 impl Drop for Extensions {
     /// Exit is one grace period for the whole install, not one per resident.
-    /// Every child gets the shutdown frame first, then all of them share a
-    /// single 250ms to exit on their own before the stragglers are killed: a
-    /// resident that only leaves on stdin EOF (most python examples) never
-    /// sees the frame in time on its own, so one-by-one dropping used to pay
-    /// the full grace per plugin — ten plugins meant 2.5s at every exit.
+    /// Every child gets the shutdown frame and then stdin EOF, and all of
+    /// them share a single deadline to exit on their own before the
+    /// stragglers are killed: a resident that only leaves on stdin EOF now
+    /// exits immediately, so the grace is not paid per plugin.
     fn drop(&mut self) {
         let mut conns: Vec<Conn> = self
             .exts
