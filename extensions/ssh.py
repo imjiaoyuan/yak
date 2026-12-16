@@ -12,8 +12,10 @@ Long commands stream live: output lines are written to stderr as they
 arrive, which the host renders as the running tool's progress, so a build
 or a slow pipeline reports while it runs instead of dumping at the end.
 
-Hosts live in `ssh.json` beside this script or in `<user_dir>/ssh.json`
-(YAK_USER_PATH honored):
+Hosts live in `ssh.json` beside this script or in the plugin home
+`<user_dir>/extensions/ssh/ssh.json` (YAK_USER_PATH honored; a pre-layout
+`<user_dir>/ssh.json` and `<user_dir>/ssh_known_hosts` are moved there once,
+on first start):
 
     {
       "dev": {"host": "10.0.0.5", "user": "root", "port": 22},
@@ -26,8 +28,9 @@ A host entry may set `host`, `user`, `port`, `identity_file`,
 pins the key on first connect and refuses any later change, `"accept-new"`
 pins on first connect and trusts ssh's own TOFU default, or a path to a
 shared known_hosts file. `strict` and `accept-new` use this extension's
-own file (`<user_dir>/ssh_known_hosts`), never `~/.ssh/known_hosts`, and a
-changed host key is always an error naming the host.
+own file (`<user_dir>/extensions/ssh/known_hosts`), never
+`~/.ssh/known_hosts`, and a changed host key is always an error naming the
+host.
 
 Tools:
 
@@ -83,10 +86,47 @@ def user_dir():
         os.path.expanduser("~"), ".yak")
 
 
+def ssh_home():
+    """The plugin-owned data directory: hosts, pinned host keys and the
+    per-host ControlMaster sockets live together under the user's extension
+    home."""
+    path = os.path.join(user_dir(), "extensions", "ssh")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def known_hosts_path():
+    return os.path.join(ssh_home(), "known_hosts")
+
+
+def migrate_legacy():
+    """Move the pre-layout root `ssh.json` and `ssh_known_hosts` into the
+    plugin home once; an existing destination wins and nothing is ever
+    deleted. The old `ssh-ctl/` socket directory holds no durable data (a
+    moved socket is dead anyway), so it is left alone."""
+    base = user_dir()
+    for legacy_name, target in (
+        ("ssh.json", os.path.join(ssh_home(), "ssh.json")),
+        ("ssh_known_hosts", known_hosts_path()),
+    ):
+        legacy = os.path.join(base, legacy_name)
+        if not os.path.isfile(legacy) or os.path.exists(target):
+            continue
+        try:
+            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+            os.replace(legacy, target)
+            note(f"moved {legacy} to {target}")
+        except OSError as e:
+            note(f"cannot migrate {legacy}: {e}")
+
+
 def _load_hosts():
     paths = [os.path.join(os.path.dirname(os.path.realpath(__file__)),
                           "ssh.json"),
-             os.path.join(user_dir(), "ssh.json")]
+             os.path.join(ssh_home(), "ssh.json")]
     for path in paths:
         try:
             with open(path, encoding="utf-8") as f:
@@ -97,13 +137,21 @@ def _load_hosts():
             note(f"config {path} unreadable: {e}")
             return {}
         hosts = {}
-        for name, entry in (raw.get("hosts") if isinstance(raw, dict) else raw).items():
+        # the documented shape is a flat map of host entries; a
+        # `{"hosts": {...}}` wrapper is accepted too
+        entries = raw.get("hosts") if isinstance(raw, dict) and isinstance(
+            raw.get("hosts"), dict) else raw
+        if not isinstance(entries, dict):
+            note(f"config {path}: expected an object of host entries")
+            return {}
+        for name, entry in entries.items():
             if isinstance(entry, dict):
                 hosts[name] = entry
         return hosts
     return {}
 
 
+migrate_legacy()
 HOSTS = _load_hosts()
 
 
@@ -128,7 +176,7 @@ def control_socket(name):
     Unix sockets worth trusting for this; it simply gets no reuse)."""
     if platform.system() == "Windows":
         return None
-    d = os.path.join(user_dir(), "ssh-ctl")
+    d = os.path.join(ssh_home(), "ctl")
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:
@@ -180,7 +228,7 @@ def ssh_argv(entry, name=None):
         opts += ["-o", "StrictHostKeyChecking=" +
                  ("yes" if mode == "strict" else "accept-new"),
                  "-o", "UserKnownHostsFile=" + _opt_path(
-                     "known hosts file", os.path.join(user_dir(), "ssh_known_hosts")),
+                     "known hosts file", known_hosts_path()),
                  "-o", "HostKeyAlias=" + host]
     elif isinstance(mode, str) and mode and not mode.startswith("-") \
             and not any(c.isspace() or ord(c) < 32 or ord(c) == 127
@@ -286,7 +334,7 @@ def run_ssh(name, remote_command, timeout=0, stdin_text=None):
         # a genuinely new host key (not a changed one): name the two ways to pin it
         text += ("\n[first connect? the host key is not pinned yet; add it: "
                  f"ssh-keyscan -p {entry.get('port', 22)} "
-                 f"{entry.get('host', '')} >> {os.path.join(user_dir(), 'ssh_known_hosts')} "
+                 f"{entry.get('host', '')} >> {known_hosts_path()} "
                  "(then verify the fingerprint out of band), or set "
                  f'"known_hosts": "accept-new" for this host]')
     if proc.returncode != 0 and control_socket(name):
@@ -414,7 +462,7 @@ TOOLS = [
 def status():
     if not HOSTS:
         return "no hosts configured: write ssh.json (beside this script or in " \
-               + os.path.join(user_dir(), "") + ") — see the header of ssh.py"
+               + ssh_home() + ") — see the header of ssh.py"
     rows = []
     for name in sorted(HOSTS):
         entry = HOSTS[name]
