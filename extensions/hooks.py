@@ -52,7 +52,7 @@ The hooks extension cannot add tools, commands, or message rewrites — for
 those, write a real extension. Malformed config files and entries are
 named on stderr and skipped; the rest still load.
 
-Install into ~/.yak/extensions/hooks/ (main.py is the entry), /reload.
+Install into ~/.yak/extensions/hooks.py, /reload.
 """
 
 import json

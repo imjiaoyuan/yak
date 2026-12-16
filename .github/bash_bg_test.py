@@ -19,7 +19,7 @@ def py(code):
 
 class BashBgTests(unittest.TestCase):
     def setUp(self):
-        self.module = runpy.run_path(str(ROOT / "bash_bg" / "main.py"))
+        self.module = runpy.run_path(str(ROOT / "bash_bg.py"))
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.user = Path(self.scratch.name) / "user"
@@ -98,7 +98,7 @@ class BashBgTests(unittest.TestCase):
         self.assertIn("exited", self.call("bash_bg_list", {}))
 
     def test_the_blacklist_gate_reads_bash_bg_commands(self):
-        blacklist = runpy.run_path(str(ROOT / "blacklist" / "main.py"))
+        blacklist = runpy.run_path(str(ROOT / "blacklist.py"))
         blacklist["handle"]({"type": "initialize", "id": 1,
                              "params": {"user_dir": str(self.user), "cwd": str(self.cwd)}})
         denied = blacklist["gate"]({"tool": "bash_bg", "tier": "exec",

@@ -18,7 +18,7 @@ def command_for(script_path):
 
 class HooksExtensionTests(unittest.TestCase):
     def setUp(self):
-        self.module = runpy.run_path(str(ROOT / "hooks" / "main.py"))
+        self.module = runpy.run_path(str(ROOT / "hooks.py"))
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)

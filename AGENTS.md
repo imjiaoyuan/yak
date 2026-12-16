@@ -16,7 +16,7 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | storage formats, permissions, config, history, attachments | [storage internals](docs/architecture.md#storage-ownership) |
 | plugin wire protocol, manifests, plugin-owned files | [extensions](docs/extensions.md) |
 | request-time extension context and its failure semantics | [request context](docs/extensions.md#request-context) |
-| independent-window coordination, file claims and messages | [collab](extensions/collab/README.md) |
+| independent-window coordination, file claims and messages | [collab](docs/collab.md) |
 | testing, local mocks, CI, release and installer maintenance | [development](docs/development.md) |
 | flags and verbatim help output | [README](README.md) |
 | user-facing behavior and environment variables | [usage](docs/usage.md) |

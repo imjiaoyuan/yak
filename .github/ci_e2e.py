@@ -520,6 +520,12 @@ def probe_examples(ex_dir, env):
             if name.endswith(".rs"):
                 argv = ["rustc", "--edition", "2021", "--crate-type", "bin",
                         "--emit", "metadata", "-o", "-", path]
+            elif name.endswith(".R"):
+                if not shutil.which("Rscript"):
+                    skipped.append(f"{name} (Rscript is missing)")
+                    continue
+                argv = ["Rscript", "--vanilla", "-e",
+                        "parse(file=%s)" % json.dumps(path)]
             else:
                 argv = [sys.executable, "-c",
                         "import sys; compile(open(sys.argv[1], encoding='utf-8').read(),"
@@ -1334,7 +1340,7 @@ def main():
     status_context["context"].update(window=100000, percent=20.0, remaining=80000)
     text = render_status(status_context)
     assert "compact auto off\n" in text and "window unknown" not in text, text
-    tpl = os.path.join(root, "extensions", "template.js")
+    tpl = os.path.join(root, "extensions", "templates", "template.js")
     if shutil.which("node"):
         out = subprocess.run(
             ["node", tpl],
@@ -1763,10 +1769,11 @@ def check_rpc(binary):
                             "mock/other": {"context_window": 200000}}}}, f)
         # the blacklist gate plugin plus one ask-list pattern so the bash
         # call raises a remote approval
-        ext = os.path.join(user, "extensions", "blacklist")
-        shutil.copytree(os.path.join(os.path.dirname(__file__), "..", "extensions", "blacklist"),
-                        ext)
-        with open(os.path.join(ext, "blacklist"), "w") as f:
+        ext_dir = os.path.join(user, "extensions")
+        os.makedirs(os.path.join(ext_dir, "blacklist"), exist_ok=True)
+        shutil.copy2(os.path.join(os.path.dirname(__file__), "..", "extensions", "blacklist.py"),
+                     os.path.join(ext_dir, "blacklist.py"))
+        with open(os.path.join(ext_dir, "blacklist", "blacklist"), "w") as f:
             f.write("echo\n")
         env = {**os.environ, "YAK_USER_PATH": user}
         # start_new_session would isolate the child; stdin is the protocol

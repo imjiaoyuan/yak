@@ -15,8 +15,8 @@ CATALOGS = {
     "ls.yak.json": "ls",
     "search.yak.json": "search",
     "jq.yak.json": "jq",
-    "session_search/main.yak.json": "session_search/main.py",
-    "vector_search/main.yak.json": "vector_search/main.py",
+    "session_search.yak.json": "session_search.py",
+    "vector_search.yak.json": "vector_search.py",
 }
 
 
@@ -54,10 +54,10 @@ class LazyManifestTests(unittest.TestCase):
                 self.assertEqual(catalog["lazy"]["tools"], declared_tools(ROOT / source))
 
     def test_r_script_catalog_uses_its_header_as_source_of_truth(self):
-        manifest = json.loads((ROOT / "r_stats/main.yak.json").read_text(encoding="utf-8"))
+        manifest = json.loads((ROOT / "r_stats.yak.json").read_text(encoding="utf-8"))
         self.assertTrue(manifest["lazy"]["description"].strip())
         self.assertNotIn("tools", manifest["lazy"])
-        self.assertIn("yak-tool: r_stats", (ROOT / "r_stats/main.R").read_text(encoding="utf-8"))
+        self.assertIn("yak-tool: r_stats", (ROOT / "r_stats.R").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1] / "extensions"
 
 class ApprovalGateTests(unittest.TestCase):
     def setUp(self):
-        self.module = runpy.run_path(str(ROOT / "approval" / "approval"))
+        self.module = runpy.run_path(str(ROOT / "approval"))
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.user = Path(self.scratch.name) / "user"
