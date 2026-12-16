@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-# A cron for yak: schedules in `~/.yak/schedules.json` fire standalone
-# `yak -p` runs in the background when due, each writing its transcript to
-# `~/.yak/scheduler-logs/<name>-<stamp>.log` (0600, like everything else
-# here). The shape other harnesses call scheduled tasks.
+# A cron for yak: schedules in
+# `~/.yak/extensions/scheduler/schedules.json` fire standalone `yak -p` runs
+# in the background when due, each writing its transcript to
+# `~/.yak/extensions/scheduler/logs/<name>-<stamp>.log` (0600, like
+# everything else here). The shape other harnesses call scheduled tasks.
+# A pre-layout `~/.yak/schedules.json` and `~/.yak/scheduler-logs/` are
+# moved into the plugin home once, on first start.
 #
 #   [
 #     {"name": "nightly-standup", "at": "09:00", "prompt": "summarize yesterday's commits in this repo", "cwd": "~/work/yak"},
@@ -23,6 +26,7 @@
 # Install into ~/.yak/extensions/ or the project's .yak/extensions/, /reload.
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -30,11 +34,58 @@ import time
 from datetime import datetime, timedelta
 
 POLL_SECS = 20
-LOG_DIR = "scheduler-logs"
+LOG_DIR = "logs"
+PLUGIN = "scheduler"
+
+
+def home(user_dir):
+    base = user_dir or os.path.expanduser("~/.yak")
+    return os.path.join(base, "extensions", PLUGIN)
 
 
 def state_path(user_dir):
-    return os.path.join(user_dir or os.path.expanduser("~/.yak"), "schedules.json")
+    return os.path.join(home(user_dir), "schedules.json")
+
+
+def logs_dir(user_dir):
+    return os.path.join(home(user_dir), LOG_DIR)
+
+
+def migrate_legacy(user_dir):
+    """Move the pre-layout root `schedules.json` and `scheduler-logs/` into
+    the plugin home once. An existing destination wins and nothing is ever
+    deleted: the legacy log directory is removed only when it is empty."""
+    base = user_dir or os.path.expanduser("~/.yak")
+    legacy_file = os.path.join(base, "schedules.json")
+    target = state_path(user_dir)
+    if os.path.isfile(legacy_file) and not os.path.exists(target):
+        try:
+            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+            os.replace(legacy_file, target)
+            print(f"scheduler: moved {legacy_file} to {target}",
+                  file=sys.stderr, flush=True)
+        except OSError as e:
+            print(f"scheduler: cannot migrate {legacy_file}: {e}",
+                  file=sys.stderr, flush=True)
+    legacy_logs = os.path.join(base, "scheduler-logs")
+    target_logs = logs_dir(user_dir)
+    if os.path.isdir(legacy_logs):
+        try:
+            os.makedirs(target_logs, mode=0o700, exist_ok=True)
+            for name in os.listdir(legacy_logs):
+                src = os.path.join(legacy_logs, name)
+                dst = os.path.join(target_logs, name)
+                if os.path.isfile(src) and not os.path.exists(dst):
+                    os.replace(src, dst)
+            try:
+                os.rmdir(legacy_logs)
+            except OSError:
+                pass  # something was left behind (or a destination existed)
+            print(f"scheduler: moved {legacy_logs} to {target_logs}",
+                  file=sys.stderr, flush=True)
+        except OSError as e:
+            print(f"scheduler: cannot migrate {legacy_logs}: {e}",
+                  file=sys.stderr, flush=True)
 
 
 def load_schedules(user_dir):
@@ -51,22 +102,57 @@ def expand(path):
 
 
 def first_due(entry, now):
-    """When a schedule first fires after it is loaded."""
+    """When a schedule first fires after it is loaded. A malformed entry
+    raises ValueError naming what is wrong, so the caller can skip that one
+    entry instead of dropping the whole poll."""
     if "every_minutes" in entry:
-        return now + timedelta(minutes=float(entry["every_minutes"]))
-    at = entry.get("at")  # "HH:MM"
-    if at:
-        fire = now.replace(hour=int(at[:2]), minute=int(at[3:5]), second=0)
-        if fire <= now:
-            fire += timedelta(days=1)
-        return fire
-    return None
+        try:
+            minutes = float(entry["every_minutes"])
+        except (TypeError, ValueError):
+            raise ValueError(f"every_minutes {entry['every_minutes']!r} is not a number")
+        if not minutes > 0:
+            raise ValueError(f"every_minutes must be positive, not {minutes}")
+        return now + timedelta(minutes=minutes)
+    if not entry.get("at"):
+        raise ValueError('needs "at" ("HH:MM") or "every_minutes"')
+    hour, minute = _at_time(entry)
+    fire = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if fire <= now:
+        fire += timedelta(days=1)
+    return fire
+
+
+def _at_time(entry):
+    """The `at` time of day as (hour, minute); a malformed value raises."""
+    at = entry.get("at")
+    parts = str(at).split(":")
+    if len(parts) != 2:
+        raise ValueError(f"at {at!r} is not \"HH:MM\"")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise ValueError(f"at {at!r} is not \"HH:MM\"")
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        raise ValueError(f"at {at!r} is not a valid time of day")
+    return hour, minute
 
 
 def next_due(entry, previous):
     if "every_minutes" in entry:
         return previous + timedelta(minutes=float(entry["every_minutes"]))
-    return first_due(entry, previous + timedelta(days=1))
+    # the slot one day after the one that just fired: deriving it from
+    # `first_due(previous + 1 day)` used to land exactly on HH:MM and bump a
+    # second day, so a daily schedule skipped every other day
+    hour, minute = _at_time(entry)
+    return (previous + timedelta(days=1)).replace(
+        hour=hour, minute=minute, second=0, microsecond=0)
+
+
+def _slug(name):
+    """One filename-safe segment for a schedule name: a name like `../x`
+    must not steer the transcript out of the log directory."""
+    keep = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "unnamed")).strip("-.")
+    return keep or "unnamed"
 
 
 class Scheduler(threading.Thread):
@@ -79,6 +165,7 @@ class Scheduler(threading.Thread):
         self.children = []  # live fired processes, reaped in the loop
         self.lock = threading.Lock()
         self.run_now = []   # names requested via /schedule run
+        self.bad = {}       # name → entry signature already reported invalid
 
     def log(self, line):
         sys.stderr.write(f"scheduler: {line}\n")
@@ -91,10 +178,10 @@ class Scheduler(threading.Thread):
             self.log(f"{name}: no prompt, skipped")
             return
         cwd = expand(entry["cwd"]) if entry.get("cwd") else os.getcwd()
-        log_dir = os.path.join(self.user_dir or os.path.expanduser("~/.yak"), LOG_DIR)
-        os.makedirs(log_dir, exist_ok=True)
+        log_dir = logs_dir(self.user_dir)
+        os.makedirs(log_dir, mode=0o700, exist_ok=True)
         stamp = now.strftime("%Y%m%d-%H%M%S")
-        log_path = os.path.join(log_dir, f"{name}-{stamp}.log")
+        log_path = os.path.join(log_dir, f"{_slug(name)}-{stamp}.log")
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         argv = [os.environ.get("YAK_BIN") or "yak", "-p", prompt, "--no-session"]
         if entry.get("model"):
@@ -112,35 +199,61 @@ class Scheduler(threading.Thread):
         finally:
             os.close(fd)
 
+    def report_bad(self, name, signature, reason):
+        """Name a malformed schedule once per edit, not on every poll."""
+        if self.bad.get(name) == signature:
+            return
+        self.bad[name] = signature
+        self.log(f"{name}: schedule entry is invalid ({reason}); fix it in "
+                 f"{state_path(self.user_dir)}")
+
+    def poll(self, now):
+        """One pass over the schedules file. Each entry stands on its own:
+        a malformed one is named once and skipped, so it cannot starve the
+        schedules listed after it."""
+        entries = load_schedules(self.user_dir)
+        if not self.enabled:
+            return
+        with self.lock:
+            due_now, self.run_now = self.run_now, []
+        for name in due_now:
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("name") == name:
+                    self.fire(entry, "manual")
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                self.report_bad("<entry>", json.dumps(entry, sort_keys=True),
+                                "every schedule entry must be a JSON object")
+                continue
+            name = entry.get("name") or "unnamed"
+            seen.add(name)
+            sig = json.dumps(entry, sort_keys=True)
+            try:
+                due = self.next.get(name)
+                if due is None or self.config.get(name) != sig:
+                    due = first_due(entry, now)
+                    self.next[name] = due
+                    self.config[name] = sig
+                    continue
+                if due <= now:
+                    self.fire(entry, "scheduled")
+                    self.next[name] = next_due(entry, due)
+            except (ValueError, TypeError, KeyError) as e:
+                self.next.pop(name, None)
+                self.config.pop(name, None)
+                self.report_bad(name, sig, str(e))
+                continue
+            self.bad.pop(name, None)
+        for name in set(self.next) - seen:
+            del self.next[name], self.config[name]
+
     def run(self):
         while True:
             time.sleep(POLL_SECS)
             try:
                 self.children = [p for p in self.children if p.poll() is None]
-                now = datetime.now()
-                entries = load_schedules(self.user_dir)
-                if not self.enabled:
-                    continue
-                with self.lock:
-                    due_now, self.run_now = self.run_now, []
-                for name in due_now:
-                    for entry in entries:
-                        if entry.get("name") == name:
-                            self.fire(entry, "manual")
-                seen = set()
-                for entry in entries:
-                    name = entry.get("name") or "unnamed"
-                    seen.add(name)
-                    sig = json.dumps(entry, sort_keys=True)
-                    if name not in self.next or self.config.get(name) != sig:
-                        self.next[name] = first_due(entry, now)
-                        self.config[name] = sig
-                        continue
-                    if self.next[name] <= now:
-                        self.fire(entry, "scheduled")
-                        self.next[name] = next_due(entry, self.next[name])
-                for name in set(self.next) - seen:
-                    del self.next[name], self.config[name]
+                self.poll(datetime.now())
             except Exception as e:
                 self.log(f"poll failed, continuing: {e}")
 
@@ -152,6 +265,7 @@ class Scheduler(threading.Thread):
 def handle(msg, state):
     if msg.get("type") == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
+        migrate_legacy(state["user_dir"])
         state["scheduler"] = Scheduler(state["user_dir"])
         state["scheduler"].start()
         return {"events": [], "commands": ["schedule"]}
@@ -167,17 +281,21 @@ def handle(msg, state):
             return "scheduler paused (running tasks continue; `schedule on` resumes)"
         if args.startswith("run "):
             name = args[4:].strip()
-            if not any(e.get("name") == name for e in entries):
-                return f"no schedule named {name!r} — edit ~/.yak/schedules.json"
+            if not any(isinstance(e, dict) and e.get("name") == name for e in entries):
+                return (f"no schedule named {name!r} — edit "
+                        f"{state_path(state.get('user_dir'))}")
             sched.schedule_now(name)
-            return f"{name} firing now (transcript lands in ~/.yak/{LOG_DIR}/)"
+            return (f"{name} firing now (transcript lands in "
+                    f"{logs_dir(state.get('user_dir'))}/)")
         if not entries:
             return (
-                "no schedules — add entries to ~/.yak/schedules.json:\n"
+                f"no schedules — add entries to {state_path(state.get('user_dir'))}:\n"
                 '  [{"name": "daily", "at": "09:00", "prompt": "...", "cwd": "..."}]'
             )
         lines = ["schedules:" + ("" if sched.enabled else " (paused — /schedule on)")]
         for entry in entries:
+            if not isinstance(entry, dict):
+                continue
             name = entry.get("name") or "unnamed"
             cadence = (
                 f"every {entry['every_minutes']}m" if "every_minutes" in entry
