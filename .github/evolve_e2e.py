@@ -74,11 +74,10 @@ def check(binary):
             (project / ".git").mkdir()
             extensions = user / "extensions"
             extensions.mkdir()
-            for name, source in (("memory", ROOT / "extensions/memory"),
-                                 ("skills", ROOT / "extensions/skills/main.py")):
-                dest = extensions / name
-                dest.mkdir()
-                shutil.copy2(source, dest / "main.py")
+            shutil.copy2(ROOT / "extensions/memory.py", extensions / "memory.py")
+            dest = extensions / "skills"
+            dest.mkdir()
+            shutil.copy2(ROOT / "extensions/skills/main.py", dest / "main.py")
             shutil.copytree(ROOT / "extensions/_learning", extensions / "_learning")
             shutil.copytree(ROOT / "extensions/evolve", extensions / "evolve", ignore=shutil.ignore_patterns("__pycache__"))
             (user / "config.json").write_text(json.dumps({

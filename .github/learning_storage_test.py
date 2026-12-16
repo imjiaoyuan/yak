@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSIONS = ROOT / "extensions"
-MEMORY_PATH = EXTENSIONS / "memory"
+MEMORY_PATH = EXTENSIONS / "memory.py"
 
 sys.path.insert(0, str(EXTENSIONS))
 from _learning import storage  # noqa: E402

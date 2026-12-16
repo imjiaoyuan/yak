@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_PATH = ROOT / "extensions" / "skills" / "main.py"
-MEMORY_PATH = ROOT / "extensions" / "memory"
+MEMORY_PATH = ROOT / "extensions" / "memory.py"
 
 SKILLS = runpy.run_path(str(SKILLS_PATH))
 STORAGE = SKILLS["storage"]

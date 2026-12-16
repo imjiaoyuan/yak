@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """memory — a resident yak extension: durable facts, audited and budgeted.
 
-Copy this file to ~/.yak/extensions/memory/main.py (with the shared
-extensions/_learning package beside it), chmod +x, /reload. It mounts one
+Copy this file to ~/.yak/extensions/memory.py (with the shared
+extensions/_learning package beside it), chmod +x, /reload. An older
+`extensions/memory/main.py` install still works. It mounts one
 tool:
 
   memory {text}                        append one dated fact (global)
@@ -48,8 +49,8 @@ ACTIONS = ("list", "add", "patch", "remove", "compact")
 def _load_storage():
     """Import _learning.storage from the two supported layouts only.
 
-    Source: extensions/memory (a file) -> extensions.
-    Installed: extensions/memory/main.py -> extensions.
+    Source: extensions/memory.py -> extensions.
+    Installed: extensions/memory.py (or legacy extensions/memory/main.py) -> extensions.
     """
     try:
         here = os.path.dirname(os.path.abspath(__file__))

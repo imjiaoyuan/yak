@@ -84,7 +84,7 @@ class ExtensionLayoutTests(unittest.TestCase):
             self.assertIn("sample", module["names"](str(root), str(root)))
 
     def test_model_pin_uses_plugin_owned_state(self):
-        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/model_pin"))
+        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/model_pin.py"))
         with tempfile.TemporaryDirectory() as scratch:
             with patch.dict(os.environ, {"YAK_USER_PATH": scratch}):
                 self.assertEqual(Path(module["pins_path"]()), Path(scratch) / "extensions/model_pin/pins.json")
