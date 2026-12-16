@@ -121,6 +121,32 @@ class ExtensionLayoutTests(unittest.TestCase):
                 started = module["start_run"](PROBE_GRAPH, {}, graphs={"probe": PROBE_GRAPH})
                 self.assertTrue((user / "extensions/workflow/runs" / (started["run_id"] + ".jsonl")).is_file())
 
+    def test_single_file_examples_are_discoverable_after_a_plain_copy(self):
+        # discovery needs an executable entry (or a sidecar command) for a
+        # single file on unix: a 0644 example mounts nothing when copied
+        if os.name == "nt":
+            self.skipTest("the exec bit is unix-only")
+        root = Path(__file__).resolve().parents[1] / "extensions"
+        missing = []
+        for path in sorted(root.iterdir()):
+            if not path.is_file() or path.name.endswith(".yak.json"):
+                continue
+            head = path.read_text(encoding="utf-8", errors="replace")[:4000]
+            if "--- yak-tool:" in head:
+                continue  # a script tool declares its own interpreter
+            sidecar = path.with_name(path.name.rsplit(".", 1)[0] + ".yak.json"
+                                     if "." in path.name else path.name + ".yak.json")
+            if sidecar.is_file():
+                try:
+                    declared = json.loads(sidecar.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    declared = {}
+                if isinstance(declared, dict) and declared.get("command"):
+                    continue
+            if not os.access(path, os.X_OK):
+                missing.append(path.name)
+        self.assertEqual(missing, [], f"non-executable single-file examples: {missing}")
+
     def test_workflow_reads_legacy_homes_in_place(self):
         module = runpy.run_path(str(WORKFLOW))
         with tempfile.TemporaryDirectory() as scratch:
