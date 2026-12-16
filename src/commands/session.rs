@@ -187,6 +187,21 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         .or(settings.max_request_bytes)
         .unwrap_or(crate::core::http::MAX_REQUEST_BYTES);
 
+    // hard caps on one run: the round cap is settable per run (the flag
+    // beats the config key), the token budget comes from config
+    let round_cap = args.opt(&["max-rounds"]);
+    let max_rounds: Option<usize> = match round_cap {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                return Err(format!(
+                    "invalid --max-rounds '{raw}' (want a positive integer)"
+                ));
+            }
+        },
+        None => settings.max_rounds,
+    };
+
     // heavy attachments are the one thing that reaches that ceiling: say so
     // now, while the fix is still in the user's hands
     if let Some(warning) = crate::providers::attachment_weight(&attachments, max_request_bytes) {
@@ -240,6 +255,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
 
     let mut session = crate::agent::session::Session {
         max_request_bytes,
+        max_rounds,
+        max_tokens: settings.max_tokens,
         // the auto-compaction trigger (agent.compact_at_tokens, used only when
         // the window is unknown) and the tail each compaction keeps: a provider
         // that refuses a prompt still forces one

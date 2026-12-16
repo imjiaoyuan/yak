@@ -217,6 +217,8 @@ fn read_request(c: &mut std::net::TcpStream) {
 fn tight_session(seed: Vec<Msg>) -> Session {
     Session {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        max_rounds: None,
+        max_tokens: None,
         compact: CompactConfig {
             trigger_tokens: Some(4_000),
             keep_recent_tokens: 100,
@@ -558,6 +560,8 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
     let store = threads::Store::open_path(&dir).unwrap();
     let mut session = Session {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        max_rounds: None,
+        max_tokens: None,
         compact: CompactConfig::default(),
         cache_ttl: None,
         model: Some(crate::providers::ResolvedModel {
@@ -683,6 +687,8 @@ done
     };
     let mut session = Session {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        max_rounds: None,
+        max_tokens: None,
         compact: CompactConfig::default(),
         cache_ttl: None,
         model: Some(crate::providers::ResolvedModel {
@@ -1018,6 +1024,8 @@ fn a_failed_round_persists_its_tool_rounds() {
     std::fs::create_dir_all(&cwd).unwrap();
     let mut session = Session {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        max_rounds: None,
+        max_tokens: None,
         compact: CompactConfig::default(),
         cache_ttl: None,
         model: Some(crate::providers::ResolvedModel {
@@ -1096,6 +1104,8 @@ fn a_persist_failure_is_kept_visible() {
     std::fs::create_dir_all(&cwd).unwrap();
     let mut session = Session {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+        max_rounds: None,
+        max_tokens: None,
         compact: CompactConfig::default(),
         cache_ttl: None,
         model: Some(crate::providers::ResolvedModel {
@@ -1881,4 +1891,28 @@ fn tool_end_json_names_attachments_without_their_bytes() {
         event["attachments"][0].get("base64_data").is_none(),
         "payloads never ride the event stream: {event}"
     );
+}
+
+#[test]
+fn the_agent_options_carry_the_configured_run_caps() {
+    let compact = CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 20_000,
+    };
+    let opts = agent_opts(
+        1024,
+        Some(7),
+        Some(9_000),
+        None,
+        std::path::Path::new("."),
+        true,
+        &compact,
+        None,
+        test_extensions(),
+        "cache-key",
+        None,
+        None,
+    );
+    assert_eq!(opts.max_rounds, Some(7));
+    assert_eq!(opts.max_tokens, Some(9_000));
 }

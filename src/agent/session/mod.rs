@@ -20,6 +20,8 @@ use crate::providers::{Msg, ResolvedModel};
 #[allow(clippy::too_many_arguments)] // the fields are AgentOptions' own
 fn agent_opts<'a>(
     max_request_bytes: usize,
+    max_rounds: Option<usize>,
+    max_tokens: Option<u64>,
     system: Option<&'a str>,
     cwd: &std::path::Path,
     stream: bool,
@@ -32,6 +34,8 @@ fn agent_opts<'a>(
 ) -> AgentOptions<'a> {
     AgentOptions {
         max_request_bytes,
+        max_rounds,
+        max_tokens,
         system,
         cwd: cwd.to_path_buf(),
         stream,
@@ -75,6 +79,12 @@ pub struct Session {
     /// ceiling on one serialized request body; a gateway in front of the
     /// model may refuse far less than the provider documents
     pub max_request_bytes: usize,
+    /// hard cap on model rounds per task (`agent.max_rounds` / `--max-rounds`);
+    /// None keeps the built-in 500-round cap
+    pub max_rounds: Option<usize>,
+    /// hard cap on cumulative input+output tokens per task
+    /// (`agent.max_tokens`); None = no token budget
+    pub max_tokens: Option<u64>,
     pub stream: bool,
     pub compact: CompactConfig,
     /// how long to ask the provider to hold this conversation's prompt-cache
@@ -639,6 +649,8 @@ impl Session {
         }
         let opts = agent_opts(
             self.max_request_bytes,
+            self.max_rounds,
+            self.max_tokens,
             self.system.as_deref(),
             &self.cwd,
             self.stream,
@@ -859,6 +871,8 @@ impl Session {
         };
         let opts = agent_opts(
             self.max_request_bytes,
+            self.max_rounds,
+            self.max_tokens,
             self.system.as_deref(),
             &self.cwd,
             self.stream,

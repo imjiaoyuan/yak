@@ -44,6 +44,12 @@ const SPECS: &[OptSpec] = &[
         "N"
     ),
     value_spec!(
+        "max-rounds",
+        None,
+        "Stop the run after this many model rounds (500 by default)",
+        "N"
+    ),
+    value_spec!(
         "approval",
         None,
         "Unattended approval answer: allow (installed gates still decide)",
