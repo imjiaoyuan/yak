@@ -147,6 +147,66 @@ class ExtensionLayoutTests(unittest.TestCase):
                 missing.append(path.name)
         self.assertEqual(missing, [], f"non-executable single-file examples: {missing}")
 
+    def test_plugin_owned_state_homes_and_legacy_migration(self):
+        here = Path(__file__).resolve().parents[1] / "extensions"
+        for script, legacy_name, fn in (
+            ("todo_board.py", "todos.json", "state_path"),
+            ("stop_guard.py", "goals.json", "state_path"),
+            ("usage_tracker.py", "usage.jsonl", "ledger_path"),
+            ("scheduler.py", "schedules.json", "state_path"),
+        ):
+            module = runpy.run_path(str(here / script))
+            with tempfile.TemporaryDirectory() as scratch:
+                user = Path(scratch) / "user"
+                user.mkdir()
+                (user / legacy_name).write_text('{"legacy": true}', encoding="utf-8")
+                module["migrate_legacy"](str(user))
+                home = user / "extensions" / Path(script).stem / legacy_name
+                self.assertEqual(Path(module[fn](str(user))), home, script)
+                self.assertTrue(home.is_file(), script)
+                self.assertFalse((user / legacy_name).exists(), script)
+                self.assertEqual(home.read_text(encoding="utf-8"), '{"legacy": true}')
+                module["migrate_legacy"](str(user))  # idempotent
+                # an existing destination wins: the legacy file is left alone
+                (user / legacy_name).write_text('{"new": true}', encoding="utf-8")
+                home.write_text('{"kept": true}', encoding="utf-8")
+                module["migrate_legacy"](str(user))
+                self.assertEqual(home.read_text(encoding="utf-8"), '{"kept": true}')
+                self.assertTrue((user / legacy_name).is_file(), script)
+
+    def test_scheduler_migrates_the_legacy_log_directory(self):
+        module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extensions/scheduler.py"))
+        with tempfile.TemporaryDirectory() as scratch:
+            user = Path(scratch) / "user"
+            legacy = user / "scheduler-logs"
+            legacy.mkdir(parents=True)
+            (legacy / "daily-20260101-090000.log").write_text("ran\n", encoding="utf-8")
+            module["migrate_legacy"](str(user))
+            moved = user / "extensions" / "scheduler" / "logs" / "daily-20260101-090000.log"
+            self.assertTrue(moved.is_file())
+            self.assertEqual(moved.read_text(encoding="utf-8"), "ran\n")
+            self.assertFalse(legacy.exists())
+            self.assertEqual(Path(module["logs_dir"](str(user))), moved.parent)
+
+    def test_ssh_plugin_home_holds_hosts_and_pinned_keys(self):
+        here = Path(__file__).resolve().parents[1] / "extensions"
+        with tempfile.TemporaryDirectory() as scratch:
+            user = Path(scratch) / "user"
+            user.mkdir()
+            (user / "ssh.json").write_text(json.dumps({"dev": {"host": "10.0.0.5"}}), encoding="utf-8")
+            (user / "ssh_known_hosts").write_text("10.0.0.5 ssh-ed25519 AAAA\n", encoding="utf-8")
+            with patch.dict(os.environ, {"YAK_USER_PATH": str(user)}):
+                module = runpy.run_path(str(here / "ssh.py"))
+                home = user / "extensions" / "ssh"
+                self.assertEqual(Path(module["known_hosts_path"]()), home / "known_hosts")
+                self.assertTrue((home / "ssh.json").is_file())
+                self.assertTrue((home / "known_hosts").is_file())
+                self.assertFalse((user / "ssh.json").exists())
+                self.assertEqual(sorted(module["HOSTS"]), ["dev"])
+                sock = module["control_socket"]("dev")
+                if sock is not None:
+                    self.assertEqual(Path(sock).parent, home / "ctl")
+
     def test_workflow_reads_legacy_homes_in_place(self):
         module = runpy.run_path(str(WORKFLOW))
         with tempfile.TemporaryDirectory() as scratch:
