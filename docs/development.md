@@ -66,7 +66,8 @@ The Python scripts below are CI-local harnesses, not shipped runtime code. Pass 
 | `ci_e2e.py` | full CLI paths, extensions, RPC and local provider mocks |
 | `ci_repl.py` | PTY interaction: multiline keys, kitty CSI-u folding, `!` completion, ctrl+g editor round-trip, and `/tree` branching with real file writes and `workspace_checkpoint.py` restore |
 | `provider_e2e.py` | native Responses and Gemini against local mocks |
-| `wf_e2e.py` | `extensions/workflow/main.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle |
+| `wf_e2e.py` | `extensions/workflow/main.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle (a real pty REPL, Unix only) |
+| `wf_protocol_e2e.py` | the same workflow scenarios driven over the extension's own stdio protocol with real `yak --json` agent nodes — no terminal, so it runs on every platform including Windows |
 | `bioinformatics_e2e.py` | bioinformatics extension through the host |
 | `evolve_e2e.py` | automatic learning through the host |
 | `collab_e2e.py` | independent plugin processes sharing a project: request context, file conflict denial, disjoint writes and transcript persistence |
