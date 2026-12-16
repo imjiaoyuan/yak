@@ -183,6 +183,9 @@ class McpResourceTests(unittest.TestCase):
     def cache(self):
         return json.loads((self.root / "cache.json").read_text(encoding="utf-8"))
 
+    def plugin_cache(self):
+        return json.loads((self.root / "mcp_bridge" / "cache.json").read_text(encoding="utf-8"))
+
     def drive(self, frames):
         proc = subprocess.Popen([sys.executable, str(self.root / "mcp_bridge.py")],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -209,6 +212,35 @@ class McpResourceTests(unittest.TestCase):
                 self.bridge_stderr = proc.stderr.read()
                 proc.stderr.close()
         return replies
+
+    def test_the_plugin_home_holds_config_and_cache(self):
+        # the documented layout: a single-file install keeps its data in a
+        # `mcp_bridge/` directory beside the script, not loose in the shared
+        # extensions home
+        owned = self.root / "mcp_bridge"
+        owned.mkdir()
+        path = self.write_server("fake_mcp.py", fake_server(
+            {}, {"tools/list": {"first": {"tools": [
+                {"name": "probe", "inputSchema": {"type": "object", "properties": {}}}]}}}, {}))
+        (owned / "config.json").write_text(
+            json.dumps({"fake": {"command": sys.executable, "args": [str(path)]}}),
+            encoding="utf-8")
+        replies = self.drive([{"type": "initialize", "id": 1, "v": 1}])
+        self.assertEqual([t["name"] for t in replies[0]["result"]["tools"]], ["fake__probe"])
+        self.assertIn("fake", self.plugin_cache())
+        self.assertFalse((self.root / "cache.json").exists(),
+                         "the plugin home layout must not also write a root cache")
+        self.assertNotIn("legacy", "\n".join(self.bridge_stderr.splitlines()[:5]))
+
+    def test_a_legacy_config_beside_the_script_is_still_read_and_named(self):
+        # a pre-layout install keeps working, and the log names the old spot
+        # so the file can be moved into the plugin home
+        self.bridge(fake_server({}, {"tools/list": {"first": {"tools": [
+            {"name": "probe", "inputSchema": {"type": "object", "properties": {}}}]}}}, {}))
+        replies = self.drive([{"type": "initialize", "id": 1, "v": 1}])
+        self.assertEqual([t["name"] for t in replies[0]["result"]["tools"]], ["fake__probe"])
+        self.assertTrue((self.root / "cache.json").exists())
+        self.assertIn("legacy location", self.bridge_stderr)
 
     def test_resources_mount_only_when_the_handshake_declares_them(self):
         self.bridge(fake_server({}, {"tools/list": {"first": {"tools": []}}}, {}))
@@ -859,6 +891,9 @@ class McpResourceTests(unittest.TestCase):
             "one": {"key": "one", "tools": [{"name": "old-one"}]},
             "two": {"key": "two", "tools": [{"name": "old-two"}]},
         }
+        owned = self.root / "mcp_bridge"
+        owned.mkdir()
+        (owned / "config.json").write_text("{}", encoding="utf-8")
         module = runpy.run_path(str(self.root / "mcp_bridge.py"))
         module["save_cache"](initial, changed=set(initial))
         script = self.cache_writer()
@@ -874,7 +909,7 @@ class McpResourceTests(unittest.TestCase):
         go.write_text("", encoding="utf-8")
         self.finish_cache_writer(one)
         self.finish_cache_writer(two)
-        cached = self.cache()
+        cached = self.plugin_cache()
         self.assertEqual(sorted(cached), ["base", "one", "two"])
         self.assertEqual([t["name"] for t in cached["one"]["tools"]], ["new-one"])
         self.assertEqual([t["name"] for t in cached["two"]["tools"]], ["new-two"])
@@ -891,6 +926,9 @@ class McpResourceTests(unittest.TestCase):
             "gone": {"key": "gone", "tools": [{"name": "gone"}]},
             "own": {"key": "own", "tools": [{"name": "old-own"}]},
         }
+        owned = self.root / "mcp_bridge"
+        owned.mkdir()
+        (owned / "config.json").write_text("{}", encoding="utf-8")
         module = runpy.run_path(str(self.root / "mcp_bridge.py"))
         module["save_cache"](initial, changed=set(initial))
         script = self.cache_writer()
@@ -906,7 +944,7 @@ class McpResourceTests(unittest.TestCase):
         module["save_cache"](current, changed={"peer", "gone"})
         go.write_text("", encoding="utf-8")
         self.finish_cache_writer(writer)
-        cached = self.cache()
+        cached = self.plugin_cache()
         self.assertEqual([t["name"] for t in cached["peer"]["tools"]], ["new-peer"],
                          "the stale writer must not roll a peer listing back")
         self.assertNotIn("gone", cached, "a stale snapshot must not resurrect a removed entry")

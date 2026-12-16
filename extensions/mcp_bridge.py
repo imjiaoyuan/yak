@@ -10,9 +10,10 @@ call_tool is forwarded to the matching server's tools/call with the text
 content pieces joined, and any image block saved under the host's `tmp/`
 and attached to the result as vision input.
 
-Configuration lives next to this file in `config.json` (same directory), a
-flat map of server entries — the usual `{"mcpServers": {...}}` wrapper is
-unwrapped when present:
+Configuration lives in the plugin home `mcp_bridge/config.json` beside
+this file (a pre-layout `config.json` directly next to it is still read,
+with a warning in the log), a flat map of server entries — the usual
+`{"mcpServers": {...}}` wrapper is unwrapped when present:
 
     {
       "fetch":  {"command": "uvx", "args": ["mcp-server-fetch"]},
@@ -32,8 +33,9 @@ server that fails to start or to finish its initialize handshake is
 skipped with a dim warning on stderr — the bridge and the remaining
 servers stay up.
 
-Startup is lazy: a server's tool listing is cached in `cache.json`,
-keyed by a hash of its effective entry (including `${VAR}` expansions),
+Startup is lazy: a server's tool listing is cached in `mcp_bridge/cache.json`
+(beside this file in the legacy layout), keyed by a hash of its effective
+entry (including `${VAR}` expansions),
 and a warm cache mounts the tools instantly without spawning the server —
 the child starts on its first tools/call instead, so a cold host start
 touches no MCP child. An entry whose hash misses (first run, or a changed
@@ -1165,13 +1167,19 @@ def attachment_dir():
     return path
 
 
-def save_images(server, images):
+def save_images(server, images, accept=True):
     """Write image blocks under `attachment_dir()` and report what could not
     ride. Returns (paths, notes): a note is a sentence for the model, so a
-    picture it cannot see is never a silent gap."""
+    picture it cannot see is never a silent gap. `accept=False` (the call
+    frame's `context.images` says the selected model takes no image input)
+    keeps the bytes out of `tmp/` entirely: the provider would only replace
+    them with an `image omitted` note, leaving an orphan file behind."""
     paths, notes = [], []
     if not images:
         return paths, notes
+    if not accept:
+        return [], [f"[image{_mime_tag(mime)} omitted: the current model does "
+                     "not support images]" for mime, _data in images]
     try:
         target = attachment_dir()
     except OSError as e:
@@ -1233,11 +1241,39 @@ def target_note(error):
     return f"the attachment directory is unusable ({error})"
 
 
+def _script_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _plugin_home():
+    """The plugin-owned data directory beside this script: a single-file
+    install keeps its config, cache and lock together here, matching the
+    layout every other example uses."""
+    return os.path.join(_script_dir(), "mcp_bridge")
+
+
+def config_path():
+    """The plugin-owned `mcp_bridge/config.json`, or the pre-layout file
+    beside the script. A `config.json` directly next to the script is still
+    read so an existing install keeps working; it is the legacy location and
+    the log names it."""
+    owned = os.path.join(_plugin_home(), CONFIG_NAME)
+    legacy = os.path.join(_script_dir(), CONFIG_NAME)
+    if os.path.isfile(owned) or not os.path.isfile(legacy):
+        return owned, False
+    return legacy, True
+
+
 def load_config():
-    """config.json beside this script. Missing file: no servers, no tools —
-    the bridge mounts nothing and stays quiet. An `{"mcpServers": {...}}`
-    wrapper (the agent-plugins.org shape MCP repos ship) is unwrapped."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_NAME)
+    """`mcp_bridge/config.json` beside this script (a legacy `config.json`
+    right beside the script is read too, with a warning). Missing file: no
+    servers, no tools — the bridge mounts nothing and stays quiet. An
+    `{"mcpServers": {...}}` wrapper (the agent-plugins.org shape MCP repos
+    ship) is unwrapped."""
+    path, legacy = config_path()
+    if legacy:
+        log(f"reading {path} (legacy location; move it to "
+            f"{os.path.join(_plugin_home(), CONFIG_NAME)})")
     try:
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -1276,11 +1312,14 @@ def spec_key(spec):
 
 
 def _cache_path():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), CACHE_NAME)
+    """`cache.json` in the plugin home, or beside the script when the
+    config still lives there (one layout per install, never two caches)."""
+    path, _legacy = config_path()
+    return os.path.join(os.path.dirname(path), CACHE_NAME)
 
 
 def load_cache():
-    """Cached tool listings beside this script. Missing or unreadable
+    """Cached tool listings in the plugin home. Missing or unreadable
     cache costs nothing: every server just starts eagerly once."""
     try:
         with open(_cache_path(), encoding="utf-8") as f:
@@ -1299,6 +1338,11 @@ def _cache_lock(cancel=None):
     msvcrt locks byte 0, and writing that byte would make a concurrent
     opener fail instead of waiting."""
     lock_path = _cache_path() + ".lock"
+    try:
+        os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(
+            f"cannot create the cache directory for {lock_path}: {e}") from None
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     if os.name != "nt":
         try:
@@ -1361,6 +1405,7 @@ def save_cache(cache, changed=None, cancel=None):
                 else:
                     merged.pop(name, None)
         directory = os.path.dirname(path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=CACHE_NAME + ".", suffix=".tmp",
                                    dir=directory)
         try:
@@ -1900,7 +1945,11 @@ def main():
             except Exception as e:
                 log(f"{sname}: cache refresh failed: {e}")
             text, is_error, images = text_of(result)
-            paths, notes = save_images(sname, images)
+            # the host publishes whether the selected model accepts image
+            # input on every call frame: no point writing bytes the provider
+            # will drop (and a text-only run must not leave orphan tmp files)
+            accept_images = (msg.get("context") or {}).get("images", True) is not False
+            paths, notes = save_images(sname, images, accept_images)
             declined = srv.elicitation_declines - declines_before
             if declined:
                 # the server asked a human something mid-call; the model has
