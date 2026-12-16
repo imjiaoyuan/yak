@@ -404,6 +404,7 @@ class StdioTransport:
                 return None
         if cancel is not None and cancel.is_set():
             self.last_error_kind = "cancelled"
+            self._cancel_request(rid, "cancelled")
             return None
         result = slot[0] if slot else None
         if result is None:
