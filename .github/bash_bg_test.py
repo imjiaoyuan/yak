@@ -105,11 +105,11 @@ class BashBgTests(unittest.TestCase):
     def test_a_detached_job_survives_shutdown_and_stays_killable(self):
         job = self.call("bash_bg", {"command": py("import time; print('bg-ready', flush=True); "
                                                   "time.sleep(30)"),
-                                     "detach": True}).split()[1]
+                                     "detach": True})
+        self.assertIn("keeps running after this session ends", job)
+        job = job.split()[1]
         reply = self.call("bash_bg", {"command": py("print('x')"), "detach": False})
         self.assertIn("terminated when the session ends", reply)
-        reply = self.call("bash_bg", {"command": py("print('x')"), "detach": True})
-        self.assertIn("keeps running after this session ends", reply)
         self.wait_for(lambda: "bg-ready" in self.call("bash_bg_read", {"id": job}),
                       "the job to print")
         pid = self.metadata_pid(job)
