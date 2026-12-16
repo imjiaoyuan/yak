@@ -24,6 +24,7 @@ the URL leaves the machine either way. Protocol: newline-delimited JSON
 on stdio, one reply per request id (docs/extensions.md has the reference).
 """
 
+import contextlib
 import json
 import os
 import re
@@ -214,7 +215,10 @@ def fetch(url):
             # human-readable cap, not the byte count
             data = resp.read(DOWNLOAD_MAX_BYTES + 1)
     except urllib.error.HTTPError as e:
-        raise Exception(f"Failed to fetch {url}: HTTP {e.code}") from None
+        code = e.code
+        with contextlib.suppress(OSError):
+            e.close()
+        raise Exception(f"Failed to fetch {url}: HTTP {code}") from None
     except urllib.error.URLError as e:
         # ureq's transport errors read like "url timed out: ..."; keep the
         # same prefix and carry the reason
@@ -406,7 +410,10 @@ def ds_fetch(url):
             # the same byte cap the direct GET path enforces
             data = r.read(DOWNLOAD_MAX_BYTES + 1)
     except urllib.error.HTTPError as e:
-        raise Exception(f"DeepSeek fetch: HTTP {e.code}") from None
+        code = e.code
+        with contextlib.suppress(OSError):
+            e.close()
+        raise Exception(f"DeepSeek fetch: HTTP {code}") from None
     except OSError as e:
         raise Exception(f"DeepSeek fetch: {e}") from None
     if len(data) > DOWNLOAD_MAX_BYTES:
