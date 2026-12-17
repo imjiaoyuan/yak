@@ -1,8 +1,7 @@
 //! File reading behind the agent's `read` tool: plain text only,
 //! streamed through a line window (`window`). Everything else is refused
-//! as binary with a bounded local command (pdftotext, samtools, duckdb,
-//! ...) — parsing other formats is the model's job via the bash tool, not
-//! the binary's.
+//! as binary — parsing other formats is the model's job via the bash tool,
+//! not the binary's.
 
 mod lines;
 
@@ -28,7 +27,7 @@ const BINARY_EXTS: &[&str] = &[
 ];
 
 /// Trailing suffixes that only compress: the suffix before them names the
-/// format (`x.vcf.gz` is a VCF) and picks the hint.
+/// format (`x.vcf.gz` is a VCF).
 const COMPRESS_EXTS: &[&str] = &["gz", "bgz", "zst", "xz", "bz2", "lz4"];
 
 /// Leading signatures of binary streams whose first 8 KiB need not hold a
@@ -62,10 +61,9 @@ pub enum Error {
     /// the scan was aborted by a cooperative interrupt (ctrl-c) mid-read.
     Interrupted,
     /// a format we do not parse: the suffix that named it ("" when only
-    /// the bytes did) and a bounded local command when one is known.
+    /// the bytes did).
     Binary {
         format: String,
-        hint: Option<&'static str>,
     },
     /// the bytes are not UTF-8 — reported instead of transliterated.
     NonUtf8,
@@ -89,11 +87,8 @@ pub struct Window {
 pub fn window(path: &Path, offset: usize, limit: usize) -> Result<Window, Error> {
     let ext = ext_of(path);
     if BINARY_EXTS.contains(&ext.as_str()) {
-        let format = format_ext(path);
-        let command = hint(&format).or_else(|| hint(&ext));
         return Err(Error::Binary {
-            format,
-            hint: command,
+            format: format_ext(path),
         });
     }
     let file = std::fs::File::open(path).map_err(io_err)?;
@@ -102,7 +97,6 @@ pub fn window(path: &Path, offset: usize, limit: usize) -> Result<Window, Error>
     if let Some(format) = sniffed(head) {
         return Err(Error::Binary {
             format: format.to_string(),
-            hint: hint(format),
         });
     }
     let w =
@@ -154,39 +148,6 @@ fn format_ext(path: &Path) -> String {
     ext
 }
 
-/// Bounded local commands for the formats we refuse to parse; `FILE`
-/// stands for the path. Headers and streams are capped: an unbounded dump
-/// only ever shows the model its tail.
-fn hint(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "pdf" => "pdftotext FILE -",
-        "bam" | "cram" => "samtools view -H FILE",
-        "bcf" | "vcf" => "bcftools view -h FILE",
-        "parquet" | "feather" | "arrow" | "ipc" | "avro" | "orc" => {
-            "duckdb -c \"DESCRIBE SELECT * FROM 'FILE'\""
-        }
-        "hdf5" | "h5" | "h5ad" | "loom" => "h5ls FILE",
-        "sqlite" | "sqlite3" | "db" => "sqlite3 FILE .schema",
-        "duckdb" => "duckdb FILE -c \"SHOW TABLES\"",
-        "bw" | "bigwig" => "bigWigInfo FILE",
-        "bb" | "bigbed" => "bigBedInfo FILE",
-        "npy" => "python -c \"import numpy as np; print(np.load('FILE').shape)\"",
-        "npz" => "python -c \"import numpy as np; print(np.load('FILE').files)\"",
-        "rds" => "Rscript -e \"print(readRDS('FILE'))\"",
-        "rda" | "rdata" => "Rscript -e \"load('FILE'); print(ls())\"",
-        "xls" | "doc" | "ppt" => "libreoffice --headless --convert-to csv FILE",
-        "tar" => "tar tf FILE | head -100",
-        "zip" => "unzip -l FILE | head -100",
-        "7z" => "7z l FILE | head -100",
-        "gz" | "bgz" => "zcat FILE | head -200",
-        "zst" => "zstdcat FILE | head -200",
-        "xz" => "xzcat FILE | head -200",
-        "bz2" => "bzcat FILE | head -200",
-        "lz4" => "lz4cat FILE | head -200",
-        _ => return None,
-    })
-}
-
 fn io_err(e: std::io::Error) -> Error {
     Error::Io(e.to_string())
 }
@@ -223,31 +184,24 @@ mod tests {
         );
     }
 
-    /// The suffix under a trailing compression suffix names the format and
-    /// picks the hint; without one the compression itself does.
+    /// The suffix under a trailing compression suffix names the format;
+    /// without one the compression itself does.
     #[test]
-    fn a_compressed_format_keeps_its_own_hint() {
+    fn a_compressed_format_keeps_its_own_name() {
         assert_eq!(format_ext(Path::new("x.vcf.gz")), "vcf");
         assert_eq!(format_ext(Path::new("x.fa.zst")), "fa");
         assert_eq!(format_ext(Path::new("x.tgz")), "tar");
         assert_eq!(format_ext(Path::new("x.GZ")), "gz");
         assert_eq!(format_ext(Path::new("x.txt")), "txt");
-        assert_eq!(hint("vcf"), Some("bcftools view -h FILE"));
-        assert_eq!(hint("fa"), None);
-        assert_eq!(hint("gz"), Some("zcat FILE | head -200"));
-        assert_eq!(hint("txt"), None);
     }
 
     #[test]
-    fn a_compressed_file_falls_back_to_its_compression_hint() {
+    fn a_compressed_file_names_the_inner_format() {
         let dir = crate::core::testutil::scratch_dir("read-gz");
         let path = dir.join("x.fa.gz");
         std::fs::write(&path, [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]).unwrap();
         match window(&path, 1, 10) {
-            Err(Error::Binary { format, hint }) => {
-                assert_eq!(format, "fa");
-                assert_eq!(hint, Some("zcat FILE | head -200"));
-            }
+            Err(Error::Binary { format }) => assert_eq!(format, "fa"),
             other => panic!("expected a binary refusal, got ok={}", other.is_ok()),
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -260,10 +214,7 @@ mod tests {
         let path = dir.join("blob");
         std::fs::write(&path, b"\x28\xb5\x2f\xfd\x01\x02\x03\x04\x05\x06\x07\x08").unwrap();
         match window(&path, 1, 10) {
-            Err(Error::Binary { format, hint }) => {
-                assert_eq!(format, "zst");
-                assert_eq!(hint, Some("zstdcat FILE | head -200"));
-            }
+            Err(Error::Binary { format }) => assert_eq!(format, "zst"),
             other => panic!("expected a binary refusal, got ok={}", other.is_ok()),
         }
         std::fs::write(&path, b"plain text\n").unwrap();

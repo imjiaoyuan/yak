@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # --- yak-tool: peek
-# description: Summarize a data file read-only, without loading it: columns, dtypes and head rows for delimited text (tsv/csv, optionally compressed), schema and row counts for parquet and sqlite, header and samples for VCF, header and index stats for BAM/CRAM, groups and shapes for HDF5 (h5ad/loom), arrays for npy/npz
+# description: Summarize a data file read-only, without loading it: columns, dtypes and head rows for delimited text (tsv/csv, optionally compressed), schema and row counts for parquet and sqlite, header and samples for VCF, header and index stats for BAM/CRAM, groups and shapes for HDF5 (h5ad/loom), arrays for npy/npz; for other known binary formats (pdf, archives, rds, bigwig, office documents, …) answers with the bounded local command to inspect it, and compressed text points at zread
 # args: path (string) file to summarize
 # tier: read
 # timeout: 120
@@ -29,6 +29,46 @@ HEAD_ROWS = 10     # lines echoed back from the top of a delimited file
 SAMPLE_ROWS = 500  # rows the column types are inferred from
 MAX_LINES = 120    # output lines before a cut
 COMPRESS = {"gz", "bgz", "zst", "xz", "bz2", "lz4"}
+
+# Bounded local commands for known binary formats peek does not summarize
+# natively; FILE stands for the path. Keep headers and streams capped.
+HINTS = {
+    "pdf": "pdftotext FILE -",
+    "bcf": "bcftools view -h FILE",
+    "vcf": "bcftools view -h FILE",
+    "feather": "duckdb -c \"DESCRIBE SELECT * FROM 'FILE'\"",
+    "arrow": "duckdb -c \"DESCRIBE SELECT * FROM 'FILE'\"",
+    "ipc": "duckdb -c \"DESCRIBE SELECT * FROM 'FILE'\"",
+    "avro": "duckdb -c \"DESCRIBE SELECT * FROM 'FILE'\"",
+    "orc": "duckdb -c \"DESCRIBE SELECT * FROM 'FILE'\"",
+    "bw": "bigWigInfo FILE",
+    "bigwig": "bigWigInfo FILE",
+    "bb": "bigBedInfo FILE",
+    "bigbed": "bigBedInfo FILE",
+    "rds": "Rscript -e \"print(readRDS('FILE'))\"",
+    "rda": "Rscript -e \"load('FILE'); print(ls())\"",
+    "rdata": "Rscript -e \"load('FILE'); print(ls())\"",
+    "xls": "libreoffice --headless --convert-to csv FILE",
+    "doc": "libreoffice --headless --convert-to csv FILE",
+    "ppt": "libreoffice --headless --convert-to csv FILE",
+    "tar": "tar tf FILE | head -100",
+    "zip": "unzip -l FILE | head -100",
+    "7z": "7z l FILE | head -100",
+    "gz": "zcat FILE | head -200",
+    "bgz": "zcat FILE | head -200",
+    "zst": "zstdcat FILE | head -200",
+    "xz": "xzcat FILE | head -200",
+    "bz2": "bzcat FILE | head -200",
+    "lz4": "lz4cat FILE | head -200",
+}
+
+MAGICS = (
+    (b"%PDF-", "pdf"),
+    (b"\x28\xb5\x2f\xfd", "zst"),
+    (b"\x04\x22\x4d\x18", "lz4"),
+    (b"BZh", "bz2"),
+    (b"PAR1", "parquet"),
+)
 
 
 class CatStream:
@@ -81,9 +121,29 @@ def format_of(path):
     """The suffix naming the format: a compression suffix gives way to the
     one before it (`x.tsv.gz` is a tsv, `x.gz` a bare gzip stream)."""
     parts = os.path.basename(path).lower().split(".")
+    if len(parts) > 1 and parts[-1] == "tgz":
+        return "tar"
     if len(parts) > 2 and parts[-1] in COMPRESS:
         return parts[-2]
     return parts[-1] if len(parts) > 1 else ""
+
+
+def sniff_format(path):
+    """Name a format from its leading bytes when the suffix cannot."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return ""
+    for signature, name in MAGICS:
+        if head.startswith(signature):
+            return name
+    return ""
+
+
+def compressed_suffix(path):
+    parts = os.path.basename(path).lower().split(".")
+    return len(parts) > 1 and parts[-1] in COMPRESS
 
 
 def is_number(text):
@@ -387,16 +447,27 @@ def main():
     if not os.path.isfile(path):
         raise SystemExit(f"cannot read {path}: no such file")
     fmt = format_of(path)
+    if fmt not in HANDLERS and fmt not in HINTS and fmt not in COMPRESS:
+        sniffed = sniff_format(path)
+        if sniffed:
+            fmt = sniffed
     if fmt in COMPRESS:
         raise SystemExit(f"peek: `.{fmt}` names only the compression — `zread` pages through compressed text; "
                          "a data format needs its own suffix (`x.tsv.gz`)")
-    if fmt not in HANDLERS:
-        raise SystemExit(f"peek: `{fmt or 'no suffix'}` is not a format it summarizes — "
-                         + ", ".join(sorted(set(HANDLERS))) + " (each optionally compressed)")
-    st = os.stat(path)
-    print(f"{path}: {fmt}, {human(st.st_size)}, modified {time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))}")
-    body = HANDLERS[fmt](path, fmt).splitlines()
-    print("\n".join(body[:MAX_LINES]) + (f"\n… (+{len(body) - MAX_LINES} more lines)" if len(body) > MAX_LINES else ""))
+    if fmt in HANDLERS:
+        st = os.stat(path)
+        print(f"{path}: {fmt}, {human(st.st_size)}, modified {time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))}")
+        body = HANDLERS[fmt](path, fmt).splitlines()
+        print("\n".join(body[:MAX_LINES]) + (f"\n… (+{len(body) - MAX_LINES} more lines)" if len(body) > MAX_LINES else ""))
+        return
+    if fmt in HINTS:
+        print(HINTS[fmt].replace("FILE", path))
+        return
+    if compressed_suffix(path) or sniff_format(path) in COMPRESS:
+        raise SystemExit(f"peek: `{fmt}` is inside a compressed file — `zread` pages through compressed text; "
+                         "decompress it or name a supported inner format (`x.tsv.gz`)")
+    raise SystemExit(f"peek: `{fmt or 'no suffix'}` is not a format it summarizes — "
+                     + ", ".join(sorted(set(HANDLERS))) + " (each optionally compressed)")
 
 
 if __name__ == "__main__":
