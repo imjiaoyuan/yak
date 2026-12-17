@@ -88,7 +88,7 @@ def user_dir():
 
 
 def metadata_path():
-    return os.path.join(user_dir(), "extensions", "gemini", "model_metadata.json")
+    return os.path.join(user_dir(), "extensions", "providers", "gemini_metadata.json")
 
 
 def positive_int(value):

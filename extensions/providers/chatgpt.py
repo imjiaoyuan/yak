@@ -77,7 +77,7 @@ def config_path():
 
 
 def metadata_path():
-    return os.path.join(user_dir(), "extensions", "chatgpt", "model_metadata.json")
+    return os.path.join(user_dir(), "extensions", "providers", "chatgpt_metadata.json")
 
 
 def token_url():

@@ -25,7 +25,7 @@ It lands in `~/.local/bin`, no root needed, and adds that directory to your `PAT
 irm https://jiaoyuan.org/yak/install.ps1 | iex
 ```
 
-It lands in `%USERPROFILE%\.local\bin`, no admin needed, and appends that directory to the user `Path`. Re-running either line is the updater: it checks the latest GitHub release, prints `updating 0.2.1 -> 0.2.2` when it moves and leaves an unchanged version alone. `YAK_FORCE=1` reinstalls anyway; `YAK_VERSION` pins a release tag, `YAK_REPO` installs from a fork and `YAK_INSTALL_DIR` picks a different directory. `YAK_GH_PROXY=1` routes every download through `https://gh-proxy.com/` for hosts where GitHub is slow or unreachable — any prefix-style proxy URL works as the value too, and behind a proxy the latest-version lookup switches from the releases redirect to the GitHub API, which such proxies pass through. On Linux the static musl build is used, so the same binary runs on any distribution; prebuilt targets today are x86_64 and aarch64 Linux, x86_64 and aarch64 macOS, and x86_64 Windows.
+It lands in `%USERPROFILE%\.local\bin`, no admin needed, and appends that directory to the user `Path`. Re-running either line is the updater: it checks the latest GitHub release, prints `updating 0.2.1 -> 0.2.2` when it moves and leaves an unchanged version alone. `YAK_FORCE=1` reinstalls anyway; `YAK_VERSION` pins a release tag, `YAK_REPO` installs from a fork and `YAK_INSTALL_DIR` picks a different directory. `YAK_GH_PROXY=1` routes every download through `https://gh-proxy.com/` for hosts where GitHub is slow or unreachable: any prefix-style proxy URL works as the value too, and behind a proxy the latest-version lookup switches from the releases redirect to the GitHub API, which such proxies pass through. On Linux the static musl build is used, so the same binary runs on any distribution; prebuilt targets today are x86_64 and aarch64 Linux, x86_64 and aarch64 macOS, and x86_64 Windows.
 
 When an installed binary changes version, the installer prints a check-only prompt for auditing plugins and legacy files. It does not install plugins or migrate their data.
 
@@ -55,7 +55,7 @@ cat error.log | yak "what broke?"   # the prompt can come from stdin
 
 Piped output is plain text (no colours, no control codes) so it drops straight into a file or another command.
 
-The first run needs a model. Add a provider block to `~/.yak/config.json` by hand — the key is either the value itself or `${ENV_VAR}`, read from the environment at request time:
+The first run needs a model. Add a provider block to `~/.yak/config.json` by hand: the key is either the value itself or `${ENV_VAR}`, read from the environment at request time:
 
 ```json
 {
@@ -70,12 +70,10 @@ The first run needs a model. Add a provider block to `~/.yak/config.json` by han
 }
 ```
 
-Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds; install one and run `/reload`:
+Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds. Install the repository's `providers` plugin and run `/reload`; it owns the `codex` and `gemini` kinds and adds `/login` and `/logout`, including an interactive provider chooser for the table above and ChatGPT sign-in:
 
 ```bash
-mkdir -p ~/.yak/extensions
-curl -fsSL https://github.com/imjiaoyuan/yak/archive/refs/heads/main.tar.gz \
-  | tar -xz -C ~/.yak/extensions --strip-components=2 "yak-main/extensions/<plugin>"
+mkdir -p ~/.yak/extensions && curl -fsSL https://github.com/imjiaoyuan/yak/archive/refs/heads/main.tar.gz | tar -xz -C ~/.yak/extensions --strip-components=2 "yak-main/extensions/providers"
 ```
 
 Use a project's `.yak/extensions` for a project-local install (`wget -qO- <url>` works in place of `curl -fsSL <url>`). Use `kind: "responses"` for the API-key Responses API; `kind: "openai-compat"` keeps Chat Completions.
@@ -101,18 +99,18 @@ The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.
 - [Providers and models](docs/usage.md#providers-and-models): provider config, provider plugins, aliases
 - [Tuning the agent](docs/usage.md#tuning-the-agent): tool policies, request caps, cache TTL, compaction
 - [The --json interface](docs/usage.md#the---json-interface): drive `yak` from an editor, CI lane or another agent
-- [The --rpc control mode](docs/usage.md#the---rpc-control-mode): a long-lived session steered over JSONL — prompts, steers and approvals from another process
-- [Plugins](docs/usage.md#plugins): script tools (Python, Node, R, shell, Rust — `.rs` sources compile on first call by default), explicit runtime selection, resident extensions, subagents, MCP
+- [The --rpc control mode](docs/usage.md#the---rpc-control-mode): a long-lived session steered over JSONL: prompts, steers and approvals from another process
+- [Plugins](docs/usage.md#plugins): script tools (Python, Node, R, shell, Rust: `.rs` sources compile on first call by default), explicit runtime selection, resident extensions, subagents, MCP
 
 The plugin wire protocol has its own full reference: [`docs/extensions.md`](docs/extensions.md).
 
 ## Extension examples
 
-Plugins and their bundled content live together under `extensions/` — copy only what you need; nothing mounts unless you install it. Pure-tool plugins with an on-demand manifest stay unstarted and keep their individual tool schemas out of model requests until needed; see [plugin loading](docs/extensions.md#on-demand-pure-tool-plugins).
+Plugins and their bundled content live together under `extensions/`; copy only what you need, and nothing mounts unless you install it. Pure-tool plugins with an on-demand manifest stay unstarted and keep their individual tool schemas out of model requests until needed; see [plugin loading](docs/extensions.md#on-demand-pure-tool-plugins).
 
-- [`extensions/`](https://github.com/imjiaoyuan/yak/tree/main/extensions): the six migrated agent surfaces — `ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command) — plus templates, an MCP bridge, a [native bioinformatics plugin](extensions/bioinformatics/README.md), subagents and more
-- [`extensions/workflow/graphs/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/workflow/graphs): JSON graphs for the `workflow/main.py` orchestration extension — see [its README](extensions/workflow/README.md)
-- [`extensions/skills/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/skills): `release-checklist` and `commit-hygiene` — plain SKILL.md folders the skills extension mounts
+- [`extensions/`](https://github.com/imjiaoyuan/yak/tree/main/extensions): the six migrated agent surfaces (`ls`, `plan` (the former `update_plan`), `search` (grep+glob), `memory` (the former `remember`), `webfetch`, and `skills` itself (SKILL.md discovery, the `<available_skills>` block and every `/skill:<name>` command)), plus templates, an MCP bridge, a [native bioinformatics plugin](extensions/bioinformatics/README.md), subagents and more
+- [`extensions/workflow/graphs/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/workflow/graphs): JSON graphs for the `workflow/main.py` orchestration extension: see [its README](extensions/workflow/README.md)
+- [`extensions/skills/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/skills): the plain SKILL.md folders `release-checklist` and `commit-hygiene` that the skills extension mounts
 - [`extensions/subagent/agents/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/subagent/agents): subagent definitions
 - [`extensions/commands/templates/`](https://github.com/imjiaoyuan/yak/tree/main/extensions/commands/templates): `init`, a prompt template that refreshes a repository's `AGENTS.md` from its current tree
 

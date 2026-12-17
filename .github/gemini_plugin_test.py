@@ -1,4 +1,4 @@
-"""Behavior tests for extensions/gemini driven over stdio with local mocks."""
+"""Behavior tests for the Gemini backend in extensions/providers with local mocks."""
 
 import http.server
 import json
@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "extensions/gemini/main.py"
+PLUGIN = ROOT / "extensions/providers/main.py"
 
 
 class MockServer:
@@ -277,15 +277,15 @@ class GeminiPluginTests(unittest.TestCase):
             },
         )
 
-    def test_initialize_declares_native_gemini_without_login_commands(self):
+    def test_initialize_declares_native_gemini_alongside_chatgpt_commands(self):
         providers = self.capabilities["providers"]
-        self.assertEqual(len(providers), 1)
-        self.assertEqual(providers[0]["kind"], "gemini")
-        self.assertEqual(providers[0]["wire"], "native")
-        self.assertNotIn("auth", providers[0])
+        self.assertEqual(len(providers), 2)
+        native = next(p for p in providers if p["kind"] == "gemini")
+        self.assertEqual(native["wire"], "native")
+        self.assertNotIn("auth", native)
         commands = self.capabilities.get("commands", [])
-        self.assertNotIn("login", commands)
-        self.assertNotIn("logout", commands)
+        self.assertIn("login", commands)
+        self.assertIn("logout", commands)
 
     def test_stream_503_then_200_retries_and_succeeds(self):
         self.server.post_script = [
@@ -387,7 +387,7 @@ class GeminiPluginTests(unittest.TestCase):
             ],
         )
         cache_path = os.path.join(
-            self.user, "extensions", "gemini", "model_metadata.json"
+            self.user, "extensions", "providers", "gemini_metadata.json"
         )
         self.assertTrue(os.path.isfile(cache_path))
         with open(cache_path, "r", encoding="utf-8") as f:
