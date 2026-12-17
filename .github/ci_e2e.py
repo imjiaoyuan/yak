@@ -1969,6 +1969,14 @@ def check_rpc(binary):
         assert "user" in roles and "assistant" in roles and "tool" in roles, roles
         assert all(m["id"].startswith(m["turn"] + ":") for m in msgs["messages"]), msgs
         assert event_turns == {m["turn"] for m in msgs["messages"]}, (event_turns, msgs)
+        send({"id": "ev1", "type": "get_events", "after": 0, "limit": 3})
+        ev1 = expect(lambda v: v.get("id") == "ev1", "event replay")["data"]
+        assert ev1["thread"] == thread_id and len(ev1["events"]) == 3, ev1
+        assert ev1["next"] == 3 and ev1["has_more"], ev1
+        send({"id": "ev2", "type": "get_events", "after": ev1["next"], "limit": 500})
+        ev2 = expect(lambda v: v.get("id") == "ev2", "event replay tail")["data"]
+        assert ev2["events"] and all(ev.get("seq") for ev in ev2["events"]), ev2
+        assert ev2["next"] == 3 + len(ev2["events"]), ev2
         send({"id": "msgs2", "type": "get_messages", "limit": 2})
         page = expect(lambda v: v.get("id") == "msgs2", "paginated messages")["data"]
         assert len(page["messages"]) == 2 and page["has_more"] and page["total"] == len(msgs["messages"]), page
@@ -2033,6 +2041,18 @@ def check_rpc(binary):
         proc.stdin.close()
         rc = proc.wait(timeout=10)
         assert rc == 0, f"rpc exit {rc}: {proc.stderr.read()[-400:] if proc.stderr else ''}"
+        # the event journal survives the process: a fresh rpc process can
+        # replay the thread's recorded events from disk
+        replay = subprocess.run(
+            [binary, "--rpc", "--session", thread_id],
+            input=json.dumps({"id": "replay", "type": "get_events", "limit": 50}) + "\n" +
+                  json.dumps({"type": "exit"}) + "\n",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", env=env, cwd=work, timeout=20)
+        assert replay.returncode == 0, replay.stderr
+        records = [json.loads(line) for line in replay.stdout.splitlines()]
+        replayed = next(v for v in records if v.get("id") == "replay")
+        assert replayed["data"]["thread"] == thread_id and replayed["data"]["events"], replayed
         srv.shutdown()
         srv.server_close()
     print("rpc e2e passed (prompt, remote approval+ack, steer, events, history, sessions, models, html export)")
