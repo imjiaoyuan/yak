@@ -1018,7 +1018,8 @@ def check_codex(binary):
             assert len(requests) - before == 1, resumed.stdout
             assert json.loads(resumed.stdout.splitlines()[-1])["text"] == "codex final"
             assert any(i.get("encrypted_content") == "opaque-ci" for i in requests[-1]["input"])
-            assert len(os.listdir(os.path.join(user, "threads"))) == 2
+            assert len([name for name in os.listdir(os.path.join(user, "threads"))
+                        if name.endswith(".jsonl")]) == 2
             print("codex e2e passed (streamed, buffered, resume and extension binary inheritance)")
     finally:
         server.shutdown()
@@ -1871,6 +1872,7 @@ def check_rpc(binary):
                                 env=env, cwd=work)
 
         out_q = _q.Queue()
+        seen_all = []
 
         def reader():
             for line in proc.stdout:
@@ -1895,22 +1897,29 @@ def check_rpc(binary):
                     raise AssertionError(f"rpc child exited early waiting for {what}: {seen[-5:]}")
                 v = json.loads(line)
                 seen.append(v)
+                seen_all.append(v)
                 if pred(v):
                     return v
             raise AssertionError(f"rpc timeout waiting for {what}: {json.dumps(seen)[:1500]}")
 
         first = expect(lambda v: v.get("type") == "session", "the opening session event")
-        assert first.get("protocol") == 1, first
+        assert first.get("protocol") == 2 and first.get("seq") == 1 and first.get("created") > 0, first
+        assert "idempotent-messages" in first.get("features", []), first
+        send({"id": "caps", "type": "get_capabilities"})
+        caps = expect(lambda v: v.get("id") == "caps", "capabilities")["data"]
+        assert caps["protocol"] == 2 and "thread-writer-lock" in caps["features"], caps
         send({"id": "cold", "type": "get_state"})
         cold = expect(lambda v: v.get("id") == "cold", "cold context state")["data"]
         assert cold["context"]["source"] == "estimated", cold
         assert cold["context"]["window"] == 100000, cold
         assert cold["context_tokens"] == cold["context"]["tokens"] > 0, cold
         assert cold["context"]["breakdown"]["tools"] > 0, cold
-        send({"id": "r1", "type": "prompt", "message": "run the echo"})
+        send({"id": "r1", "type": "prompt", "message": "run the echo", "message_id": "m1"})
         expect(lambda v: v.get("id") == "r1" and v.get("success"), "the prompt acceptance")
         ap = expect(lambda v: v.get("type") == "approval_request", "the remote approval ask")
         assert ap["tool"] == "bash" and "echo" in ap["preview"], ap
+        assert ap.get("call_id") and ap.get("tier") == "exec", ap
+        assert ap.get("seq") and ap.get("created") > 0, ap
         # steer first: the approval answer releases the run, and the steer
         # must already be queued for the drain to pick it up between rounds
         send({"id": "s1", "type": "steer", "message": "do it in french"})
@@ -1920,10 +1929,24 @@ def check_rpc(binary):
         assert ack["data"]["disposition"] == "delivered", ack
         res = expect(lambda v: v.get("type") == "result", "the steered result")
         assert "steered" in res["text"], res
+        starts = [e for e in seen_all if e.get("type") == "tool_start"]
+        ends = [e for e in seen_all if e.get("type") == "tool_end"]
+        assert starts and ends and all(e.get("call_id") for e in starts + ends), (starts, ends)
+        assert {e["call_id"] for e in starts} == {e["call_id"] for e in ends}, (starts, ends)
+        assert all(e.get("seq") and e.get("created") for e in seen_all if e.get("type") != "response")
+        event_turns = {e["turn"] for e in seen_all if e.get("turn")}
+        assert len(event_turns) >= 2, (event_turns, seen_all)
+        # retrying the same client message id replays the acknowledgement
+        # without scheduling a second task
+        send({"id": "r1dup", "type": "prompt", "message": "run the echo", "message_id": "m1"})
+        dup = expect(lambda v: v.get("id") == "r1dup", "idempotent prompt replay")
+        assert dup.get("success") and dup["data"]["disposition"] == "started", dup
+        assert dup["data"]["message_id"] == "m1", dup
         # the steer queue must be empty when the dust settles: no second task
         send({"id": "g0", "type": "get_state"})
         st0 = expect(lambda v: v.get("id") == "g0", "post-run state")
         assert st0["data"]["queued"] == 0, st0["data"]
+        assert sum(1 for e in seen_all if e.get("type") == "result") == 1, seen_all
         occupancy = st0["data"]["context"]
         assert occupancy["source"] == "provider_calibrated", occupancy
         assert occupancy["tokens"] == st0["data"]["context_tokens"] == 1020, st0
@@ -1933,6 +1956,32 @@ def check_rpc(binary):
         st = expect(lambda v: v.get("id") == "g1", "get_state")
         assert st["data"]["model"] == "mock/m" and st["data"]["thread"], st
         thread_id = st["data"]["thread"]
+        # a second writer cannot open a thread this live rpc owns
+        busy = subprocess.run(
+            [binary, "--rpc", "--session", thread_id], input="",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", env=env, cwd=work, timeout=20)
+        assert busy.returncode != 0 and "already in use" in busy.stderr, (busy.returncode, busy.stderr)
+        send({"id": "msgs1", "type": "get_messages"})
+        msgs = expect(lambda v: v.get("id") == "msgs1", "message history")["data"]
+        assert msgs["thread"] == thread_id, msgs
+        roles = [m["role"] for m in msgs["messages"]]
+        assert "user" in roles and "assistant" in roles and "tool" in roles, roles
+        assert all(m["id"].startswith(m["turn"] + ":") for m in msgs["messages"]), msgs
+        assert event_turns == {m["turn"] for m in msgs["messages"]}, (event_turns, msgs)
+        send({"id": "msgs2", "type": "get_messages", "limit": 2})
+        page = expect(lambda v: v.get("id") == "msgs2", "paginated messages")["data"]
+        assert len(page["messages"]) == 2 and page["has_more"] and page["total"] == len(msgs["messages"]), page
+        send({"id": "sessions1", "type": "list_sessions", "limit": 10})
+        sessions = expect(lambda v: v.get("id") == "sessions1", "session list")["data"]["sessions"]
+        assert any(s["id"] == thread_id for s in sessions), sessions
+        send({"id": "session1", "type": "get_session", "thread": thread_id})
+        session = expect(lambda v: v.get("id") == "session1", "session info")["data"]
+        assert session["id"] == thread_id and session["usage"]["input"] > 0, session
+        send({"id": "models1", "type": "list_models"})
+        models = expect(lambda v: v.get("id") == "models1", "model list")["data"]["models"]
+        assert [m["id"] for m in models] == ["mock/m", "mock/other"], models
+        assert models[0]["default"] and models[0]["current"], models
         send({"id": "model-switch", "type": "set_model", "model": "mock/other"})
         expect(lambda v: v.get("id") == "model-switch" and v.get("success"), "model switch")
         send({"id": "model-state", "type": "get_state"})
@@ -1986,7 +2035,7 @@ def check_rpc(binary):
         assert rc == 0, f"rpc exit {rc}: {proc.stderr.read()[-400:] if proc.stderr else ''}"
         srv.shutdown()
         srv.server_close()
-    print("rpc e2e passed (prompt, remote approval+ack, steer, state, last text, name, html export)")
+    print("rpc e2e passed (prompt, remote approval+ack, steer, events, history, sessions, models, html export)")
 
 
 if __name__ == "__main__":
