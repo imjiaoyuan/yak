@@ -32,6 +32,7 @@ use std::io::{BufRead, Write};
 
 use crate::agent::session::Session;
 use crate::core::args::{OptSpec, ParsedArgs, render_help};
+use crate::core::events::Journal;
 use crate::providers::Attachment;
 use crate::{flag_spec, multi_spec, value_spec};
 
@@ -155,16 +156,11 @@ fn emit(value: &serde_json::Value) {
     let _ = out.flush();
 }
 
-/// Stamp one event with the process-wide monotonically increasing `seq` and a
-/// millisecond `created` timestamp, then emit it. Command responses are not
-/// events and keep their id-correlated envelopes; every event-shaped record
-/// goes through here.
-fn emit_stamped(seq: &std::cell::Cell<u64>, event: &serde_json::Value) {
-    let mut stamped = event.clone();
-    let next = seq.get().saturating_add(1);
-    seq.set(next);
-    stamped["seq"] = serde_json::json!(next);
-    stamped["created"] = serde_json::json!(crate::core::db::now_ms());
+/// Emit one event record: stamp it, persist it to the per-thread journal
+/// when a thread identity is known (buffering a fresh session's first-round
+/// events until its thread id arrives), then write it to stdout.
+fn emit_event(events: &std::rc::Rc<std::cell::RefCell<RpcEvents>>, event: &serde_json::Value) {
+    let stamped = events.borrow_mut().emit(event);
     emit(&stamped);
 }
 
@@ -219,11 +215,112 @@ struct Rpc {
     queue: Vec<QueuedMessage>,
     /// commands that arrived mid-run and can wait for the idle loop
     deferred: Vec<Command>,
-    /// monotonic event sequence for this process, shared with run callbacks
-    event_seq: std::rc::Rc<std::cell::Cell<u64>>,
+    /// monotonic event sequence and per-thread journal, shared with run
+    /// callbacks so every event wire line is stamped and persisted once
+    events: std::rc::Rc<std::cell::RefCell<RpcEvents>>,
     /// accepted prompt/steer/follow_up message ids for retry idempotency,
     /// shared with the mid-run command drain
     seen_messages: std::rc::Rc<std::cell::RefCell<SeenMap>>,
+}
+
+/// The RPC process's event stamper and per-thread journal. Events seen before
+/// a fresh thread's id exists are buffered and flushed into that thread's
+/// journal as soon as its first `session` event names it.
+struct RpcEvents {
+    seq: std::cell::Cell<u64>,
+    journal: Option<Journal>,
+    active_thread: Option<String>,
+    pending: Vec<serde_json::Value>,
+    buffer_unthreaded: bool,
+}
+
+impl RpcEvents {
+    fn new(buffer_unthreaded: bool) -> Self {
+        let journal = if buffer_unthreaded {
+            match Journal::open() {
+                Ok(journal) => Some(journal),
+                Err(e) => {
+                    eprintln!("Warning: event journal disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        RpcEvents {
+            seq: std::cell::Cell::new(0),
+            journal,
+            active_thread: None,
+            pending: Vec::new(),
+            buffer_unthreaded,
+        }
+    }
+
+    fn emit(&mut self, event: &serde_json::Value) -> serde_json::Value {
+        let mut stamped = event.clone();
+        let next = self.seq.get().saturating_add(1);
+        self.seq.set(next);
+        stamped["seq"] = serde_json::json!(next);
+        stamped["created"] = serde_json::json!(crate::core::db::now_ms());
+        self.record(&stamped);
+        stamped
+    }
+
+    fn append(&mut self, thread: &str, event: &serde_json::Value) {
+        let result = self
+            .journal
+            .as_ref()
+            .map(|journal| journal.append(thread, event));
+        if let Some(Err(e)) = result {
+            eprintln!("Warning: event journal disabled: {e}");
+            self.journal = None;
+        }
+    }
+
+    fn flush_pending(&mut self, thread: &str) {
+        let pending = std::mem::take(&mut self.pending);
+        for event in pending {
+            self.append(thread, &event);
+        }
+    }
+
+    fn record(&mut self, event: &serde_json::Value) {
+        let kind = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let explicit = event.get("thread");
+        let explicit_thread = match explicit {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        if kind == "session" {
+            match explicit_thread {
+                Some(thread) => {
+                    self.active_thread = Some(thread.clone());
+                    self.flush_pending(&thread);
+                    self.append(&thread, event);
+                }
+                None => {
+                    self.active_thread = None;
+                    self.pending.clear();
+                    if self.journal.is_some() && self.buffer_unthreaded {
+                        self.pending.push(event.clone());
+                    }
+                }
+            }
+            return;
+        }
+        let dest = match explicit {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(serde_json::Value::Null) => None,
+            _ => self.active_thread.clone(),
+        };
+        if let Some(thread) = dest {
+            self.active_thread = Some(thread.clone());
+            self.flush_pending(&thread);
+            self.append(&thread, event);
+        } else if self.journal.is_some() && self.buffer_unthreaded {
+            self.pending.push(event.clone());
+        }
+    }
 }
 
 /// One accepted message under a client-supplied `message_id`: its kind,
@@ -348,6 +445,18 @@ enum Command {
         limit: Option<usize>,
         before: Option<String>,
     },
+    GetEvents {
+        id: Option<String>,
+        thread: Option<String>,
+        after: usize,
+        limit: usize,
+    },
+    GetAttachment {
+        id: Option<String>,
+        thread: Option<String>,
+        message: String,
+        index: usize,
+    },
     /// pi-parity: the last persisted assistant text, so a supervisor that
     /// attached late (or dropped a delta) can still read the answer
     GetLastAssistantText {
@@ -384,6 +493,33 @@ fn positive_usize(v: &serde_json::Value, key: &str) -> Result<Option<usize>, Str
     }
 }
 
+/// An inline data: upload has no path of its own; spool it to the private
+/// user tmp so the persisted thread can rehydrate it and get_attachment can
+/// serve it later. `root` is the user state directory.
+fn spool_data_upload(
+    loaded: &mut crate::core::attachments::Loaded,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    let dir = root.join("tmp");
+    crate::core::fsx::create_private_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("data-{}.bin", crate::core::db::ulid()));
+    crate::core::fsx::write_private(&path, &loaded.content)
+        .map_err(|e| format!("cannot save data: attachment: {e}"))?;
+    loaded.path = Some(path.display().to_string());
+    Ok(())
+}
+
+fn nonnegative_usize(v: &serde_json::Value, key: &str) -> Result<Option<usize>, String> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_u64()
+            .map(|n| Some(n as usize))
+            .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+    }
+}
+
 /// Parse one stdin line into a command; Err carries the message back to
 /// the client as a failed `parse` response.
 fn parse_command(line: &str) -> Result<Command, String> {
@@ -416,7 +552,10 @@ fn parse_command(line: &str) -> Result<Command, String> {
                 .or_else(|| item.get("url").and_then(|u| u.as_str()))
                 .or_else(|| item.get("uri").and_then(|u| u.as_str()))
                 .ok_or("an attachment entry must be a path, URL or uri string")?;
-            let loaded = crate::core::attachments::load(reference, None)?;
+            let mut loaded = crate::core::attachments::load(reference, None)?;
+            if reference.starts_with("data:") {
+                spool_data_upload(&mut loaded, &crate::core::config::user_dir())?;
+            }
             out.push(loaded.request());
         }
         Ok(out)
@@ -507,6 +646,22 @@ fn parse_command(line: &str) -> Result<Command, String> {
             limit: positive_usize(&v, "limit")?,
             before: optional_string(&v, "before")?,
         }),
+        "get_events" => Ok(Command::GetEvents {
+            id,
+            thread: optional_string(&v, "thread")?.or(optional_string(&v, "session")?),
+            after: nonnegative_usize(&v, "after")?.unwrap_or(0),
+            limit: positive_usize(&v, "limit")?.unwrap_or(200),
+        }),
+        "get_attachment" => {
+            let message = optional_string(&v, "message")?
+                .ok_or("get_attachment needs a \"message\" id (from get_messages)")?;
+            Ok(Command::GetAttachment {
+                id,
+                thread: optional_string(&v, "thread")?.or(optional_string(&v, "session")?),
+                message,
+                index: nonnegative_usize(&v, "index")?.unwrap_or(0),
+            })
+        }
         "get_last_assistant_text" => Ok(Command::GetLastAssistantText { id }),
         "export_html" => Ok(Command::ExportHtml {
             id,
@@ -566,6 +721,8 @@ const RPC_FEATURES: &[&str] = &[
     "message-history",
     "model-catalog",
     "data-url-attachments",
+    "event-journal",
+    "attachment-content",
 ];
 
 const RPC_COMMANDS: &[&str] = &[
@@ -587,6 +744,8 @@ const RPC_COMMANDS: &[&str] = &[
     "list_sessions",
     "get_session",
     "get_messages",
+    "get_events",
+    "get_attachment",
     "get_tree",
     "get_last_assistant_text",
     "export_html",
@@ -744,18 +903,19 @@ fn resolve_approval(pending: &mut Option<PendingApproval>, request: &str, answer
 /// The rpc process: commands in, events and responses out, one session.
 fn rpc(args: &ParsedArgs) -> Result<i32, String> {
     let session = super::session::open(args, super::session::Mode::Rpc)?.session;
+    let buffer_events = session.store.is_some();
     let mut rpc = Rpc {
         session,
         queue: Vec::new(),
         deferred: Vec::new(),
-        event_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
+        events: std::rc::Rc::new(std::cell::RefCell::new(RpcEvents::new(buffer_events))),
         seen_messages: std::rc::Rc::new(std::cell::RefCell::new(SeenMap::new())),
     };
     let rx = spawn_stdin_reader();
     // the session event up front: the thread a client may address, and the
     // protocol stamp it pins its parser to (bumped when a record changes)
-    emit_stamped(
-        &rpc.event_seq,
+    emit_event(
+        &rpc.events,
         &serde_json::json!({
             "type": "session",
             "protocol": RPC_PROTOCOL,
@@ -1121,6 +1281,78 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             ) {
                 Ok(data) => respond(id.as_deref(), "get_messages", data),
                 Err(e) => respond_err(id.as_deref(), "get_messages", &e),
+            }
+            true
+        }
+        Command::GetEvents {
+            id,
+            thread,
+            after,
+            limit,
+        } => {
+            let current = rpc.session.conversation_id.clone();
+            let cwd = rpc.session.cwd.clone();
+            let store = match rpc.session.store.as_ref() {
+                Some(store) => store.clone(),
+                None => match crate::core::threads::Store::open() {
+                    Ok(store) => store,
+                    Err(e) => {
+                        respond_err(id.as_deref(), "get_events", &e);
+                        return true;
+                    }
+                },
+            };
+            let target = match target_thread(&store, &cwd, current.as_deref(), thread.as_deref()) {
+                Ok(target) => target,
+                Err(e) => {
+                    respond_err(id.as_deref(), "get_events", &e);
+                    return true;
+                }
+            };
+            let result = match target {
+                Some(thread_id) => Journal::open()
+                    .and_then(|journal| get_events_data(&journal, &thread_id, after, limit)),
+                None => Ok(serde_json::json!({
+                    "thread": null,
+                    "events": [],
+                    "next": after,
+                    "has_more": false,
+                })),
+            };
+            match result {
+                Ok(data) => respond(id.as_deref(), "get_events", data),
+                Err(e) => respond_err(id.as_deref(), "get_events", &e),
+            }
+            true
+        }
+        Command::GetAttachment {
+            id,
+            thread,
+            message,
+            index,
+        } => {
+            let current = rpc.session.conversation_id.clone();
+            let cwd = rpc.session.cwd.clone();
+            let store = match rpc.session.store.as_ref() {
+                Some(store) => store.clone(),
+                None => match crate::core::threads::Store::open() {
+                    Ok(store) => store,
+                    Err(e) => {
+                        respond_err(id.as_deref(), "get_attachment", &e);
+                        return true;
+                    }
+                },
+            };
+            match get_attachment_data(
+                &store,
+                &cwd,
+                current.as_deref(),
+                thread.as_deref(),
+                &message,
+                index,
+            ) {
+                Ok(data) => respond(id.as_deref(), "get_attachment", data),
+                Err(e) => respond_err(id.as_deref(), "get_attachment", &e),
             }
             true
         }
@@ -1502,6 +1734,83 @@ fn get_messages_data(
     Ok(v)
 }
 
+fn get_events_data(
+    journal: &Journal,
+    thread: &str,
+    after: usize,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    if limit == 0 {
+        return Err("get_events `limit` must be a positive integer".into());
+    }
+    let (events, has_more) = journal.read(thread, after, limit)?;
+    let next = after.saturating_add(events.len());
+    Ok(serde_json::json!({
+        "thread": thread,
+        "events": events,
+        "next": next,
+        "has_more": has_more,
+    }))
+}
+
+fn get_attachment_data(
+    store: &crate::core::threads::Store,
+    cwd: &std::path::Path,
+    current: Option<&str>,
+    raw: Option<&str>,
+    message: &str,
+    index: usize,
+) -> Result<serde_json::Value, String> {
+    let id = target_thread(store, cwd, current, raw)?.ok_or("no session yet")?;
+    let turns = store.read_thread(&id)?;
+    let chain = if turns.is_empty() {
+        Vec::new()
+    } else {
+        crate::core::threads::chain_indices(&turns, turns.len() - 1)?
+    };
+    for &ti in &chain {
+        let turn = &turns[ti];
+        for (mi, msg) in turn.messages.iter().enumerate() {
+            if format!("{}:{}", turn.id, mi) != message {
+                continue;
+            }
+            let attachments = match msg {
+                crate::providers::Msg::User { attachments, .. }
+                | crate::providers::Msg::ToolResult { attachments, .. } => attachments,
+                _ => return Err(format!("message {message} has no attachments")),
+            };
+            let Some(att) = attachments.get(index) else {
+                return Err(format!(
+                    "message {message} has {} attachments, no index {index}",
+                    attachments.len()
+                ));
+            };
+            let bytes = crate::core::attachments::read_persisted(att)?;
+            let mut data = serde_json::json!({
+                "thread": id,
+                "message": message,
+                "index": index,
+                "mime_type": att.mime_type,
+                "size": bytes.len(),
+                "base64": crate::b64::encode(&bytes),
+            });
+            if let Some(filename) = &att.filename {
+                data["filename"] = serde_json::json!(filename);
+            }
+            if let Some(path) = &att.path {
+                data["path"] = serde_json::json!(path);
+            }
+            if let Some(url) = &att.url {
+                data["url"] = serde_json::json!(url);
+            }
+            return Ok(data);
+        }
+    }
+    Err(format!(
+        "no message '{message}' in active branch of thread {id}"
+    ))
+}
+
 fn model_row(
     id: &str,
     provider: &str,
@@ -1625,12 +1934,12 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
         prompts: Vec::new(),
         seen_messages: rpc.seen_messages.clone(),
     });
-    let seq = rpc.event_seq.clone();
+    let events = rpc.events.clone();
     // the wire callback: the same event shapes as --json (RoundEnd never
     // reaches it — persistence, not stream), stamped with this process's
-    // monotonic event seq/timestamp
-    let wire_seq = seq.clone();
-    let mut wire = move |event: &serde_json::Value| emit_stamped(wire_seq.as_ref(), event);
+    // monotonic event seq/timestamp and journaled by thread
+    let wire_events = events.clone();
+    let mut wire = move |event: &serde_json::Value| emit_event(&wire_events, event);
 
     // the steer callback the loop polls between rounds: drain what arrived
     // since the last poll, hand over the oldest steer if one is queued
@@ -1646,12 +1955,12 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     };
 
     let unattended_allow = rpc.session.unattended_allow;
-    let ask_seq = seq.clone();
+    let ask_events = events.clone();
     let mut on_approval = |req: crate::agent::ApprovalRequest| -> crate::agent::ApprovalResponse {
         let (wire_id, answer_rx) = {
             let mut l = live.borrow_mut();
             let wire_id = format!("ap{}", crate::core::db::ulid());
-            emit_stamped(ask_seq.as_ref(), &approval_json(&wire_id, &req));
+            emit_event(&ask_events, &approval_json(&wire_id, &req));
             let (tx, answer_rx) = std::sync::mpsc::channel();
             l.pending_approval = Some(PendingApproval {
                 wire_id: wire_id.clone(),
@@ -1695,8 +2004,8 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
         &mut on_steer,
     );
     if let Err(e) = result {
-        emit_stamped(
-            seq.as_ref(),
+        emit_event(
+            &events,
             &serde_json::json!({
                 "type": "error",
                 "thread": rpc.session.conversation_id,
@@ -1718,8 +2027,8 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     crate::core::http::clear_interrupt();
     // the task settled: a client that asked for the thread id gets it
     if let Some(cid) = rpc.session.conversation_id.as_deref() {
-        emit_stamped(
-            seq.as_ref(),
+        emit_event(
+            &events,
             &serde_json::json!({
                 "type": "session",
                 "protocol": RPC_PROTOCOL,
@@ -2031,6 +2340,21 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(
+            command(r#"{"type":"get_events","thread":"th1","after":2,"limit":5}"#),
+            Command::GetEvents {
+                after: 2,
+                limit: 5,
+                ..
+            }
+        ));
+        assert!(matches!(
+            command(r#"{"type":"get_attachment","message":"t1:0","index":1}"#),
+            Command::GetAttachment { index: 1, .. }
+        ));
+        assert!(error(r#"{"type":"get_events","after":-1}"#).contains("non-negative"));
+        assert!(error(r#"{"type":"get_events","limit":0}"#).contains("positive"));
+        assert!(error(r#"{"type":"get_attachment"}"#).contains("message"));
         assert!(error(r#"{"type":"list_sessions","limit":0}"#).contains("positive"));
         assert!(error(r#"{"type":"list_sessions","order":"sideways"}"#).contains("order"));
         assert!(error(r#"{"type":"get_messages","thread":7}"#).contains("thread"));
@@ -2354,6 +2678,117 @@ mod tests {
         assert_eq!(info["usage"]["output"], 3);
         assert_eq!(info["usage"]["cached"], 1);
         assert_eq!(info["usage"]["cached_write"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_upload_attachments_spool_into_private_tmp() {
+        let dir = crate::core::testutil::scratch_path("rpc-spool");
+        let mut loaded =
+            crate::core::attachments::load("data:text/plain;base64,aGk=", None).unwrap();
+        spool_data_upload(&mut loaded, &dir).unwrap();
+        let path = std::path::PathBuf::from(loaded.path.expect("spooled path"));
+        assert!(path.starts_with(dir.join("tmp")), "{}", path.display());
+        assert_eq!(std::fs::read(&path).unwrap(), b"hi");
+        assert_eq!(loaded.mime_type.as_deref(), Some("text/plain"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_events_replays_journal_pages_with_cursors() {
+        let dir = crate::core::testutil::scratch_path("rpc-events");
+        let journal = Journal::open_path(&dir).unwrap();
+        for seq in 1..=3 {
+            journal
+                .append(
+                    "th1",
+                    &serde_json::json!({"type": "text", "seq": seq, "text": format!("chunk {seq}")}),
+                )
+                .unwrap();
+        }
+        let page = get_events_data(&journal, "th1", 0, 2).unwrap();
+        assert_eq!(page["thread"], "th1");
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
+        assert_eq!(page["events"][0]["text"], "chunk 1");
+        assert_eq!(page["next"], 2);
+        assert_eq!(page["has_more"], true);
+        let rest = get_events_data(&journal, "th1", 2, 2).unwrap();
+        assert_eq!(rest["events"].as_array().unwrap().len(), 1);
+        assert_eq!(rest["events"][0]["seq"], 3);
+        assert_eq!(rest["next"], 3);
+        assert_eq!(rest["has_more"], false);
+        assert!(get_events_data(&journal, "th1", 0, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_attachment_reads_message_bytes_with_metadata() {
+        let dir = crate::core::testutil::scratch_path("rpc-attachment");
+        let store = crate::core::threads::Store::open_path(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, b"PNG-bytes").unwrap();
+        let turn = test_turn(
+            "t1",
+            "2026-01-01T00:00:00+00:00",
+            "/p",
+            "mock/m",
+            "see",
+            "ok",
+            None,
+            vec![
+                crate::providers::Msg::User {
+                    text: "see".into(),
+                    attachments: vec![crate::providers::Attachment {
+                        mime_type: "image/png".into(),
+                        base64_data: String::new(),
+                        filename: Some("shot.png".into()),
+                        path: Some(shot.display().to_string()),
+                        url: None,
+                    }],
+                },
+                crate::providers::Msg::assistant("ok"),
+            ],
+        );
+        store.append_turn(Some("th1"), &turn).unwrap();
+        let data = get_attachment_data(
+            &store,
+            std::path::Path::new("/p"),
+            None,
+            Some("th1"),
+            "t1:0",
+            0,
+        )
+        .unwrap();
+        assert_eq!(data["thread"], "th1");
+        assert_eq!(data["message"], "t1:0");
+        assert_eq!(data["mime_type"], "image/png");
+        assert_eq!(data["filename"], "shot.png");
+        assert_eq!(data["size"], 9);
+        assert_eq!(data["base64"], crate::b64::encode(b"PNG-bytes"));
+        assert!(
+            get_attachment_data(
+                &store,
+                std::path::Path::new("/p"),
+                None,
+                Some("th1"),
+                "t1:1",
+                0,
+            )
+            .unwrap_err()
+            .contains("no attachments")
+        );
+        assert!(
+            get_attachment_data(
+                &store,
+                std::path::Path::new("/p"),
+                None,
+                Some("th1"),
+                "t1:0",
+                1,
+            )
+            .unwrap_err()
+            .contains("no index 1")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
