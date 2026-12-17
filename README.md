@@ -7,6 +7,8 @@
 
 A plugin-based harness for LLMs in Rust that lives in your terminal: `yak "fix the failing test"` runs one task with tools (reading, editing, searching, running commands) and bare `yak` opens an interactive session. Sessions are stored as thread files and can be resumed anytime.
 
+The core is only the agent loop, request path, threads, tools and extension protocol. Everything else is an independent plugin; uninstalled means absent, not broken.
+
 One binary, four direct dependencies (`ureq`, `serde`, `serde_json`, `unicode-width`), no async runtime, every other piece handwritten in-tree. Linux, macOS and Windows.
 
 ## Install
@@ -68,11 +70,15 @@ The first run needs a model. Add a provider block to `~/.yak/config.json` by han
 }
 ```
 
-Then `/model` picks the model and saves it as the default. The [provider table](docs/usage.md#providers-and-models) lists every known provider's `kind`, `base_url` and environment variable. Two families are plugins rather than core kinds: copy `extensions/chatgpt` or `extensions/gemini` from the repository into `~/.yak/extensions/` (or a project's `.yak/extensions/`), run `/reload`, and for ChatGPT `/login` in the browser before `/model`.
+Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds; install one and run `/reload`:
 
-`/model` fetches the selected provider's current model list (including ChatGPT subscriptions), switches the current session and saves the global default without copying the discovered catalog into config. Optional directory memory is handled by the `model_pin` extension when a task starts; existing directory pins still take precedence over the global default for new sessions.
+```bash
+mkdir -p ~/.yak/extensions
+curl -fsSL https://github.com/imjiaoyuan/yak/archive/refs/heads/main.tar.gz \
+  | tar -xz -C ~/.yak/extensions --strip-components=2 "yak-main/extensions/<plugin>"
+```
 
-Use `kind: "responses"` with `base_url: "https://api.openai.com/v1"` for the API-key Responses API; `kind: "openai-compat"` keeps Chat Completions. Custom providers can select `responses` too. Native Gemini (including signed tool history) comes from the `gemini` plugin's `kind: "gemini"`; the `google` entry keeps Google’s OpenAI-compatible endpoint.
+Use a project's `.yak/extensions` for a project-local install (`wget -qO- <url>` works in place of `curl -fsSL <url>`). Use `kind: "responses"` for the API-key Responses API; `kind: "openai-compat"` keeps Chat Completions.
 
 Attachments ride along natively (images, PDFs, audio, text) and in a session ctrl+v pastes the clipboard image straight into the prompt. Ask "remember this preference: ..." and the `memory` tool files it in `~/.yak/YAK.md`, injected into every future session.
 
@@ -92,7 +98,7 @@ The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.
 - [Sessions](docs/usage.md#sessions): resume, fork, export (plugin), `--no-session`
 - [Session tree](docs/usage.md#session-tree): `/tree` jumps that branch instead of truncating
 - [Skills](docs/usage.md#skills), [automatic learning](docs/usage.md#automatic-learning) and [prompt templates](docs/usage.md#prompt-templates)
-- [Providers and models](docs/usage.md#providers-and-models): hand-edited provider config, the `chatgpt` and `gemini` plugins, aliases
+- [Providers and models](docs/usage.md#providers-and-models): provider config, provider plugins, aliases
 - [Tuning the agent](docs/usage.md#tuning-the-agent): tool policies, request caps, cache TTL, compaction
 - [The --json interface](docs/usage.md#the---json-interface): drive `yak` from an editor, CI lane or another agent
 - [The --rpc control mode](docs/usage.md#the---rpc-control-mode): a long-lived session steered over JSONL — prompts, steers and approvals from another process
