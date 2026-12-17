@@ -62,9 +62,11 @@ pub enum AgentUpdate {
     /// summarize call that follows is model work the task waits out, so the
     /// wait surfaces instead of reading as a hung terminal
     Compacting,
-    /// history prefix was replaced by a compaction summary
+    /// history prefix was replaced by a compaction summary; `usage` is the
+    /// summarizer's own model call when one ran
     Compacted {
         removed: usize,
+        usage: Option<Usage>,
     },
     /// compaction was due and could not be applied: the session keeps growing
     /// over the window, and that must not happen silently
@@ -266,7 +268,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // overflow paths keep their pushes inside the round they belong to.
     let mut round_start;
     let mut pending: Option<Msg> = Some(Msg::user_with(prompt, attachments));
-    let mut last_usage = None;
+    let last_usage = std::cell::Cell::new(None);
     // the usage marker carried across turns: the provider's reported count
     // covers `history[..covered]`, so per-round estimates (the compaction
     // gate) only price the tail instead of rescanning the whole history each
@@ -324,11 +326,36 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // boundary as the round cap, after the completed round is persisted
     let mut run_tokens: u64 = 0;
     let mut turn = 0;
+    // Compaction summarizer calls are model work too: their usage rides the
+    // `Compacted` update, and the wrapper below folds it into the budget,
+    // last-usage and turn_end hook exactly once per emitted fold.
+    let compaction_tokens = std::cell::Cell::new(0u64);
+    let current_turn = std::cell::Cell::new(0usize);
+    let mut emit = |update: AgentUpdate| {
+        if let AgentUpdate::Compacted {
+            usage: Some(usage), ..
+        } = &update
+        {
+            compaction_tokens.set(compaction_tokens.get() + usage.input + usage.output);
+            last_usage.set(Some(*usage));
+            opts.hooks.fire(
+                "turn_end",
+                &json!({
+                    "turn": current_turn.get(),
+                    "usage": json!([usage.input, usage.output, usage.cached]),
+                }),
+            );
+        }
+        on_update(update);
+    };
+    let on_update: &mut dyn FnMut(AgentUpdate) = &mut emit;
     loop {
         turn += 1;
+        current_turn.set(turn);
         if turn > max_rounds {
             // every completed round was already persisted at its round boundary;
             // the empty slice from here persists nothing on top
+            drain_background_usage(&mut background_summary, on_update);
             let round_start = history.len();
             return Err(AgentFailure {
                 message: format!(
@@ -342,14 +369,16 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 usage: None,
             });
         }
+        let spent_tokens = run_tokens + compaction_tokens.get();
         if let Some(limit) = opts.max_tokens
-            && run_tokens >= limit
+            && spent_tokens >= limit
         {
+            drain_background_usage(&mut background_summary, on_update);
             let round_start = history.len();
             return Err(AgentFailure {
                 message: format!(
                     "run stopped at the {limit}-token budget (agent.max_tokens) after \
-                     {run_tokens} tokens; every completed round is saved — raise the budget \
+                     {spent_tokens} tokens; every completed round is saved — raise the budget \
                      or split the task"
                 ),
                 history,
@@ -396,6 +425,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             }
             Ok(_) => {}
             Err(message) => {
+                drain_background_usage(&mut background_summary, on_update);
                 let round_start = history.len();
                 if let Some(input) = pending.take() {
                     history.push(input);
@@ -494,7 +524,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         if let Some(e) = round.error.take() {
             // Count the failed attempt once using only reported values.
             if round.usage.is_some() {
-                last_usage = round.usage;
+                last_usage.set(round.usage);
                 on_update(AgentUpdate::TurnEnd { usage: round.usage });
             }
             if let Some(u) = round.usage {
@@ -564,6 +594,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 recoveries < MAX_STREAM_RECOVERIES
             };
             if !recoverable_stream || (round.has_output() && !reasoning_only) || !within_budget {
+                drain_background_usage(&mut background_summary, on_update);
                 // Output already received belongs to this failed round. Save
                 // it and surface the error; do not invent another user
                 // request.
@@ -625,7 +656,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             effort: opts.reasoning.clone(),
         });
         final_text = text;
-        last_usage = usage;
+        last_usage.set(usage);
         // u.input covers the request's prompt and u.output the assistant just
         // pushed, so the report covers the whole history: everything the next
         // round appends is the only part left to price at chars/4
@@ -704,6 +735,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             if tool_calls.is_empty() {
                 // The completed round was already persisted and its usage
                 // counted above. Do not append it again on the failure path.
+                drain_background_usage(&mut background_summary, on_update);
                 let round_start = history.len();
                 return Err(AgentFailure {
                     message: "model hit the output token limit; the response is saved. \
@@ -748,6 +780,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         }
     }
 
+    drain_background_usage(&mut background_summary, on_update);
     let mut end_payload = json!({
         "cwd": opts.cwd.display().to_string(),
         "final_text": final_text,
@@ -760,10 +793,27 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     Ok(AgentOutcome {
         history,
         final_text,
-        usage: last_usage,
+        usage: last_usage.get(),
         context_marker: usage_marker,
         interrupted,
     })
+}
+
+/// Record a background summary that finished but was never applied. A worker
+/// still running when the run ends is lost (its usage is never observed).
+fn drain_background_usage(
+    background: &mut Option<compact::BackgroundSummary>,
+    on_update: &mut dyn FnMut(AgentUpdate),
+) {
+    let Some(bg) = background.as_mut() else {
+        return;
+    };
+    if let Some(Ok((_summary, Some(usage)))) = bg.try_take() {
+        on_update(AgentUpdate::Compacted {
+            removed: 0,
+            usage: Some(usage),
+        });
+    }
 }
 
 /// One model round: everything that streamed back, plus the transport error if
@@ -986,6 +1036,11 @@ fn maybe_compact(
             .as_ref()
             .is_some_and(|summary| !summary.matches(history))
         {
+            if let Some(bg) = background.as_mut()
+                && let Some(Ok((_summary, usage))) = bg.try_take()
+            {
+                emit_unapplied_usage(usage, &mut *sink.on_update);
+            }
             *background = None;
         }
         if cfg.background
@@ -1132,41 +1187,84 @@ fn compact_now(
         let (replacement, additions) = hooks.compact_reply(&params);
         preserved = additions;
         if let Some((summary, ext_keep)) = replacement {
+            let mut usage = None;
+            if let Some(bg) = background.as_mut()
+                && let Some(Ok((_summary, bg_usage))) = bg.try_take()
+            {
+                merge_usage(&mut usage, bg_usage);
+            }
             *background = None;
             let cut = ext_keep
                 .and_then(|k| compact::find_cut(history, u64::from(k)))
                 .unwrap_or(cut);
             let summary = compact::append_preserved(summary, &preserved);
-            apply_replacement(history, cut, summary, after, on_update, ch.skip_round);
+            apply_replacement(
+                history,
+                cut,
+                summary,
+                usage,
+                after,
+                on_update,
+                ch.skip_round,
+            );
             return Ok(());
         }
     }
     let Some(mut cut) = cut else {
+        if let Some(bg) = background.as_mut()
+            && let Some(Ok((_summary, usage))) = bg.try_take()
+        {
+            emit_unapplied_usage(usage, on_update);
+        }
         *background = None;
         return Err("no turn boundary can be dropped without orphaning a tool result".to_string());
     };
+    let mut summary_usage = None;
     let prepared = if ch.focus.is_none() {
         match background.as_mut() {
-            Some(bg) if bg.matches(history) => bg.try_take().and_then(|result| match result {
-                Ok(summary) if !summary.trim().is_empty() && bg.cut() > 0 => {
-                    Some((bg.cut(), summary))
+            Some(bg) if bg.matches(history) => match bg.try_take() {
+                Some(Ok((summary, usage))) if !summary.trim().is_empty() && bg.cut() > 0 => {
+                    Some((bg.cut(), summary, usage))
+                }
+                Some(Ok((_summary, usage))) => {
+                    merge_usage(&mut summary_usage, usage);
+                    None
                 }
                 _ => None,
-            }),
+            },
             _ => None,
         }
     } else {
         None
     };
+    if prepared.is_none()
+        && let Some(bg) = background.as_mut()
+        && let Some(Ok((_summary, usage))) = bg.try_take()
+    {
+        merge_usage(&mut summary_usage, usage);
+    }
     *background = None;
     let summary = match prepared {
-        Some((prepared_cut, summary)) if prepared_cut <= history.len() => {
+        Some((prepared_cut, summary, usage)) if prepared_cut <= history.len() => {
             cut = prepared_cut;
+            merge_usage(&mut summary_usage, usage);
             summary
         }
-        _ => compact::summarize(model, &history[..cut], ch.focus)?,
+        _ => match compact::summarize(model, &history[..cut], ch.focus) {
+            Ok((summary, usage)) => {
+                merge_usage(&mut summary_usage, usage);
+                summary
+            }
+            Err(e) => {
+                // a precomputed summary that was spent but unusable is still
+                // billed: record it before the fallback's failure surfaces
+                emit_unapplied_usage(summary_usage, on_update);
+                return Err(e);
+            }
+        },
     };
     if summary.trim().is_empty() {
+        emit_unapplied_usage(summary_usage, on_update);
         return Err("the summarizer returned nothing".to_string());
     }
     let summary = compact::append_preserved(summary, &preserved);
@@ -1174,7 +1272,10 @@ fn compact_now(
     history.clear();
     history.push(Msg::Summary { text: summary });
     history.extend(tail);
-    on_update(AgentUpdate::Compacted { removed: cut });
+    on_update(AgentUpdate::Compacted {
+        removed: cut,
+        usage: summary_usage,
+    });
     // the rebuild moved every index: the marker's covered length no longer
     // names anything real, so drop it until the next usage report
     // re-establishes one, and treat the prefix below the summary as rewritten
@@ -1192,6 +1293,7 @@ fn apply_replacement(
     history: &mut Vec<Msg>,
     cut: usize,
     summary: String,
+    usage: Option<Usage>,
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
     skip_round: &mut bool,
@@ -1201,9 +1303,33 @@ fn apply_replacement(
     history.push(Msg::Summary { text: summary });
     history.extend(tail);
     *skip_round = true;
-    on_update(AgentUpdate::Compacted { removed: cut });
+    on_update(AgentUpdate::Compacted {
+        removed: cut,
+        usage,
+    });
     after.usage_marker = None;
     after.cache_stable = None;
+}
+
+/// Add one usage report onto an optional accumulator.
+fn merge_usage(total: &mut Option<Usage>, usage: Option<Usage>) {
+    let Some(usage) = usage else {
+        return;
+    };
+    match total {
+        Some(existing) => existing.add(usage),
+        None => *total = Some(usage),
+    }
+}
+
+/// Record usage from a finished background summary that was never applied.
+fn emit_unapplied_usage(usage: Option<Usage>, on_update: &mut dyn FnMut(AgentUpdate)) {
+    if let Some(usage) = usage {
+        on_update(AgentUpdate::Compacted {
+            removed: 0,
+            usage: Some(usage),
+        });
+    }
 }
 
 /// Manual compaction (`/compact [instructions]`): the same cut-and-summarize

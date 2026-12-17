@@ -407,12 +407,18 @@ impl TaskView {
         }
     }
 
-    /// A model round ended: accumulate usage, close the trace, terminate a
-    /// partial markdown line so the next chrome row starts on its own line.
-    pub fn turn_end(&mut self, usage: Option<Usage>) {
+    /// Fold one reported usage into the task total (also used by compaction
+    /// summaries, which are model calls outside the round loop).
+    pub fn add_usage(&mut self, usage: Option<Usage>) {
         if let Some(u) = usage {
             self.total.add(u);
         }
+    }
+
+    /// A model round ended: accumulate usage, close the trace, terminate a
+    /// partial markdown line so the next chrome row starts on its own line.
+    pub fn turn_end(&mut self, usage: Option<Usage>) {
+        self.add_usage(usage);
         self.close_thinking();
         self.thinking_announced = false; // next round may announce again
         self.settle();

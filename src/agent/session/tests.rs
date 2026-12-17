@@ -1748,8 +1748,24 @@ fn json_events_name_every_update() {
         ),
         (AgentUpdate::Compacting, json!({"type": "compacting"})),
         (
-            AgentUpdate::Compacted { removed: 12 },
-            json!({"type": "compacted", "removed": 12}),
+            AgentUpdate::Compacted {
+                removed: 12,
+                usage: None,
+            },
+            json!({"type": "compacted", "removed": 12, "usage": null}),
+        ),
+        (
+            AgentUpdate::Compacted {
+                removed: 3,
+                usage: Some(crate::core::http::Usage {
+                    input: 10,
+                    output: 2,
+                    cached: 8,
+                    cached_write: 1,
+                }),
+            },
+            json!({"type": "compacted", "removed": 3, "usage":
+                    {"input": 10, "output": 2, "cached": 8, "cached_write": 1}}),
         ),
         (
             AgentUpdate::CompactStalled {
@@ -1942,4 +1958,72 @@ fn the_agent_options_carry_the_configured_run_caps() {
     );
     assert_eq!(opts.max_rounds, Some(7));
     assert_eq!(opts.max_tokens, Some(9_000));
+}
+
+#[test]
+fn synchronous_compaction_usage_reaches_the_session_total_once() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    let server = std::thread::spawn(move || {
+        for conn in listener.incoming().flatten().take(2) {
+            let n = hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut connection = conn;
+            read_request(&mut connection);
+            let (content, input, output) = if n == 0 {
+                ("compressed", 111, 22)
+            } else {
+                ("ok", 10, 2)
+            };
+            let chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":content}}]});
+            let finish = serde_json::json!({
+                "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":input,"completion_tokens":output}
+            });
+            let body = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut session = tight_session(vec![Msg::user("old task"), Msg::user("x".repeat(4_000))]);
+    session.model.as_mut().unwrap().base_url = format!("http://{address}");
+    session.compact = CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    let mut events = Vec::new();
+    session
+        .run_task_streamed(
+            "go",
+            vec![],
+            &mut |event| events.push(event.clone()),
+            &mut |_| ApprovalResponse::Deny,
+            &mut || None,
+        )
+        .expect("the compacted task completes");
+    server.join().unwrap();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached
+        ),
+        (121, 24, 0)
+    );
+    let compacted: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "compacted")
+        .collect();
+    assert_eq!(compacted.len(), 1, "one fold reported: {events:?}");
+    assert_eq!(compacted[0]["usage"]["input"], 111);
+    assert_eq!(compacted[0]["usage"]["output"], 22);
 }
