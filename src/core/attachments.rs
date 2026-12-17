@@ -189,6 +189,33 @@ pub fn load_args(args: &crate::core::args::ParsedArgs) -> Result<Vec<Loaded>, St
     Ok(out)
 }
 
+/// Read a persisted attachment's bytes with the same size ceiling as loading:
+/// inline base64 when a legacy/inline record carries it, else the local path.
+/// Missing sources fail loudly (the attachment-content RPC reports why).
+pub fn read_persisted(a: &Attachment) -> Result<Vec<u8>, String> {
+    if !a.base64_data.is_empty() {
+        return crate::b64::decode(&a.base64_data)
+            .ok_or_else(|| "attachment payload is not valid base64".to_string());
+    }
+    let path = a
+        .path
+        .as_deref()
+        .ok_or_else(|| "attachment bytes are not available on disk".to_string())?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot read attachment {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("attachment {path} is not a regular file"));
+    }
+    if meta.len() > crate::core::http::MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format!(
+            "attachment {path} is {} (over the {} limit)",
+            crate::core::text::human_bytes(meta.len()),
+            crate::core::text::human_bytes(crate::core::http::MAX_ATTACHMENT_BYTES as u64)
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("cannot read attachment {path}: {e}"))
+}
+
 /// Resolve one `-a` reference: `-` reads stdin, `data:` URLs decode inline,
 /// http(s) URLs are fetched (content-type wins the mime), anything else is a
 /// local file.
@@ -583,6 +610,50 @@ mod tests {
                 .unwrap_err()
                 .contains("percent")
         );
+    }
+
+    #[test]
+    fn persisted_attachments_read_inline_or_local_bytes() {
+        let dir = crate::core::testutil::scratch_dir("att-read");
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"png-bytes").unwrap();
+        let from_path = crate::core::attachments::Attachment {
+            mime_type: "image/png".into(),
+            base64_data: String::new(),
+            filename: Some("shot.png".into()),
+            path: Some(path.display().to_string()),
+            url: None,
+        };
+        assert_eq!(read_persisted(&from_path).unwrap(), b"png-bytes");
+        let inline = crate::core::attachments::Attachment {
+            mime_type: "text/plain".into(),
+            base64_data: crate::b64::encode(b"inline"),
+            filename: None,
+            path: None,
+            url: None,
+        };
+        assert_eq!(read_persisted(&inline).unwrap(), b"inline");
+        let gone = crate::core::attachments::Attachment {
+            path: Some(dir.join("missing.bin").display().to_string()),
+            ..from_path.clone()
+        };
+        assert!(
+            read_persisted(&gone)
+                .unwrap_err()
+                .contains("cannot read attachment")
+        );
+        let nowhere = crate::core::attachments::Attachment {
+            base64_data: String::new(),
+            path: None,
+            url: Some("https://example.com/x".into()),
+            ..inline
+        };
+        assert!(
+            read_persisted(&nowhere)
+                .unwrap_err()
+                .contains("not available on disk")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
