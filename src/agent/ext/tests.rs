@@ -4022,3 +4022,105 @@ fn a_lazy_tool_carries_its_own_timeout() {
     assert_eq!(lazy.tools[1].timeout, None, "zero means no override");
     assert_eq!(lazy.tools[2].timeout, None, "a wrong type is ignored");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_stream_timeout_keeps_a_busy_resident_when_another_request_is_pending() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::core::testutil::scratch_dir("ext-stream-timeout-busy");
+    let script = dir.join("resident");
+    let seen = dir.join("b_seen");
+    let release = dir.join("release_b");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"tools":[]}}}}\n' "$id" ;;
+    *'"tag":"b"'*) : > "{seen}"; while [ ! -f "{release}" ]; do sleep 0.01; done; printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *shutdown*) break ;;
+    *) ;;
+  esac
+done
+"#,
+        seen = seen.display(),
+        release = release.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ext = connect_stub(&script);
+    let first_id = next_id();
+    let first = Arc::clone(&ext);
+    let waiter = std::thread::spawn(move || {
+        first.request_stream(
+            &json!({"id": first_id, "type": "stream", "tag": "a"}),
+            Duration::from_millis(500),
+            &mut |_| Ok(()),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    let second_id = next_id();
+    let second = Arc::clone(&ext);
+    let responder = std::thread::spawn(move || {
+        second.request_stream(
+            &json!({"id": second_id, "type": "stream", "tag": "b"}),
+            Duration::from_secs(5),
+            &mut |_| Ok(()),
+        )
+    });
+    for _ in 0..200 {
+        if seen.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(seen.exists(), "the second request reached the resident");
+    let error = waiter.join().unwrap().unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    assert!(
+        ext.is_alive(),
+        "a resident with another pending request must not be retired"
+    );
+    std::fs::write(&release, b"go").unwrap();
+    responder
+        .join()
+        .unwrap()
+        .expect("the second request still completes");
+    assert!(ext.is_alive());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sole_stream_timeout_retires_the_resident() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::core::testutil::scratch_dir("ext-stream-timeout-sole");
+    let script = dir.join("resident");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"tools":[]}}\n' "$id" ;;
+    *shutdown*) break ;;
+    *) ;;
+  esac
+done
+"#;
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ext = connect_stub(&script);
+    let id = next_id();
+    let error = ext
+        .request_stream(
+            &json!({"id": id, "type": "stream"}),
+            Duration::from_millis(80),
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    assert!(
+        !ext.is_alive(),
+        "a sole timed-out stream must retire the connection"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
