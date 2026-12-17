@@ -94,6 +94,41 @@ class PeekTests(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("no such file", out.stderr)
 
+    def test_known_binary_format_answers_with_its_bounded_command(self):
+        path = self.root / "paper.pdf"
+        path.write_bytes(b"%PDF-1.4\nnot really a pdf\n")
+        out = self.peek(path)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), f"pdftotext {path} -")
+
+    def test_magic_names_a_known_binary_without_a_matching_suffix(self):
+        path = self.root / "paper.bin"
+        path.write_bytes(b"%PDF-1.4\nnot really a pdf\n")
+        out = self.peek(path)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), f"pdftotext {path} -")
+
+    def test_magic_names_an_unknown_compressed_file_for_zread(self):
+        path = self.root / "blob.dat"
+        path.write_bytes(b"\x28\xb5\x2f\xfd\x01\x02")
+        out = self.peek(path)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("`zread` pages through compressed text", out.stderr)
+
+    def test_compressed_text_with_an_unknown_inner_format_points_at_zread(self):
+        path = self.root / "x.fa.gz"
+        path.write_bytes(gzip.compress(b">chr1\nACGT\n"))
+        out = self.peek(path)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("`zread` pages through compressed text", out.stderr)
+
+    def test_unknown_magic_still_fails(self):
+        path = self.root / "blob.bin"
+        path.write_bytes(b"\x00\x01unknown")
+        out = self.peek(path)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("`bin` is not a format it summarizes", out.stderr)
+
     def test_help_prints_the_usage(self):
         out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.assertEqual(out.returncode, 0)

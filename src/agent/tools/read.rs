@@ -132,9 +132,8 @@ impl Tool for ReadTool {
             Err(crate::read::Error::Interrupted) => {
                 return ToolOutput::err("read interrupted");
             }
-            Err(crate::read::Error::Binary { format, hint }) => {
-                // the format and the size spare the model a stat, and the
-                // command's FILE is the path, so it runs as pasted
+            Err(crate::read::Error::Binary { format }) => {
+                // the format and the size spare the model a stat
                 let kind = match (format.is_empty(), size) {
                     (false, Some(len)) => {
                         format!(" ({format}, {})", crate::core::text::human_bytes(len))
@@ -145,14 +144,10 @@ impl Tool for ReadTool {
                     }
                     (true, None) => String::new(),
                 };
-                return ToolOutput::err(match hint {
-                    Some(h) => format!(
-                        "{}: binary format{kind}: try `{}`, use bash",
-                        path.display(),
-                        h.replace("FILE", &path.display().to_string())
-                    ),
-                    None => format!("{}: binary format{kind}, use bash", path.display()),
-                });
+                return ToolOutput::err(format!(
+                    "{}: binary format{kind}, use bash",
+                    path.display()
+                ));
             }
             Err(crate::read::Error::NonUtf8) => {
                 return ToolOutput::err(format!(
@@ -269,8 +264,8 @@ fn format_size(bytes: usize) -> String {
 
 /// The mime type the file's magic bytes declare, for the formats the read
 /// tool can send to a vision-capable model; `None` for anything else (text
-/// falls through to the windowed read, other binaries fail there with a
-/// hint). the signature table — a renamed or extension-less image is still
+/// falls through to the windowed read, other binaries fail there).
+/// The signature table — a renamed or extension-less image is still
 /// detected, a text file with an image extension still reads as text.
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     let starts = |offset: usize, sig: &[u8]| {
@@ -375,10 +370,10 @@ mod tests {
         // sniffs, so it reads as text regardless of extension
     }
 
-    /// A binary read is refused naming the format, the size and a bounded
-    /// command with the path in place — the header, never the whole stream.
+    /// A binary read is refused naming the format and the size — the header,
+    /// never the whole stream.
     #[test]
-    fn a_binary_read_names_the_format_size_and_a_bounded_command() {
+    fn a_binary_read_names_the_format_and_size() {
         let dir = crate::core::testutil::scratch_dir("read-binary");
         std::fs::write(dir.join("s.bam"), b"BAM\x01\x00\x00\x00\x00").unwrap();
         std::fs::write(
@@ -397,11 +392,11 @@ mod tests {
 
         let bam = read("s.bam");
         assert!(bam.error.is_some(), "{}", bam.content);
-        assert!(bam.content.contains("(bam, 8 B)"), "{}", bam.content);
-        // the command carries the resolved path, ready to run
         assert!(
-            bam.content.contains(": try `samtools view -H ")
-                && bam.content.ends_with("s.bam`, use bash"),
+            bam.content.contains(": binary format (bam, 8 B), use bash")
+                && bam
+                    .content
+                    .ends_with("s.bam: binary format (bam, 8 B), use bash"),
             "{}",
             bam.content
         );
@@ -410,8 +405,8 @@ mod tests {
         let vcf = read("v.vcf.gz");
         assert!(vcf.error.is_some(), "{}", vcf.content);
         assert!(
-            vcf.content.contains("(vcf, 8 B): try `bcftools view -h ")
-                && vcf.content.ends_with("v.vcf.gz`, use bash"),
+            vcf.content
+                .ends_with("v.vcf.gz: binary format (vcf, 8 B), use bash"),
             "{}",
             vcf.content
         );
@@ -419,8 +414,8 @@ mod tests {
         let blob = read("blob");
         assert!(blob.error.is_some(), "{}", blob.content);
         assert!(
-            blob.content.contains("(zst, 12 B): try `zstdcat ")
-                && blob.content.ends_with("blob | head -200`, use bash"),
+            blob.content
+                .ends_with("blob: binary format (zst, 12 B), use bash"),
             "{}",
             blob.content
         );

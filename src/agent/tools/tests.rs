@@ -847,7 +847,7 @@ fn read_names_the_bash_way_past_an_oversized_single_line() {
 }
 
 #[test]
-fn read_tool_refuses_binary_with_hint() {
+fn read_tool_refuses_binary_naming_format_and_size() {
     let dir = crate::core::testutil::scratch_dir("readbin");
     std::fs::write(dir.join("aln.bam"), b"BAM\x01data").unwrap();
     std::fs::write(dir.join("paper.pdf"), b"%PDF-1.4 fake").unwrap();
@@ -855,18 +855,31 @@ fn read_tool_refuses_binary_with_hint() {
 
     let out = read_execute(&dir, json!({"path": "aln.bam"}));
     assert!(out.is_error());
-    assert!(out.content.contains("binary format"), "{}", out.content);
-    assert!(out.content.contains("samtools"), "{}", out.content);
-    assert!(out.content.contains("use bash"), "{}", out.content);
+    assert!(
+        out.content
+            .ends_with("aln.bam: binary format (bam, 8 B), use bash"),
+        "{}",
+        out.content
+    );
 
     let out = read_execute(&dir, json!({"path": "paper.pdf"}));
     assert!(out.is_error());
-    assert!(out.content.contains("pdftotext"), "{}", out.content);
+    assert!(
+        out.content
+            .ends_with("paper.pdf: binary format (pdf, 13 B), use bash"),
+        "{}",
+        out.content
+    );
 
-    // unknown binary extension gets the generic wording without a hint
+    // unknown binary extension gets the size without inventing a format
     let out = read_execute(&dir, json!({"path": "blob.dat"}));
     assert!(out.is_error());
-    assert!(out.content.contains("binary format"), "{}", out.content);
+    assert!(
+        out.content
+            .ends_with("blob.dat: binary format (5 B), use bash"),
+        "{}",
+        out.content
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
