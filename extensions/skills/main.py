@@ -876,17 +876,28 @@ class StateStore:
         self._lock = threading.RLock()
 
     def _read_unlocked(self):
-        try:
-            with open(self.path, encoding="utf-8") as stream:
-                data = json.load(stream)
-        except FileNotFoundError:
-            return _default_state()
-        except OSError as e:
-            raise ManageError("SKILL_STATE_READ", f"cannot read {self.path}: {e}") from None
-        except json.JSONDecodeError as e:
-            raise ManageError(
-                "SKILL_STATE_CORRUPT", f"{self.path} is not valid JSON: {e}"
-            ) from None
+        # Windows: another process swapping state.json into place can
+        # momentarily make open fail with PermissionError; retry briefly the
+        # way atomic_write retries the replace itself.
+        for attempt in range(50):
+            try:
+                with open(self.path, encoding="utf-8") as stream:
+                    data = json.load(stream)
+                break
+            except FileNotFoundError:
+                return _default_state()
+            except PermissionError as e:
+                if os.name != "nt" or attempt == 49:
+                    raise ManageError(
+                        "SKILL_STATE_READ", f"cannot read {self.path}: {e}"
+                    ) from None
+                time.sleep(0.02)
+            except OSError as e:
+                raise ManageError("SKILL_STATE_READ", f"cannot read {self.path}: {e}") from None
+            except json.JSONDecodeError as e:
+                raise ManageError(
+                    "SKILL_STATE_CORRUPT", f"{self.path} is not valid JSON: {e}"
+                ) from None
         if not isinstance(data, dict):
             raise ManageError("SKILL_STATE_CORRUPT", f"{self.path} must hold an object")
         data.setdefault("version", STATE_VERSION)

@@ -440,8 +440,8 @@ class UsageAndLifecycleTests(TempProject):
             )
             for name in names
         ]
-        for process in processes:
-            _, errors = process.communicate()
+        results = [process.communicate() for process in processes]
+        for process, (_, errors) in zip(processes, results):
             self.assertEqual(process.returncode, 0, errors)
         state = self.read_state("global")
         self.assertEqual(set(state["skills"]), set(names))
