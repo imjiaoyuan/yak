@@ -12,6 +12,23 @@ pub struct Journal {
     dir: PathBuf,
 }
 
+/// One open append handle for a thread's journal: the per-event cost is one
+/// write instead of open/append/close on every streaming record.
+pub struct JournalWriter {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl JournalWriter {
+    pub fn append(&mut self, event: &serde_json::Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(event).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("cannot write event journal {}: {e}", self.path.display()))
+    }
+}
+
 impl Journal {
     /// Default journal under the user state root.
     pub fn open() -> Result<Journal, String> {
@@ -31,10 +48,10 @@ impl Journal {
         Ok(self.dir.join(format!("{thread}.jsonl")))
     }
 
-    /// Append one event record for `thread`, creating the private directory
-    /// and 0600 file on first use. One `write` under append keeps concurrent
-    /// processes from interleaving records.
-    pub fn append(&self, thread: &str, event: &serde_json::Value) -> Result<(), String> {
+    /// Open one append handle for `thread`, creating the private directory
+    /// and 0600 file on first use. One `write_all` under append keeps
+    /// concurrent processes from interleaving records.
+    pub fn writer(&self, thread: &str) -> Result<JournalWriter, String> {
         let path = self.path(thread)?;
         crate::core::fsx::create_private_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
@@ -45,13 +62,17 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
+        let file = opts
             .open(&path)
             .map_err(|e| format!("cannot write event journal {}: {e}", path.display()))?;
-        let mut line = serde_json::to_string(event).map_err(|e| e.to_string())?;
-        line.push('\n');
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("cannot write event journal {}: {e}", path.display()))
+        Ok(JournalWriter { file, path })
+    }
+
+    /// Append one event record for `thread` through a fresh short-lived
+    /// handle; long-lived writers keep a [`JournalWriter`] instead.
+    #[cfg(test)]
+    pub fn append(&self, thread: &str, event: &serde_json::Value) -> Result<(), String> {
+        self.writer(thread)?.append(event)
     }
 
     /// Read up to `limit` records starting at line offset `after`; returns
