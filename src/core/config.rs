@@ -114,6 +114,10 @@ pub fn threads_dir() -> PathBuf {
     user_dir().join("threads")
 }
 
+pub fn events_dir() -> PathBuf {
+    user_dir().join("events")
+}
+
 /// Expand `${VAR}` references in provider api keys, falling back to the
 /// empty string when the variable is unset.
 pub fn expand_env(value: &str) -> String {

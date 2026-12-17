@@ -10,6 +10,7 @@ pub mod args;
 pub mod attachments;
 pub mod config;
 pub mod db;
+pub mod events;
 pub mod export;
 pub mod fsx;
 pub mod http;
