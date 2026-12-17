@@ -55,11 +55,6 @@ fn the_readme_top_level_help_block_matches_the_binary() {
 }
 
 #[test]
-fn the_readme_export_help_block_matches_the_binary() {
-    assert_matches_readme("Usage: yak export", &["export", "-h"]);
-}
-
-#[test]
 fn the_readme_threads_help_block_matches_the_binary() {
     assert_matches_readme("Usage: yak threads", &["threads", "-h"]);
 }

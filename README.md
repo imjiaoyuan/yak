@@ -39,7 +39,7 @@ You need a Rust toolchain (install one with [rustup](https://rustup.rs)). The bi
 
 ### Platform notes
 
-Linux, macOS and Windows all use the native platform implementation for the same terminal experience: raw-mode line editing, arrow-key pickers, hidden key input, and esc/ctrl-c interrupt while an agent task runs. Shell commands use `sh` on Linux/macOS and PowerShell on Windows by default; set `YAK_SHELL` to override the program (for example `cmd`, `powershell`, `pwsh`, `bash`, `zsh`, or any other shell on `PATH`). The interactive features need a real terminal; with piped stdin the CLI reads plain input.
+Linux, macOS and Windows all use the native platform implementation for the same terminal experience: raw-mode line editing, arrow-key pickers, and esc/ctrl-c interrupt while an agent task runs. Shell commands use `sh` on Linux/macOS and PowerShell on Windows by default; set `YAK_SHELL` to override the program (for example `cmd`, `powershell`, `pwsh`, `bash`, `zsh`, or any other shell on `PATH`). The interactive features need a real terminal; with piped stdin the CLI reads plain input.
 
 ## Usage
 
@@ -53,7 +53,22 @@ cat error.log | yak "what broke?"   # the prompt can come from stdin
 
 Piped output is plain text (no colours, no control codes) so it drops straight into a file or another command.
 
-The first run needs a model: write a provider block into `config.json` by hand — see [Providers and models](docs/usage.md#providers-and-models) for the provider table with its base URLs and environment variables. Two provider families install as plugins: ChatGPT subscriptions through the `chatgpt` plugin (`/login`, then `/model`), and native Gemini through the `gemini` plugin.
+The first run needs a model. Add a provider block to `~/.yak/config.json` by hand — the key is either the value itself or `${ENV_VAR}`, read from the environment at request time:
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "kind": "openai-compat",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "${DEEPSEEK_API_KEY}",
+      "models": ["deepseek-chat", "deepseek-reasoner"]
+    }
+  }
+}
+```
+
+Then `/model` picks the model and saves it as the default. The [provider table](docs/usage.md#providers-and-models) lists every known provider's `kind`, `base_url` and environment variable. Two families are plugins rather than core kinds: copy `extensions/chatgpt` or `extensions/gemini` from the repository into `~/.yak/extensions/` (or a project's `.yak/extensions/`), run `/reload`, and for ChatGPT `/login` in the browser before `/model`.
 
 `/model` fetches the selected provider's current model list (including ChatGPT subscriptions), switches the current session and saves the global default without copying the discovered catalog into config. Optional directory memory is handled by the `model_pin` extension when a task starts; existing directory pins still take precedence over the global default for new sessions.
 
@@ -74,7 +89,7 @@ The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.
 - [Approvals and the blacklist](docs/usage.md#approvals-and-the-blacklist): the two gate plugins, their modes and rule files
 - [Tools](docs/usage.md#tools): the surviving built-ins and the example-extension tools migrated off the registry
 - [Attachments](docs/usage.md#attachments): files, URLs, stdin, clipboard pastes
-- [Sessions](docs/usage.md#sessions): resume, fork, export, `--no-session`
+- [Sessions](docs/usage.md#sessions): resume, fork, export (plugin), `--no-session`
 - [Session tree](docs/usage.md#session-tree): `/tree` jumps that branch instead of truncating
 - [Skills](docs/usage.md#skills), [automatic learning](docs/usage.md#automatic-learning) and [prompt templates](docs/usage.md#prompt-templates)
 - [Providers and models](docs/usage.md#providers-and-models): hand-edited provider config, the `chatgpt` and `gemini` plugins, aliases
@@ -109,7 +124,6 @@ Bare `yak` opens an interactive session; `yak "task"` runs one
 agentic task with tools.
 
 Available commands:
-  export      Export a conversation as markdown (also: /export)
   threads     List recent conversations (--all, --json, -n N)
   -l, --list  That same list without the subcommand
 
@@ -122,17 +136,6 @@ Notable flags:
 Flags:
   -h, --help      Show this message and exit
   -v, --version   Show the version number
-```
-
-```
-Export a conversation as markdown or self-contained HTML
-
-Usage: yak export [OPTIONS] PATH
-
-Options:
-  -h, --help            Show this message and exit
-      --thread ID       Thread id to export
-      --html            Write one self-contained HTML file instead of markdown
 ```
 
 ```

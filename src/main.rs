@@ -23,7 +23,6 @@ Bare `yak` opens an interactive session; `yak \"task\"` runs one
 agentic task with tools.
 
 Available commands:
-  export      Export a conversation as markdown (also: /export)
   threads     List recent conversations (--all, --json, -n N)
   -l, --list  That same list without the subcommand
 
@@ -69,7 +68,6 @@ fn dispatch(argv: &[String]) -> i32 {
             print!("{ABOUT}");
             0
         }
-        Some("export") => commands::export::run(argv),
         Some("threads") => commands::threads::run(argv),
         // `-l`/`--list` is `threads`: the one list, reachable without a
         // subcommand. Its own flags still parse, so `-l --json` and `-l -a`

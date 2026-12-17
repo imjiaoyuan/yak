@@ -12,7 +12,7 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | agent loop, tools, approval | [architecture](docs/architecture.md#the-agent-loop) |
 | compaction, context accounting and projection | [architecture](docs/architecture.md#compaction-and-context-projection) |
 | system prompt, memory and skills | [architecture](docs/architecture.md#memory-skills-and-the-system-prompt) |
-| extension host, REPL, threads, export, rendering | [architecture](docs/architecture.md#the-extension-host) |
+| extension host, REPL, threads, rendering | [architecture](docs/architecture.md#the-extension-host) |
 | storage formats, permissions, config, history, attachments | [storage internals](docs/architecture.md#storage-ownership) |
 | plugin wire protocol, manifests, plugin-owned files | [extensions](docs/extensions.md) |
 | request-time extension context and its failure semantics | [request context](docs/extensions.md#request-context) |
@@ -61,7 +61,7 @@ All paths below are relative to `src/`.
 | `main.rs` | console initialization, broken-pipe hook, `dispatch(argv)` |
 | `providers/` | generic Anthropic/OpenAI Chat/Responses adapters, data catalog, unified `Msg`/`ToolDef`/`ToolCall` |
 | `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
-| `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
+| `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp |
 | `agent/` | loop, REPL, approval ask UI, compaction, context, names, settings, system prompt |
 | `agent/session/` | shared task execution across terminal/JSON/RPC, round persistence, replay, attachment budgets and session state |
 | `agent/ext/` | extension discovery, manifests, resident protocol, script tools, event hooks, request context, model requests and provider plugins |
@@ -69,7 +69,7 @@ All paths below are relative to `src/`.
 | `term/` | line editor, picker, TaskView/rendering, ticker |
 | `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt |
 | `read/` | streaming text-file reads |
-| `commands/` | agent, export, threads, RPC; library-only models |
+| `commands/` | agent, threads, RPC; library-only models |
 | `commands/session.rs` | shared startup: config/model resolution, attachments, resume/fork, approvals, system prompt and tool selection |
 
 Reuse these handwritten helpers:
