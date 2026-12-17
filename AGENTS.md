@@ -100,7 +100,7 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | `YAK.md` | global memory, injected by the memory extension |
 | `extensions/` | installed plugins and their owned content |
 | `extensions/model_pin/pins.json` | directory pins, written by the extension and read by core |
-| `extensions/{mcp_bridge,todo_board,stop_guard,usage_tracker,scheduler,ssh,permissions,bash_bg,hooks}/` | per-plugin state and config (MCP config/cache, todo board, goals, usage ledger, schedules/logs, ssh hosts/known_hosts/ctl, permission rules, background job logs, hook config); pre-layout root files migrate there once |
+| `extensions/{mcp_bridge,todo_board,stop_guard,usage_tracker,scheduler,ssh,permissions,bash_bg,hooks,evolve,session_search,vector_search}/` | per-plugin state and config (MCP config/cache, todo board, goals, usage ledger, schedules/logs, ssh hosts/known_hosts/ctl, permission rules, background job logs, hook config, reflection state, session index, vector store); pre-layout root files migrate there once |
 | `teams/` | team task board and member registry shared by `team_board.py` and `subagent` teammates |
 | `tmp/` | pasted images, editor buffers, spilled output, Rust script cache |
 
