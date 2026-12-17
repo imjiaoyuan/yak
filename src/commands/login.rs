@@ -61,7 +61,7 @@ struct Preset {
 /// id prompted at login time. Alphabetical — the picker is a menu, not a
 /// registry dump.
 fn presets() -> Vec<Preset> {
-    let mut v: Vec<Preset> = crate::providers::catalog::ALL
+    let mut v: Vec<Preset> = crate::providers::catalog::all()
         .iter()
         .map(|e| Preset {
             name: e.id.to_string(),
@@ -373,6 +373,7 @@ pub(crate) fn wizard(preset_arg: Option<&str>) -> Result<(), String> {
             base_url,
             api_key,
             models: Vec::new(),
+            ..Default::default()
         },
     );
     config::save(&cfg).map_err(|e| e.to_string())?;
@@ -465,6 +466,7 @@ fn chatgpt_login(name: &str, base_url: &str) -> Result<(), String> {
             base_url: base_url.to_string(),
             api_key: None,
             models: Vec::new(),
+            ..Default::default()
         },
     );
     config::save(&cfg).map_err(|e| e.to_string())?;
@@ -601,7 +603,7 @@ fn wait_for_input(
 /// The catalog entry's env var, matching the registry (AZURE_OPENAI_API_KEY
 /// for the azure preset, CLOUDFLARE_API_KEY for both cloudflare ones).
 fn env_for(preset_name: &str) -> Option<&'static str> {
-    crate::providers::catalog::ALL
+    crate::providers::catalog::all()
         .iter()
         .find(|e| e.id == preset_name)
         .map(|e| e.env)

@@ -1,7 +1,14 @@
-//! The built-in provider catalog, mirroring the provider registry: one row
-//! per known API-key provider with its canonical id, endpoint and env var.
-//! `/login` builds its wizard from it. ChatGPT uses OAuth; cloud-signature
-//! (Bedrock, Vertex) endpoints are not catalogued.
+//! Provider preset catalog and data-driven vendor profiles. The data lives in
+//! `catalog.json` beside this file: preset ids, endpoints and env vars; retired
+//! URL rewrites; model-list URL overrides; generic default options/headers per
+//! host/kind/model pattern; and image-capability heuristics. Core only parses
+//! and matches the data — no vendor-specific branches live in Rust here.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+use serde_json::Value;
 
 /// One catalogued provider.
 pub struct Entry {
@@ -16,375 +23,218 @@ pub struct Entry {
     pub env: &'static str,
 }
 
-const fn e(
-    id: &'static str,
-    kind: &'static str,
-    base_url: &'static str,
-    env: &'static str,
-) -> Entry {
-    Entry {
-        id,
-        kind,
-        base_url,
-        env,
+#[derive(Deserialize)]
+struct RawEntry {
+    id: String,
+    kind: String,
+    base_url: String,
+    env: String,
+}
+
+#[derive(Deserialize)]
+struct Rewrite {
+    kinds: Vec<String>,
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct ModelsUrlOverride {
+    base_urls: Vec<String>,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    #[serde(default)]
+    kinds: Vec<String>,
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    model_prefix: Option<String>,
+    #[serde(default)]
+    exclude_models: Vec<String>,
+    #[serde(default)]
+    options: BTreeMap<String, Value>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct ImageHeuristics {
+    vision: Vec<String>,
+    text_only: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawCatalog {
+    presets: Vec<RawEntry>,
+    base_url_rewrites: Vec<Rewrite>,
+    models_url_overrides: Vec<ModelsUrlOverride>,
+    profiles: Vec<Profile>,
+    image_heuristics: ImageHeuristics,
+}
+
+struct Catalog {
+    presets: Vec<Entry>,
+    base_url_rewrites: Vec<Rewrite>,
+    models_url_overrides: Vec<ModelsUrlOverride>,
+    profiles: Vec<Profile>,
+    image_heuristics: ImageHeuristics,
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
     }
 }
 
-pub const ALL: &[Entry] = &[
-    // anthropic-protocol vendors
-    e(
-        "anthropic",
-        "anthropic",
-        "https://api.anthropic.com",
-        "ANTHROPIC_API_KEY",
-    ),
-    e(
-        "minimax",
-        "anthropic",
-        "https://api.minimax.io/anthropic",
-        "MINIMAX_API_KEY",
-    ),
-    e(
-        "minimax-cn",
-        "anthropic",
-        "https://api.minimax.cn/anthropic",
-        "MINIMAX_CN_API_KEY",
-    ),
-    // openai-protocol vendors
-    e(
-        "openai",
-        "openai-compat",
-        "https://api.openai.com/v1",
-        "OPENAI_API_KEY",
-    ),
-    e(
-        "openai-responses",
-        "responses",
-        "https://api.openai.com/v1",
-        "OPENAI_API_KEY",
-    ),
-    // the ChatGPT Plus/Pro subscription login (OAuth, no API key): the
-    // Codex channel
-    e("chatgpt", "codex", "https://chatgpt.com/backend-api", ""),
-    // Ant Ling's OpenAI-compatible endpoint; its Anthropic endpoint lives
-    // under /anthropic rather than the host root.
-    e(
-        "ant-ling",
-        "openai-compat",
-        "https://api.ant-ling.com/v1",
-        "ANT_LING_API_KEY",
-    ),
-    e(
-        "ant-ling-anthropic",
-        "anthropic",
-        "https://api.ant-ling.com/anthropic",
-        "ANT_LING_API_KEY",
-    ),
-    // Console translates every text model across these protocols. Model
-    // discovery uses the shared /inference[/go]/v1/models endpoint.
-    e(
-        "opencode-go",
-        "openai-compat",
-        "https://opencode.ai/inference/go/openai/v1",
-        "OPENCODE_API_KEY",
-    ),
-    e(
-        "opencode-go-anthropic",
-        "anthropic",
-        "https://opencode.ai/inference/go/anthropic",
-        "OPENCODE_API_KEY",
-    ),
-    e(
-        "opencode-go-responses",
-        "responses",
-        "https://opencode.ai/inference/go/openai/v1",
-        "OPENCODE_API_KEY",
-    ),
-    // the same gateway with pay-as-you-go billing
-    e(
-        "opencode",
-        "openai-compat",
-        "https://opencode.ai/inference/openai/v1",
-        "OPENCODE_API_KEY",
-    ),
-    e(
-        "opencode-anthropic",
-        "anthropic",
-        "https://opencode.ai/inference/anthropic",
-        "OPENCODE_API_KEY",
-    ),
-    e(
-        "opencode-responses",
-        "responses",
-        "https://opencode.ai/inference/openai/v1",
-        "OPENCODE_API_KEY",
-    ),
-    e(
-        "deepseek",
-        "openai-compat",
-        "https://api.deepseek.com",
-        "DEEPSEEK_API_KEY",
-    ),
-    e(
-        "deepseek-responses",
-        "responses",
-        "https://api.deepseek.com",
-        "DEEPSEEK_API_KEY",
-    ),
-    e(
-        "deepseek-anthropic",
-        "anthropic",
-        "https://api.deepseek.com/anthropic",
-        "DEEPSEEK_API_KEY",
-    ),
-    e(
-        "google-native",
-        "gemini",
-        "https://generativelanguage.googleapis.com/v1beta",
-        "GEMINI_API_KEY",
-    ),
-    // Keep the existing Google preset on its OpenAI bridge.
-    e(
-        "google",
-        "openai-compat",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        "GEMINI_API_KEY",
-    ),
-    e(
-        "groq",
-        "openai-compat",
-        "https://api.groq.com/openai/v1",
-        "GROQ_API_KEY",
-    ),
-    e(
-        "mistral",
-        "openai-compat",
-        "https://api.mistral.ai/v1",
-        "MISTRAL_API_KEY",
-    ),
-    e(
-        "cerebras",
-        "openai-compat",
-        "https://api.cerebras.ai/v1",
-        "CEREBRAS_API_KEY",
-    ),
-    e(
-        "nvidia",
-        "openai-compat",
-        "https://integrate.api.nvidia.com/v1",
-        "NVIDIA_API_KEY",
-    ),
-    e(
-        "huggingface",
-        "openai-compat",
-        "https://router.huggingface.co/v1",
-        "HF_TOKEN",
-    ),
-    e(
-        "together",
-        "openai-compat",
-        "https://api.together.ai/v1",
-        "TOGETHER_API_KEY",
-    ),
-    e(
-        "baseten",
-        "openai-compat",
-        "https://inference.baseten.co/v1",
-        "BASETEN_API_KEY",
-    ),
-    e(
-        "fireworks",
-        "openai-compat",
-        "https://api.fireworks.ai/inference/v1",
-        "FIREWORKS_API_KEY",
-    ),
-    e("xai", "openai-compat", "https://api.x.ai/v1", "XAI_API_KEY"),
-    e(
-        "xai-responses",
-        "responses",
-        "https://api.x.ai/v1",
-        "XAI_API_KEY",
-    ),
-    e(
-        "openrouter",
-        "openai-compat",
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-    ),
-    e(
-        "meta",
-        "openai-compat",
-        "https://api.meta.ai/v1",
-        "META_API_KEY",
-    ),
-    e(
-        "moonshotai",
-        "openai-compat",
-        "https://api.moonshot.ai/v1",
-        "MOONSHOT_API_KEY",
-    ),
-    e(
-        "moonshotai-cn",
-        "openai-compat",
-        "https://api.moonshot.cn/v1",
-        "MOONSHOT_API_KEY",
-    ),
-    e(
-        "kimi-coding",
-        "openai-compat",
-        "https://api.kimi.com/coding/v1",
-        "KIMI_API_KEY",
-    ),
-    e(
-        "kimi-coding-global",
-        "openai-compat",
-        "https://api.kimi.ai/coding/v1",
-        "KIMI_API_KEY",
-    ),
-    e(
-        "kimi-coding-responses",
-        "responses",
-        "https://api.kimi.com/coding/v1",
-        "KIMI_API_KEY",
-    ),
-    e(
-        "kimi-coding-anthropic",
-        "anthropic",
-        "https://api.kimi.com/coding",
-        "KIMI_API_KEY",
-    ),
-    e(
-        "zai",
-        "openai-compat",
-        "https://api.z.ai/api/coding/paas/v4",
-        "ZAI_API_KEY",
-    ),
-    e(
-        "zai-coding-cn",
-        "openai-compat",
-        "https://open.bigmodel.cn/api/coding/paas/v4",
-        "ZAI_CODING_CN_API_KEY",
-    ),
-    e(
-        "qwen-token-plan",
-        "openai-compat",
-        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-        "QWEN_TOKEN_PLAN_API_KEY",
-    ),
-    // the same endpoint as qwen-token-plan: the registry lists both the
-    // personal and the organization subscription under one alias each, so
-    // an id survives either spelling
-    e(
-        "qwen-token-plan-individual",
-        "openai-compat",
-        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-        "QWEN_TOKEN_PLAN_API_KEY",
-    ),
-    e(
-        "qwen-token-plan-cn",
-        "openai-compat",
-        "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-        "QWEN_TOKEN_PLAN_CN_API_KEY",
-    ),
-    e(
-        "xiaomi",
-        "openai-compat",
-        "https://api.xiaomimimo.com/v1",
-        "XIAOMI_API_KEY",
-    ),
-    e(
-        "xiaomi-token-plan-cn",
-        "openai-compat",
-        "https://token-plan-cn.xiaomimimo.com/v1",
-        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
-    ),
-    e(
-        "xiaomi-token-plan-ams",
-        "openai-compat",
-        "https://token-plan-ams.xiaomimimo.com/v1",
-        "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
-    ),
-    e(
-        "xiaomi-token-plan-sgp",
-        "openai-compat",
-        "https://token-plan-sgp.xiaomimimo.com/v1",
-        "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
-    ),
-    e(
-        "vercel-ai-gateway",
-        "openai-compat",
-        "https://ai-gateway.vercel.sh/v1",
-        "AI_GATEWAY_API_KEY",
-    ),
-    // kept additions beyond the registry
-    e(
-        "siliconflow",
-        "openai-compat",
-        "https://api.siliconflow.cn/v1",
-        "SILICONFLOW_API_KEY",
-    ),
-    e(
-        "siliconflow-com",
-        "openai-compat",
-        "https://api.siliconflow.com/v1",
-        "SILICONFLOW_API_KEY",
-    ),
-    e(
-        "zhipu",
-        "openai-compat",
-        "https://open.bigmodel.cn/api/paas/v4",
-        "ZHIPU_API_KEY",
-    ),
-    // local runtimes
-    e("ollama", "openai-compat", "http://localhost:11434/v1", ""),
-    e("lm-studio", "openai-compat", "http://localhost:1234/v1", ""),
-    e("llama.cpp", "openai-compat", "http://localhost:8080/v1", ""),
-    e("vllm", "openai-compat", "http://localhost:8000/v1", ""),
-];
+impl Catalog {
+    fn profile_matches(
+        &self,
+        profile: &Profile,
+        kind: &str,
+        base_url: &str,
+        model_id: &str,
+    ) -> bool {
+        if !profile.kinds.is_empty() && !profile.kinds.iter().any(|k| k == kind) {
+            return false;
+        }
+        if !profile.hosts.is_empty()
+            && !profile
+                .hosts
+                .iter()
+                .any(|host| super::is_host(base_url, host))
+        {
+            return false;
+        }
+        if let Some(prefix) = &profile.model_prefix
+            && !model_id.to_ascii_lowercase().starts_with(prefix)
+        {
+            return false;
+        }
+        !profile
+            .exclude_models
+            .iter()
+            .any(|excluded| excluded == model_id)
+    }
+
+    fn profile_options(&self, kind: &str, base_url: &str, model_id: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for profile in &self.profiles {
+            if !self.profile_matches(profile, kind, base_url, model_id) {
+                continue;
+            }
+            for (key, value) in &profile.options {
+                out.push((key.clone(), value_text(value)));
+            }
+            for (name, value) in &profile.headers {
+                out.push((format!("header:{name}"), value.clone()));
+            }
+        }
+        out
+    }
+}
+
+static DATA: LazyLock<Catalog> = LazyLock::new(|| {
+    let raw: RawCatalog = serde_json::from_str(include_str!("catalog.json"))
+        .expect("provider catalog data is valid JSON");
+    let presets = raw
+        .presets
+        .into_iter()
+        .map(|entry| Entry {
+            id: Box::leak(entry.id.into_boxed_str()),
+            kind: Box::leak(entry.kind.into_boxed_str()),
+            base_url: Box::leak(entry.base_url.into_boxed_str()),
+            env: Box::leak(entry.env.into_boxed_str()),
+        })
+        .collect();
+    Catalog {
+        presets,
+        base_url_rewrites: raw.base_url_rewrites,
+        models_url_overrides: raw.models_url_overrides,
+        profiles: raw.profiles,
+        image_heuristics: raw.image_heuristics,
+    }
+});
+
+/// Every catalogued provider preset.
+pub fn all() -> &'static [Entry] {
+    &DATA.presets
+}
+
+/// Generic default options/headers for a `(kind, base_url, model_id)` from the
+/// data profiles: later matching profiles override earlier entries. Header
+/// entries carry the internal `header:<name>` option key.
+pub fn profile_options(kind: &str, base_url: &str, model_id: &str) -> Vec<(String, String)> {
+    DATA.profile_options(kind, base_url, model_id)
+}
+
+/// Last matching profile value for one option key.
+pub fn profile_option(kind: &str, base_url: &str, model_id: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for profile in &DATA.profiles {
+        if DATA.profile_matches(profile, kind, base_url, model_id)
+            && let Some(value) = profile.options.get(key)
+        {
+            found = Some(value_text(value));
+        }
+    }
+    found
+}
+
+/// Data-driven image-capability heuristic (an explicit `images` option still
+/// wins in the provider helper).
+pub fn heuristic_supports_image(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    if DATA
+        .image_heuristics
+        .vision
+        .iter()
+        .any(|marker| id.contains(marker))
+    {
+        return true;
+    }
+    !DATA
+        .image_heuristics
+        .text_only
+        .iter()
+        .any(|marker| id.contains(marker))
+}
 
 /// Known retired preset URLs, resolved without rewriting user configuration.
 /// Match exact vendor paths only: custom gateways and proxies stay literal.
 pub(super) fn current_base_url<'a>(kind: &str, base_url: &'a str) -> &'a str {
-    match (kind, base_url.trim_end_matches('/')) {
-        ("openai-compat" | "responses", "https://opencode.ai/zen/go/v1") => {
-            "https://opencode.ai/inference/go/openai/v1"
+    let trimmed = base_url.trim_end_matches('/');
+    for rewrite in &DATA.base_url_rewrites {
+        if rewrite.from == trimmed && rewrite.kinds.iter().any(|k| k == kind) {
+            return rewrite.to.as_str();
         }
-        ("anthropic", "https://opencode.ai/zen/go") => "https://opencode.ai/inference/go/anthropic",
-        ("openai-compat" | "responses", "https://opencode.ai/zen/v1") => {
-            "https://opencode.ai/inference/openai/v1"
-        }
-        ("anthropic", "https://opencode.ai/zen") => "https://opencode.ai/inference/anthropic",
-        ("anthropic", "https://api.minimaxi.com/anthropic") => "https://api.minimax.cn/anthropic",
-        _ => base_url,
     }
+    base_url
 }
 
-/// Console has a shared model list independent of the selected wire protocol.
-/// Ordinary Anthropic providers mount `/v1/models`; other kinds use `/models`.
+/// Console protocol presets share one plan model list; other providers use
+/// the protocol's ordinary `/models` or Anthropic `/v1/models` path.
 pub fn models_url(kind: &str, base_url: &str) -> String {
     let base_url = current_base_url(kind, base_url).trim_end_matches('/');
-    match base_url {
-        "https://opencode.ai/inference/go/openai/v1"
-        | "https://opencode.ai/inference/go/anthropic" => {
-            return "https://opencode.ai/inference/go/v1/models".into();
+    for entry in &DATA.models_url_overrides {
+        if entry.base_urls.iter().any(|url| url == base_url) {
+            return entry.url.clone();
         }
-        "https://opencode.ai/inference/openai/v1" | "https://opencode.ai/inference/anthropic" => {
-            return "https://opencode.ai/inference/v1/models".into();
-        }
-        _ => {}
     }
     if kind == "anthropic" {
-        format!("{}/v1/models", base_url.trim_end_matches('/'))
+        format!("{base_url}/v1/models")
     } else {
-        format!("{}/models", base_url.trim_end_matches('/'))
+        format!("{base_url}/models")
     }
 }
 
-/// The models endpoint plus its auth headers (an empty key sends no
-/// credentials — local runtimes like ollama accept that). The gateway
-/// identity headers ride along too: an opencode.ai host answers `/models`
-/// with `403 Forbidden` without its `x-opencode-session`, which is why a
-/// live list silently stayed empty for those providers.
+/// The models endpoint plus its auth and profile headers (an empty key sends
+/// no credentials — local runtimes accept that).
 pub fn fetch_models_url(
     kind: &str,
     base_url: &str,
@@ -397,7 +247,7 @@ pub fn fetch_models_url(
         super::auth_headers(kind, api_key)
     };
     headers.extend(crate::core::http::identity_headers());
-    headers.extend(super::gateway_headers(&url));
+    headers.extend(super::profile_headers(kind, base_url, ""));
     (url, headers)
 }
 
@@ -418,7 +268,7 @@ pub(crate) fn fetch_model_list(
         .collect())
 }
 
-fn fetch_model_page(url: &str, headers: &[(String, String)]) -> Result<serde_json::Value, String> {
+fn fetch_model_page(url: &str, headers: &[(String, String)]) -> Result<Value, String> {
     let agent = crate::core::http::short_agent();
     let mut request = agent.get(url);
     for (k, v) in headers {
@@ -491,7 +341,7 @@ mod tests {
 
     #[test]
     fn console_protocol_presets_share_the_plan_model_list() {
-        for entry in ALL.iter().filter(|e| e.id.starts_with("opencode")) {
+        for entry in all().iter().filter(|e| e.id.starts_with("opencode")) {
             let expected = if entry.id.starts_with("opencode-go") {
                 "https://opencode.ai/inference/go/v1/models"
             } else {
@@ -540,6 +390,7 @@ mod tests {
                 base_url: old.into(),
                 api_key: None,
                 models: vec![],
+                ..Default::default()
             };
             let resolved =
                 super::super::ResolvedModel::from_config("account-2", &provider, "model", None);
@@ -617,7 +468,7 @@ mod tests {
         // a URL with a space reaches ureq as "http: invalid uri character",
         // which the wizard only reports as a failed model fetch — every row
         // must be a URL the /models request can actually be built from
-        for entry in ALL {
+        for entry in all() {
             assert!(
                 entry.base_url.starts_with("http://") || entry.base_url.starts_with("https://"),
                 "{}: not an http(s) url: {}",
@@ -643,7 +494,8 @@ mod tests {
     #[test]
     fn the_zai_family_points_at_the_coding_endpoints() {
         let url_of = |id: &str| {
-            ALL.iter()
+            all()
+                .iter()
                 .find(|e| e.id == id)
                 .unwrap_or_else(|| panic!("missing catalog entry {id}"))
                 .base_url
@@ -663,7 +515,7 @@ mod tests {
         // it: without it the wizard's probe answers 404, which is how
         // mistral, fireworks, kimi-coding and vercel-ai-gateway shipped
         let models = |id: &str| {
-            let entry = ALL
+            let entry = all()
                 .iter()
                 .find(|e| e.id == id)
                 .unwrap_or_else(|| panic!("missing catalog entry {id}"));
@@ -695,7 +547,7 @@ mod tests {
         // models_url appends /v1/models for the anthropic kind, and the
         // messages adapter appends /v1/messages the same way, so a row that
         // already ends in /v1 would be requested at .../v1/v1/...
-        for entry in ALL.iter().filter(|e| e.kind == "anthropic") {
+        for entry in all().iter().filter(|e| e.kind == "anthropic") {
             assert!(
                 !entry.base_url.trim_end_matches('/').ends_with("/v1"),
                 "{}: anthropic base url already carries the version: {}",

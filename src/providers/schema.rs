@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use super::ResolvedModel;
 
 pub(super) fn normalize_tools(model: &ResolvedModel, body: &mut Value) {
-    let deepseek = super::is_host(&model.base_url, "api.deepseek.com");
-    let kimi = super::is_kimi_api(model);
+    let deepseek = super::behavior_flag(model, "schema.json_null_escape");
+    let kimi = super::behavior_flag(model, "schema.enum_types");
     if !deepseek && !kimi {
         return;
     }

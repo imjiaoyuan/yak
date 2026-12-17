@@ -385,7 +385,7 @@ pub fn run(
     if let Some(key) = &m.api_key {
         headers.extend(super::auth_headers(&m.kind, key));
     }
-    headers.extend(super::gateway_headers(&url));
+    headers.extend(super::provider_headers(m));
     let body = build_body(m, input, stream)?.to_string();
     super::check_request_body(&body, input)?;
     // reasoning streams as a sequence of ReasoningDelta events; the glued-
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn compatible_providers_leave_output_limits_to_the_server() {
-        for entry in crate::providers::catalog::ALL
+        for entry in crate::providers::catalog::all()
             .iter()
             .filter(|e| e.kind == "openai-compat")
         {
@@ -900,7 +900,7 @@ mod tests {
         let mut i = input(&[], &[]);
         i.cache_key = Some("01HZ-conversation");
         let mut m = model("openai-compat");
-        for entry in crate::providers::catalog::ALL
+        for entry in crate::providers::catalog::all()
             .iter()
             .filter(|e| e.kind == "openai-compat")
         {

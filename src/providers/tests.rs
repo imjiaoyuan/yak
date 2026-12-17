@@ -2,25 +2,38 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn only_opencode_hosts_get_a_session_header() {
-    assert!(is_opencode(
-        "https://opencode.ai/zen/go/v1/chat/completions"
-    ));
-    assert!(is_opencode("https://opencode.ai/zen/go/v1/messages"));
-    assert!(is_opencode("https://api.opencode.ai/v1"));
-    assert!(!is_opencode("https://opencode.ai.evil.test/v1"));
-    assert!(!is_opencode("https://evil.test/?u=opencode.ai"));
-    assert!(!is_opencode("https://api.deepseek.com/chat/completions"));
-}
-
-#[test]
-fn gateway_headers_gate_the_session_id() {
-    let go = gateway_headers("https://opencode.ai/zen/go/v1/chat/completions");
+fn profile_headers_come_from_the_data_catalog() {
+    let go = profile_headers(
+        "openai-compat",
+        "https://opencode.ai/zen/go/v1/chat/completions",
+        "",
+    );
     assert_eq!(go.len(), 1);
     assert_eq!(go[0].0, "x-opencode-session");
     assert!(!go[0].1.is_empty());
-    let other = gateway_headers("https://api.openai.com/v1/chat/completions");
+    let other = profile_headers(
+        "openai-compat",
+        "https://api.openai.com/v1/chat/completions",
+        "",
+    );
     assert!(other.is_empty());
+}
+
+#[test]
+fn explicit_model_headers_override_profile_headers() {
+    let mut m = rm("mock", "m");
+    m.base_url = "https://opencode.ai/v1".into();
+    m.options = vec![
+        ("header:x-opencode-session".into(), "pinned".into()),
+        ("header:x-extra".into(), "{{session_id}}".into()),
+    ];
+    let headers = provider_headers(&m);
+    let by_name: std::collections::BTreeMap<_, _> = headers.into_iter().collect();
+    assert_eq!(
+        by_name.get("x-opencode-session").map(String::as_str),
+        Some("pinned")
+    );
+    assert!(by_name.get("x-extra").is_some_and(|v| !v.contains("{{")));
 }
 
 #[test]
@@ -291,6 +304,7 @@ fn project_default_beats_the_stored_default() {
                 base_url: "https://p.test/v1".to_string(),
                 api_key: None,
                 models: vec!["m1".to_string(), "m2".to_string()],
+                ..Default::default()
             },
         )]
         .into_iter()
@@ -323,6 +337,7 @@ fn an_unresolvable_project_default_is_dropped() {
                 base_url: "https://p.test/v1".to_string(),
                 api_key: None,
                 models: vec!["m1".to_string()],
+                ..Default::default()
             },
         )]
         .into_iter()
@@ -366,6 +381,7 @@ fn the_closest_path_pin_wins() {
                 base_url: "https://p.test/v1".to_string(),
                 api_key: None,
                 models: vec!["m1".to_string(), "m2".to_string()],
+                ..Default::default()
             },
         )]
         .into_iter()
@@ -438,6 +454,7 @@ fn a_stored_context_window_survives_the_cli_option_merge() {
             base_url: "https://p.test/v1".to_string(),
             api_key: None,
             models: vec!["m1".to_string()],
+            ..Default::default()
         },
     );
     cfg.model_options.insert(
@@ -589,4 +606,59 @@ fn terminal_sse_frames_do_not_wait_for_http_eof() {
         assert!(server.join().unwrap(), "stream waited for HTTP EOF: {body}");
         assert_eq!(result, expected);
     }
+}
+
+#[test]
+fn provider_headers_and_options_merge_below_model_overrides() {
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("x-test".to_string(), "from-provider".to_string());
+    let mut options = std::collections::BTreeMap::new();
+    options.insert("replay_reasoning".to_string(), serde_json::json!(true));
+    options.insert("max_tokens".to_string(), serde_json::json!(123));
+    options.insert("temperature".to_string(), serde_json::json!(0.7));
+    let providers = std::collections::BTreeMap::from([(
+        "mock".to_string(),
+        crate::core::config::Provider {
+            kind: "openai-compat".to_string(),
+            base_url: "http://localhost/v1".to_string(),
+            api_key: None,
+            models: vec!["m".to_string()],
+            headers,
+            options,
+        },
+    )]);
+    let model_options = std::collections::BTreeMap::from([(
+        "mock/m".to_string(),
+        std::collections::BTreeMap::from([("max_tokens".to_string(), "999".to_string())]),
+    )]);
+    let cfg = crate::core::config::Config {
+        providers,
+        aliases: Default::default(),
+        default_model: None,
+        default_thinking: None,
+        model_options,
+    };
+    let m = super::resolve_model_tail(&cfg, "mock/m", |_| None).unwrap();
+    assert!(super::behavior_flag(&m, "replay_reasoning"));
+    assert_eq!(
+        m.options
+            .iter()
+            .find(|(k, _)| k == "max_tokens")
+            .map(|(_, v)| v.as_str()),
+        Some("999")
+    );
+    assert_eq!(
+        m.options
+            .iter()
+            .find(|(k, _)| k == "temperature")
+            .map(|(_, v)| v.as_str()),
+        Some("0.7")
+    );
+    assert_eq!(
+        super::provider_headers(&m)
+            .into_iter()
+            .find(|(k, _)| k == "x-test")
+            .map(|(_, v)| v),
+        Some("from-provider".to_string())
+    );
 }

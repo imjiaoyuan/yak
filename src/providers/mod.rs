@@ -50,18 +50,66 @@ pub fn auth_headers(kind: &str, key: &str) -> Vec<(String, String)> {
     headers
 }
 
-/// Vendor-gateway headers for a request URL — the vendor-specific half of
-/// the client identity (the generic `user-agent` rides in `http.rs`).
-/// OpenCode's Go/Zen gateway demands a stable conversation id in
-/// `x-opencode-session`: without it every chat request is a 400
-/// `MissingSessionID`, with it the gateway can pin routing and prompt cache.
-/// One id per process; `YAK_SESSION_ID` pins it across processes for a
-/// caller that keeps one conversation alive.
-pub fn gateway_headers(url: &str) -> Vec<(String, String)> {
-    if !is_opencode(url) {
-        return Vec::new();
+/// Expand placeholders in a configured/profile header value. `{{session_id}}`
+/// is the one id per process (or `YAK_SESSION_ID`), reused for every request.
+pub(crate) fn expand_header_value(value: &str) -> String {
+    if value.contains("{{session_id}}") {
+        value.replace("{{session_id}}", &session_id())
+    } else {
+        value.to_string()
     }
-    vec![("x-opencode-session".to_string(), session_id())]
+}
+
+/// Headers from matching provider profiles (data-driven). `model_id` may be
+/// empty for model-discovery requests where only host/kind rules apply.
+pub(crate) fn profile_headers(kind: &str, base_url: &str, model_id: &str) -> Vec<(String, String)> {
+    catalog::profile_options(kind, base_url, model_id)
+        .into_iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix("header:")
+                .map(|name| (name.to_string(), expand_header_value(&value)))
+        })
+        .collect()
+}
+
+/// Extra headers for one resolved model: profile headers first, then
+/// `header:<name>` entries in the model's options (provider-level `headers`
+/// and per-model/CLI overrides land there), expanded and sorted by name.
+pub fn provider_headers(m: &ResolvedModel) -> Vec<(String, String)> {
+    let mut headers = std::collections::BTreeMap::new();
+    for (name, value) in profile_headers(m.kind.as_str(), &m.base_url, &m.model_id) {
+        headers.insert(name, value);
+    }
+    for (key, value) in &m.options {
+        if let Some(name) = key.strip_prefix("header:") {
+            headers.insert(name.to_string(), expand_header_value(value));
+        }
+    }
+    headers.into_iter().collect()
+}
+
+/// Read a behavior option: last matching client option in `m.options`, else
+/// a matching profile default from the data catalog.
+fn behavior_option(m: &ResolvedModel, key: &str) -> Option<String> {
+    m.options
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .or_else(|| catalog::profile_option(&m.kind, &m.base_url, &m.model_id, key))
+}
+
+fn behavior_bool(m: &ResolvedModel, key: &str) -> Option<bool> {
+    behavior_option(m, key).map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub(crate) fn behavior_flag(m: &ResolvedModel, key: &str) -> bool {
+    behavior_bool(m, key).unwrap_or(false)
 }
 
 /// Bare host of a URL: scheme, userinfo, path, query and port stripped.
@@ -79,17 +127,10 @@ fn is_host(url: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
-/// The opencode.ai host, wherever it sits in the URL (zen, go, a path prefix).
-fn is_opencode(url: &str) -> bool {
-    is_host(url, "opencode.ai")
-}
-
-/// Only auto-send the cache key where the endpoint documents it. Explicit
-/// wire options still pass through for custom gateways and future providers.
+/// Only auto-send the cache key where the endpoint documents it (profile or
+/// model option `prompt_cache_key`); explicit wire options still pass through.
 fn supports_prompt_cache_key(m: &ResolvedModel) -> bool {
-    is_host(&m.base_url, "api.openai.com")
-        || (m.kind == "codex" && is_host(&m.base_url, "chatgpt.com"))
-        || (m.kind == "responses" && is_host(&m.base_url, "api.x.ai"))
+    behavior_flag(m, "auto_prompt_cache_key")
 }
 
 /// One session id per process, so every turn and retry of a run shares it.
@@ -137,14 +178,49 @@ fn resolve_model_tail(
     };
     let mut model = ResolvedModel::from_config(&name, provider, &model_id, key_of(provider));
     let qualified = model.qualified_id();
-    let saved = &cfg.model_options;
-    model.options = saved
+    // defaults: matching catalog data profiles, then provider-level
+    // options/headers, then per-model saved options, then caller CLI -o.
+    let mut options: Vec<(String, String)> =
+        catalog::profile_options(&model.kind, &model.base_url, &model.model_id);
+    for (key, value) in &provider.options {
+        set_option(
+            &mut options,
+            key.clone(),
+            match value {
+                Value::String(s) => s.clone(),
+                Value::Bool(b) => b.to_string(),
+                Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            },
+        );
+    }
+    for (name, value) in &provider.headers {
+        set_option(
+            &mut options,
+            format!("header:{name}"),
+            crate::core::config::expand_env(value),
+        );
+    }
+    if let Some(saved) = cfg
+        .model_options
         .get(&qualified)
-        .or_else(|| saved.get(&model_id))
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
+        .or_else(|| cfg.model_options.get(&model_id))
+    {
+        for (key, value) in saved {
+            set_option(&mut options, key.clone(), value.clone());
+        }
+    }
+    model.options = options;
     model.context_window = ResolvedModel::take_context_window(&mut model.options)?;
     Ok(model)
+}
+
+fn set_option(options: &mut Vec<(String, String)>, key: String, value: String) {
+    if let Some(existing) = options.iter_mut().find(|(k, _)| *k == key) {
+        existing.1 = value;
+    } else {
+        options.push((key, value));
+    }
 }
 
 /// The model a command run resolves to — the one shared chain for every
@@ -386,7 +462,20 @@ pub(crate) fn tool_result_images(
 /// lifted off the list at resolution and `replay_reasoning` is consumed by the
 /// openai-compat adapter. A provider never documented either key, so neither
 /// may reach its body even when the user wrote it into the options table.
-const CLIENT_ONLY_OPTIONS: &[&str] = &["context_window", "replay_reasoning", "mid_convo_effort"];
+const CLIENT_ONLY_OPTIONS: &[&str] = &[
+    "context_window",
+    "replay_reasoning",
+    "mid_convo_effort",
+    "images",
+    "auto_prompt_cache_key",
+    "force_stream",
+    "strict_null_tools",
+    "disable_mid_convo_effort",
+];
+
+fn is_client_option(key: &str) -> bool {
+    CLIENT_ONLY_OPTIONS.contains(&key) || key.starts_with("header:") || key.starts_with("schema.")
+}
 
 /// `true` when the model's options table asks for mid-conversation effort:
 /// the Responses wire keeps `reasoning.effort` fixed and carries the thinking
@@ -404,7 +493,7 @@ pub(crate) fn mid_convo_effort(m: &ResolvedModel) -> bool {
 /// through, others ride as strings. The client-side knobs above stay home.
 pub(crate) fn apply_options(body: &mut Value, options: &[(String, String)]) {
     for (k, v) in options {
-        if CLIENT_ONLY_OPTIONS.contains(&k.as_str()) {
+        if is_client_option(k) {
             continue;
         }
         let parsed: Value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.clone()));
@@ -412,49 +501,11 @@ pub(crate) fn apply_options(body: &mut Value, options: &[(String, String)]) {
     }
 }
 
-/// Official GLM endpoints; custom gateways keep their own defaults.
-pub(crate) fn is_glm_api(m: &ResolvedModel) -> bool {
-    m.model_id.to_ascii_lowercase().starts_with("glm-")
-        && (is_host(&m.base_url, "api.z.ai") || is_host(&m.base_url, "open.bigmodel.cn"))
-}
-
-pub(super) fn is_kimi_api(m: &ResolvedModel) -> bool {
-    [
-        "api.moonshot.ai",
-        "api.moonshot.cn",
-        "api.kimi.com",
-        "api.kimi.ai",
-    ]
-    .iter()
-    .any(|host| is_host(&m.base_url, host))
-}
-
 /// Whether assistant `reasoning_content` must be replayed on later turns.
-/// Thinking-mode hosts reject a history that drops it — OpenCode's gateway and
-/// DeepSeek's V4 models (`deepseek-flash`, `deepseek-v4-pro`, ...) both 400
-/// with "The `reasoning_content` in the thinking mode must be passed back to
-/// the API". The retired `deepseek-chat`/`deepseek-reasoner` ids are the
-/// exception: they reject the field when sent back. `-o replay_reasoning=...`
-/// (or the per-model options table) overrides either default.
-/// GLM and Kimi interleaved thinking also need the original reasoning with tool results.
+/// Model option/profile `replay_reasoning` decides; `-o replay_reasoning=...`
+/// overrides any default. The data catalog carries the per-host defaults.
 pub(crate) fn replay_reasoning(m: &ResolvedModel) -> bool {
-    fn default(m: &ResolvedModel) -> bool {
-        const LEGACY_DEEPSEEK: &[&str] = &["deepseek-chat", "deepseek-reasoner"];
-        is_glm_api(m)
-            || is_kimi_api(m)
-            || is_opencode(&m.base_url)
-            || (is_host(&m.base_url, "api.deepseek.com")
-                && !LEGACY_DEEPSEEK.contains(&m.model_id.as_str()))
-    }
-    match m
-        .options
-        .iter()
-        .find(|(k, _)| k == "replay_reasoning")
-        .map(|(_, v)| v.as_str())
-    {
-        Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-        None => default(m),
-    }
+    behavior_flag(m, "replay_reasoning")
 }
 
 /// The shared request dispatch: stream events through `feed`, or complete
@@ -883,58 +934,11 @@ impl ResolvedModel {
     /// accepting images, and a short curated text-only list is excluded so
     /// the provider is not given an image it will reject.
     pub fn supports_images(&self) -> bool {
-        let id = format!("{} {}", self.provider_name, self.model_id).to_lowercase();
-        const VISION: &[&str] = &[
-            "claude",
-            "gpt-4o",
-            "gpt-5",
-            "gemini",
-            "qwen-vl",
-            "qwen2.5-vl",
-            "qwen3-vl",
-            "glm-4v",
-            "glm-4.5v",
-            "glm-4.6v",
-            // glm-5.3-flash is natively multimodal on the z.ai coding
-            // endpoint (no `v` marker) per the current catalog
-            "glm-5.3-flash",
-            "pixtral",
-            "llava",
-            "vision",
-            "vlm",
-            "omni",
-            "minimax",
-            "kimi",
-            "moonshot",
-        ];
-        if VISION.iter().any(|k| id.contains(k)) {
-            return true;
+        if let Some(explicit) = behavior_bool(self, "images") {
+            return explicit;
         }
-        const TEXT_ONLY: &[&str] = &[
-            "deepseek-chat",
-            "deepseek-reasoner",
-            // V4 Pro accepts an image block and then answers as if there
-            // were none (the V4 catalog lists image understanding for Flash
-            // only), so sending pixels just pays for them twice
-            "deepseek-v4-pro",
-            "gpt-3.5",
-            "gpt-4.1-mini",
-            "gpt-4.1-nano",
-            "llama-3.1",
-            "llama-3.3",
-            "qwen2.5-",
-            "glm-4.5",
-            "glm-4.6",
-            "glm-4.7",
-            // glm-5.x on the z.ai coding endpoint is text-only (the API 400s
-            // with code 1210 on any non-text content part) — except the
-            // natively multimodal glm-5.3-flash whitelisted above
-            "glm-5",
-            "mistral-small",
-            "mistral-medium",
-            "mistral-large",
-        ];
-        !TEXT_ONLY.iter().any(|k| id.contains(k))
+        let id = format!("{} {}", self.provider_name, self.model_id);
+        catalog::heuristic_supports_image(&id)
     }
 
     /// Stream a prompt, feeding events to `on_event`. Returns when done.

@@ -31,7 +31,7 @@ pub struct Config {
     pub model_options: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Provider {
     pub kind: String,
     pub base_url: String,
@@ -39,6 +39,14 @@ pub struct Provider {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// extra HTTP headers sent with every request/model discovery for this
+    /// provider (`${ENV}` expands here, `{{session_id}}` at request time)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// provider-level default request options (string, number or boolean);
+    /// per-model `models.options` and CLI `-o` override them
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, serde_json::Value>,
 }
 
 /// Platform user directory: YAK_USER_PATH env override, else ~/.yak
@@ -653,6 +661,7 @@ mod default_model_tests {
                 base_url: String::new(),
                 api_key: None,
                 models: vec!["claude-3".to_string()],
+                ..Default::default()
             },
         );
         config.providers.insert(
@@ -662,6 +671,7 @@ mod default_model_tests {
                 base_url: String::new(),
                 api_key: None,
                 models: vec!["claude-3".to_string(), "gpt-4".to_string()],
+                ..Default::default()
             },
         );
 

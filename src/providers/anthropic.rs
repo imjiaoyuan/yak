@@ -463,7 +463,7 @@ pub fn run(
     if let Some(key) = &m.api_key {
         headers.extend(super::auth_headers(&m.kind, key));
     }
-    headers.extend(super::gateway_headers(&url));
+    headers.extend(super::provider_headers(m));
     let body = build_body(m, input, stream)?.to_string();
     super::check_request_body(&body, input)?;
     super::dispatch(

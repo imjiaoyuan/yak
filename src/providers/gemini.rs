@@ -366,7 +366,7 @@ pub fn run(
     if let Some(key) = m.api_key.as_deref().filter(|key| !key.is_empty()) {
         headers.extend(super::auth_headers("gemini", key));
     }
-    headers.extend(super::gateway_headers(&url));
+    headers.extend(super::provider_headers(m));
     let body = build_body(m, input)?.to_string();
     super::check_request_body(&body, input)?;
     let request = HttpRequest {

@@ -1,0 +1,519 @@
+{
+  "presets": [
+    {
+      "id": "anthropic",
+      "kind": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "env": "ANTHROPIC_API_KEY"
+    },
+    {
+      "id": "minimax",
+      "kind": "anthropic",
+      "base_url": "https://api.minimax.io/anthropic",
+      "env": "MINIMAX_API_KEY"
+    },
+    {
+      "id": "minimax-cn",
+      "kind": "anthropic",
+      "base_url": "https://api.minimax.cn/anthropic",
+      "env": "MINIMAX_CN_API_KEY"
+    },
+    {
+      "id": "openai",
+      "kind": "openai-compat",
+      "base_url": "https://api.openai.com/v1",
+      "env": "OPENAI_API_KEY"
+    },
+    {
+      "id": "openai-responses",
+      "kind": "responses",
+      "base_url": "https://api.openai.com/v1",
+      "env": "OPENAI_API_KEY"
+    },
+    {
+      "id": "chatgpt",
+      "kind": "codex",
+      "base_url": "https://chatgpt.com/backend-api",
+      "env": ""
+    },
+    {
+      "id": "ant-ling",
+      "kind": "openai-compat",
+      "base_url": "https://api.ant-ling.com/v1",
+      "env": "ANT_LING_API_KEY"
+    },
+    {
+      "id": "ant-ling-anthropic",
+      "kind": "anthropic",
+      "base_url": "https://api.ant-ling.com/anthropic",
+      "env": "ANT_LING_API_KEY"
+    },
+    {
+      "id": "opencode-go",
+      "kind": "openai-compat",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "env": "OPENCODE_API_KEY"
+    },
+    {
+      "id": "opencode-go-anthropic",
+      "kind": "anthropic",
+      "base_url": "https://opencode.ai/inference/go/anthropic",
+      "env": "OPENCODE_API_KEY"
+    },
+    {
+      "id": "opencode-go-responses",
+      "kind": "responses",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "env": "OPENCODE_API_KEY"
+    },
+    {
+      "id": "opencode",
+      "kind": "openai-compat",
+      "base_url": "https://opencode.ai/inference/openai/v1",
+      "env": "OPENCODE_API_KEY"
+    },
+    {
+      "id": "opencode-anthropic",
+      "kind": "anthropic",
+      "base_url": "https://opencode.ai/inference/anthropic",
+      "env": "OPENCODE_API_KEY"
+    },
+    {
+      "id": "opencode-responses",
+      "kind": "responses",
+      "base_url": "https://opencode.ai/inference/openai/v1",
+      "env": "OPENCODE_API_KEY"
+    },
+    {
+      "id": "deepseek",
+      "kind": "openai-compat",
+      "base_url": "https://api.deepseek.com",
+      "env": "DEEPSEEK_API_KEY"
+    },
+    {
+      "id": "deepseek-responses",
+      "kind": "responses",
+      "base_url": "https://api.deepseek.com",
+      "env": "DEEPSEEK_API_KEY"
+    },
+    {
+      "id": "deepseek-anthropic",
+      "kind": "anthropic",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "env": "DEEPSEEK_API_KEY"
+    },
+    {
+      "id": "google-native",
+      "kind": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "env": "GEMINI_API_KEY"
+    },
+    {
+      "id": "google",
+      "kind": "openai-compat",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "env": "GEMINI_API_KEY"
+    },
+    {
+      "id": "groq",
+      "kind": "openai-compat",
+      "base_url": "https://api.groq.com/openai/v1",
+      "env": "GROQ_API_KEY"
+    },
+    {
+      "id": "mistral",
+      "kind": "openai-compat",
+      "base_url": "https://api.mistral.ai/v1",
+      "env": "MISTRAL_API_KEY"
+    },
+    {
+      "id": "cerebras",
+      "kind": "openai-compat",
+      "base_url": "https://api.cerebras.ai/v1",
+      "env": "CEREBRAS_API_KEY"
+    },
+    {
+      "id": "nvidia",
+      "kind": "openai-compat",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "env": "NVIDIA_API_KEY"
+    },
+    {
+      "id": "huggingface",
+      "kind": "openai-compat",
+      "base_url": "https://router.huggingface.co/v1",
+      "env": "HF_TOKEN"
+    },
+    {
+      "id": "together",
+      "kind": "openai-compat",
+      "base_url": "https://api.together.ai/v1",
+      "env": "TOGETHER_API_KEY"
+    },
+    {
+      "id": "baseten",
+      "kind": "openai-compat",
+      "base_url": "https://inference.baseten.co/v1",
+      "env": "BASETEN_API_KEY"
+    },
+    {
+      "id": "fireworks",
+      "kind": "openai-compat",
+      "base_url": "https://api.fireworks.ai/inference/v1",
+      "env": "FIREWORKS_API_KEY"
+    },
+    {
+      "id": "xai",
+      "kind": "openai-compat",
+      "base_url": "https://api.x.ai/v1",
+      "env": "XAI_API_KEY"
+    },
+    {
+      "id": "xai-responses",
+      "kind": "responses",
+      "base_url": "https://api.x.ai/v1",
+      "env": "XAI_API_KEY"
+    },
+    {
+      "id": "openrouter",
+      "kind": "openai-compat",
+      "base_url": "https://openrouter.ai/api/v1",
+      "env": "OPENROUTER_API_KEY"
+    },
+    {
+      "id": "meta",
+      "kind": "openai-compat",
+      "base_url": "https://api.meta.ai/v1",
+      "env": "META_API_KEY"
+    },
+    {
+      "id": "moonshotai",
+      "kind": "openai-compat",
+      "base_url": "https://api.moonshot.ai/v1",
+      "env": "MOONSHOT_API_KEY"
+    },
+    {
+      "id": "moonshotai-cn",
+      "kind": "openai-compat",
+      "base_url": "https://api.moonshot.cn/v1",
+      "env": "MOONSHOT_API_KEY"
+    },
+    {
+      "id": "kimi-coding",
+      "kind": "openai-compat",
+      "base_url": "https://api.kimi.com/coding/v1",
+      "env": "KIMI_API_KEY"
+    },
+    {
+      "id": "kimi-coding-global",
+      "kind": "openai-compat",
+      "base_url": "https://api.kimi.ai/coding/v1",
+      "env": "KIMI_API_KEY"
+    },
+    {
+      "id": "kimi-coding-responses",
+      "kind": "responses",
+      "base_url": "https://api.kimi.com/coding/v1",
+      "env": "KIMI_API_KEY"
+    },
+    {
+      "id": "kimi-coding-anthropic",
+      "kind": "anthropic",
+      "base_url": "https://api.kimi.com/coding",
+      "env": "KIMI_API_KEY"
+    },
+    {
+      "id": "zai",
+      "kind": "openai-compat",
+      "base_url": "https://api.z.ai/api/coding/paas/v4",
+      "env": "ZAI_API_KEY"
+    },
+    {
+      "id": "zai-coding-cn",
+      "kind": "openai-compat",
+      "base_url": "https://open.bigmodel.cn/api/coding/paas/v4",
+      "env": "ZAI_CODING_CN_API_KEY"
+    },
+    {
+      "id": "qwen-token-plan",
+      "kind": "openai-compat",
+      "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "env": "QWEN_TOKEN_PLAN_API_KEY"
+    },
+    {
+      "id": "qwen-token-plan-individual",
+      "kind": "openai-compat",
+      "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "env": "QWEN_TOKEN_PLAN_API_KEY"
+    },
+    {
+      "id": "qwen-token-plan-cn",
+      "kind": "openai-compat",
+      "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "env": "QWEN_TOKEN_PLAN_CN_API_KEY"
+    },
+    {
+      "id": "xiaomi",
+      "kind": "openai-compat",
+      "base_url": "https://api.xiaomimimo.com/v1",
+      "env": "XIAOMI_API_KEY"
+    },
+    {
+      "id": "xiaomi-token-plan-cn",
+      "kind": "openai-compat",
+      "base_url": "https://token-plan-cn.xiaomimimo.com/v1",
+      "env": "XIAOMI_TOKEN_PLAN_CN_API_KEY"
+    },
+    {
+      "id": "xiaomi-token-plan-ams",
+      "kind": "openai-compat",
+      "base_url": "https://token-plan-ams.xiaomimimo.com/v1",
+      "env": "XIAOMI_TOKEN_PLAN_AMS_API_KEY"
+    },
+    {
+      "id": "xiaomi-token-plan-sgp",
+      "kind": "openai-compat",
+      "base_url": "https://token-plan-sgp.xiaomimimo.com/v1",
+      "env": "XIAOMI_TOKEN_PLAN_SGP_API_KEY"
+    },
+    {
+      "id": "vercel-ai-gateway",
+      "kind": "openai-compat",
+      "base_url": "https://ai-gateway.vercel.sh/v1",
+      "env": "AI_GATEWAY_API_KEY"
+    },
+    {
+      "id": "siliconflow",
+      "kind": "openai-compat",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "env": "SILICONFLOW_API_KEY"
+    },
+    {
+      "id": "siliconflow-com",
+      "kind": "openai-compat",
+      "base_url": "https://api.siliconflow.com/v1",
+      "env": "SILICONFLOW_API_KEY"
+    },
+    {
+      "id": "zhipu",
+      "kind": "openai-compat",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "env": "ZHIPU_API_KEY"
+    },
+    {
+      "id": "ollama",
+      "kind": "openai-compat",
+      "base_url": "http://localhost:11434/v1",
+      "env": ""
+    },
+    {
+      "id": "lm-studio",
+      "kind": "openai-compat",
+      "base_url": "http://localhost:1234/v1",
+      "env": ""
+    },
+    {
+      "id": "llama.cpp",
+      "kind": "openai-compat",
+      "base_url": "http://localhost:8080/v1",
+      "env": ""
+    },
+    {
+      "id": "vllm",
+      "kind": "openai-compat",
+      "base_url": "http://localhost:8000/v1",
+      "env": ""
+    }
+  ],
+  "base_url_rewrites": [
+    {
+      "kinds": [
+        "openai-compat",
+        "responses"
+      ],
+      "from": "https://opencode.ai/zen/go/v1",
+      "to": "https://opencode.ai/inference/go/openai/v1"
+    },
+    {
+      "kinds": [
+        "anthropic"
+      ],
+      "from": "https://opencode.ai/zen/go",
+      "to": "https://opencode.ai/inference/go/anthropic"
+    },
+    {
+      "kinds": [
+        "openai-compat",
+        "responses"
+      ],
+      "from": "https://opencode.ai/zen/v1",
+      "to": "https://opencode.ai/inference/openai/v1"
+    },
+    {
+      "kinds": [
+        "anthropic"
+      ],
+      "from": "https://opencode.ai/zen",
+      "to": "https://opencode.ai/inference/anthropic"
+    },
+    {
+      "kinds": [
+        "anthropic"
+      ],
+      "from": "https://api.minimaxi.com/anthropic",
+      "to": "https://api.minimax.cn/anthropic"
+    }
+  ],
+  "models_url_overrides": [
+    {
+      "base_urls": [
+        "https://opencode.ai/inference/go/openai/v1",
+        "https://opencode.ai/inference/go/anthropic"
+      ],
+      "url": "https://opencode.ai/inference/go/v1/models"
+    },
+    {
+      "base_urls": [
+        "https://opencode.ai/inference/openai/v1",
+        "https://opencode.ai/inference/anthropic"
+      ],
+      "url": "https://opencode.ai/inference/v1/models"
+    }
+  ],
+  "profiles": [
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "model_prefix": "glm-",
+      "options": {
+        "replay_reasoning": "true"
+      }
+    },
+    {
+      "hosts": [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai"
+      ],
+      "options": {
+        "replay_reasoning": "true",
+        "schema.enum_types": "true"
+      }
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "replay_reasoning": "true"
+      },
+      "headers": {
+        "x-opencode-session": "{{session_id}}"
+      }
+    },
+    {
+      "hosts": [
+        "api.deepseek.com"
+      ],
+      "exclude_models": [
+        "deepseek-chat",
+        "deepseek-reasoner"
+      ],
+      "options": {
+        "replay_reasoning": "true"
+      }
+    },
+    {
+      "hosts": [
+        "api.deepseek.com"
+      ],
+      "options": {
+        "schema.json_null_escape": "true"
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "auto_prompt_cache_key": "true"
+      }
+    },
+    {
+      "hosts": [
+        "chatgpt.com"
+      ],
+      "kinds": [
+        "codex"
+      ],
+      "options": {
+        "auto_prompt_cache_key": "true"
+      }
+    },
+    {
+      "hosts": [
+        "api.x.ai"
+      ],
+      "kinds": [
+        "responses"
+      ],
+      "options": {
+        "auto_prompt_cache_key": "true"
+      }
+    },
+    {
+      "kinds": [
+        "codex"
+      ],
+      "options": {
+        "force_stream": "true",
+        "strict_null_tools": "true",
+        "disable_mid_convo_effort": "true"
+      }
+    }
+  ],
+  "image_heuristics": {
+    "vision": [
+      "claude",
+      "gpt-4o",
+      "gpt-5",
+      "gemini",
+      "qwen-vl",
+      "qwen2.5-vl",
+      "qwen3-vl",
+      "glm-4v",
+      "glm-4.5v",
+      "glm-4.6v",
+      "glm-5.3-flash",
+      "pixtral",
+      "llava",
+      "vision",
+      "vlm",
+      "omni",
+      "minimax",
+      "kimi",
+      "moonshot"
+    ],
+    "text_only": [
+      "deepseek-chat",
+      "deepseek-reasoner",
+      "deepseek-v4-pro",
+      "gpt-3.5",
+      "gpt-4.1-mini",
+      "gpt-4.1-nano",
+      "llama-3.1",
+      "llama-3.3",
+      "qwen2.5-",
+      "glm-4.5",
+      "glm-4.6",
+      "glm-4.7",
+      "glm-5",
+      "mistral-small",
+      "mistral-medium",
+      "mistral-large"
+    ]
+  }
+}
