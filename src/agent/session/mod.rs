@@ -584,13 +584,16 @@ impl Session {
                     // summarizer's output is folded silently
                     view.borrow_mut().relabel("compacting context");
                 }
-                AgentUpdate::Compacted { .. } => {
-                    // settle the streaming partial line; auto-compaction is
-                    // silent on the terminal
-                    view.borrow_mut().pause();
-                    // the next model round is awaited right after: spin, or
-                    // the post-fold prefill reads as a hang
-                    view.borrow_mut().resume_wait();
+                AgentUpdate::Compacted { removed, usage } => {
+                    view.borrow_mut().add_usage(usage);
+                    if removed > 0 {
+                        // settle the streaming partial line; auto-compaction is
+                        // silent on the terminal
+                        view.borrow_mut().pause();
+                        // the next model round is awaited right after: spin, or
+                        // the post-fold prefill reads as a hang
+                        view.borrow_mut().resume_wait();
+                    }
                 }
                 AgentUpdate::CompactStalled { reason } => {
                     // compaction is due and cannot run: the session keeps
@@ -740,22 +743,28 @@ impl Session {
             cwd: &self.cwd,
             system: self.system.as_deref(),
         };
-        let mut on_update = |u: AgentUpdate| match u {
-            AgentUpdate::Compacting => {
-                view.borrow_mut().relabel("compacting context");
+        let summary_usage = std::cell::Cell::new(None);
+        let mut on_update = |u: AgentUpdate| {
+            if let AgentUpdate::Compacted { usage, .. } = &u {
+                summary_usage.set(*usage);
             }
-            AgentUpdate::Compacted { .. } => {
-                view.borrow_mut().pause();
+            match u {
+                AgentUpdate::Compacting => {
+                    view.borrow_mut().relabel("compacting context");
+                }
+                AgentUpdate::Compacted { .. } => {
+                    view.borrow_mut().pause();
+                }
+                AgentUpdate::CompactStalled { reason } => {
+                    view.borrow_mut().pause();
+                    let p = crate::theme::err();
+                    eprintln!(
+                        "{}! compaction stalled: {reason} — the context stays over the window{}",
+                        p.red, p.reset
+                    );
+                }
+                _ => {}
             }
-            AgentUpdate::CompactStalled { reason } => {
-                view.borrow_mut().pause();
-                let p = crate::theme::err();
-                eprintln!(
-                    "{}! compaction stalled: {reason} — the context stays over the window{}",
-                    p.red, p.reset
-                );
-            }
-            _ => {}
         };
         self.context_marker = None;
         let result = crate::agent::compact_manual(
@@ -768,6 +777,11 @@ impl Session {
         );
         view.borrow_mut().abort();
         crate::core::http::clear_interrupt();
+        let manual_usage = summary_usage.get();
+        if let Some(usage) = manual_usage {
+            self.usage.add(usage);
+            self.last_usage = Some(usage);
+        }
         let result = result.map(|removed| {
             // the folded conversation is one round: the summary message plus
             // the kept tail, exactly the slice a resume rebuilds from
@@ -779,7 +793,7 @@ impl Session {
                 &identity,
                 None,
                 &self.seed,
-                None,
+                manual_usage,
                 "",
                 started,
             );
@@ -1007,6 +1021,12 @@ impl Session {
             match &update {
                 AgentUpdate::ReasoningDelta(text) => round_reasoning.borrow_mut().push_str(text),
                 AgentUpdate::TurnEnd { usage: Some(usage) } => {
+                    total.add(*usage);
+                    last_usage = Some(*usage);
+                }
+                AgentUpdate::Compacted {
+                    usage: Some(usage), ..
+                } => {
                     total.add(*usage);
                     last_usage = Some(*usage);
                 }

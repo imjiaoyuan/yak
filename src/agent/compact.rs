@@ -271,12 +271,12 @@ fn strip_attachments(mut message: Msg) -> Msg {
 /// A summary computed on a worker thread before the trigger is crossed. The
 /// live loop keeps working while the summarizer streams; when compaction is
 /// due and the history prefix still matches, the prepared summary is applied
-/// instead of blocking the next round. If the run ends or the prefix changed
-/// the result is simply dropped.
+/// instead of blocking the next round. A finished result that was never
+/// applied still carries its provider usage to the run for accounting.
 pub struct BackgroundSummary {
     cut: usize,
     fingerprint: [u8; 32],
-    receiver: std::sync::mpsc::Receiver<Result<String, String>>,
+    receiver: std::sync::mpsc::Receiver<Result<(String, Option<Usage>), String>>,
 }
 
 impl BackgroundSummary {
@@ -313,7 +313,7 @@ impl BackgroundSummary {
     }
 
     /// Non-blocking result poll; `None` means the worker is still running.
-    pub fn try_take(&mut self) -> Option<Result<String, String>> {
+    pub fn try_take(&mut self) -> Option<Result<(String, Option<Usage>), String>> {
         match self.receiver.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -505,7 +505,7 @@ pub fn summarize(
     model: &crate::providers::ResolvedModel,
     prefix: &[Msg],
     focus: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, Option<Usage>), String> {
     let (template, conversation) = match prefix.first() {
         Some(Msg::Summary { text }) => (
             UPDATE_TEMPLATE,
@@ -544,12 +544,14 @@ pub fn summarize(
         cache_ttl: None,
     };
     let mut text = String::new();
-    model.stream(&input, true, &mut |event| {
-        if let Event::Delta(t) = event {
-            text.push_str(&t);
-        }
+    let mut usage = None;
+    model.stream(&input, true, &mut |event| match event {
+        Event::Delta(t) => text.push_str(&t),
+        Event::Usage(u) => usage = Some(u),
+        Event::Done { usage: u, .. } if u.is_some() => usage = u,
+        _ => {}
     })?;
-    Ok(text.trim().to_string())
+    Ok((text.trim().to_string(), usage))
 }
 
 /// How many of the most recent attachment-bearing messages keep their

@@ -2795,3 +2795,464 @@ fn the_token_budget_stops_the_run_before_the_next_round() {
         "the prompt plus both completed rounds stay saved"
     );
 }
+
+/// The background pre-summary's own model call is accounted too: its usage
+/// rides the applied fold once, not again at run end.
+#[test]
+fn applied_background_compaction_records_summary_usage_once() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let summaries = std::sync::Arc::new(AtomicUsize::new(0));
+    let mains = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop2 = stop.clone();
+    let summaries2 = summaries.clone();
+    let mains2 = mains.clone();
+    let server = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            let (mut c, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let summaries = summaries2.clone();
+            let mains = mains2.clone();
+            std::thread::spawn(move || {
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + 4 + len {
+                            break String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + len])
+                                .into_owned();
+                        }
+                    }
+                };
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let messages = parsed["messages"].as_array().cloned().unwrap_or_default();
+                let is_summary = messages
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .is_some_and(|c| c.contains("context summarization assistant"));
+                let payload = if is_summary {
+                    summaries.fetch_add(1, Ordering::SeqCst);
+                    let chunk = json!({"choices":[{"index":0,"delta":{"content":"SUMMARY"}}]});
+                    let end = json!({
+                        "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":100,"completion_tokens":30}
+                    });
+                    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                } else {
+                    let round = mains.fetch_add(1, Ordering::SeqCst);
+                    if round == 0 {
+                        let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                            "index":0,"id":"c1","function":{"name":"noop","arguments":"{}"}
+                        }]}}]});
+                        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                        format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                    } else {
+                        let chunk = json!({"choices":[{"index":0,"delta":{"content":"ok"}}]});
+                        let end = json!({
+                            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":12,"completion_tokens":3}
+                        });
+                        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                    }
+                };
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                    .as_bytes(),
+                );
+            });
+        }
+    });
+    let mut model = mock_model(port);
+    model.context_window = Some(10_000);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    });
+    let mut updates: Vec<AgentUpdate> = Vec::new();
+    let mut on_update = |update: AgentUpdate| updates.push(update);
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_800))],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut on_update,
+            on_round_start: &mut || {},
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .expect("background summary should feed the compaction");
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert_eq!(outcome.final_text, "ok");
+    assert_eq!(summaries.load(Ordering::SeqCst), 1);
+    assert_eq!(mains.load(Ordering::SeqCst), 2);
+    let summary_usage: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted { usage, .. } if usage.is_some() => *usage,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary_usage,
+        vec![Usage {
+            input: 100,
+            output: 30,
+            cached: 0,
+            cached_write: 0,
+        }],
+        "the applied background summary's usage is recorded exactly once"
+    );
+}
+
+/// A precomputed summary that arrives empty was still billed; when the
+/// synchronous fallback then fails, that usage must reach the run anyway
+/// instead of vanishing with the error.
+#[test]
+fn unusable_background_summary_usage_survives_a_failing_fallback() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let summaries = std::sync::Arc::new(AtomicUsize::new(0));
+    let mains = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop2 = stop.clone();
+    let summaries2 = summaries.clone();
+    let mains2 = mains.clone();
+    let server = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            let (mut c, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let summaries = summaries2.clone();
+            let mains = mains2.clone();
+            std::thread::spawn(move || {
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + 4 + len {
+                            break String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + len])
+                                .into_owned();
+                        }
+                    }
+                };
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let messages = parsed["messages"].as_array().cloned().unwrap_or_default();
+                let is_summary = messages
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .is_some_and(|c| c.contains("context summarization assistant"));
+                let response = if is_summary {
+                    // the background call bills and returns nothing usable;
+                    // the synchronous fallback is refused outright (400 is
+                    // fatal, so no retry delay stretches the test)
+                    if summaries.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let end = json!({
+                            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":100,"completion_tokens":30}
+                        });
+                        let payload = format!("data: {end}\n\ndata: [DONE]\n\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                            payload.len()
+                        )
+                    } else {
+                        let payload = r#"{"error":{"message":"summarizer refused"}}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        )
+                    }
+                } else {
+                    let round = mains.fetch_add(1, Ordering::SeqCst);
+                    let payload = if round == 0 {
+                        let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                            "index":0,"id":"c1","function":{"name":"noop","arguments":"{}"}
+                        }]}}]});
+                        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                        format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                    } else {
+                        let chunk = json!({"choices":[{"index":0,"delta":{"content":"ok"}}]});
+                        let end = json!({
+                            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":12,"completion_tokens":3}
+                        });
+                        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                let _ = c.write_all(response.as_bytes());
+            });
+        }
+    });
+    let mut model = mock_model(port);
+    model.context_window = Some(10_000);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    });
+    let mut updates: Vec<AgentUpdate> = Vec::new();
+    let mut on_update = |update: AgentUpdate| updates.push(update);
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_800))],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut on_update,
+            on_round_start: &mut || {},
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .expect("a stalled compaction does not fail the run");
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert_eq!(outcome.final_text, "ok");
+    assert_eq!(summaries.load(Ordering::SeqCst), 2);
+    assert!(
+        updates.iter().any(|update| matches!(
+            update,
+            AgentUpdate::CompactStalled { reason } if reason.contains("summarizer refused")
+        )),
+        "the refused fallback is reported through a stalled-compaction update"
+    );
+    let summary_usage: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted { usage, .. } if usage.is_some() => *usage,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary_usage,
+        vec![Usage {
+            input: 100,
+            output: 30,
+            cached: 0,
+            cached_write: 0,
+        }],
+        "the spent background summary is recorded exactly once despite the failure"
+    );
+}
+
+/// A background summarizer that finished but was never applied still spent
+/// provider tokens: its usage is drained and recorded when the run ends.
+#[test]
+fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let summary_done = std::sync::Arc::new(AtomicBool::new(false));
+    let summaries = std::sync::Arc::new(AtomicUsize::new(0));
+    let mains = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop2 = stop.clone();
+    let done2 = summary_done.clone();
+    let summaries2 = summaries.clone();
+    let mains2 = mains.clone();
+    let server = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            let (mut c, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let summaries = summaries2.clone();
+            let mains = mains2.clone();
+            let done = done2.clone();
+            std::thread::spawn(move || {
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + 4 + len {
+                            break String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + len])
+                                .into_owned();
+                        }
+                    }
+                };
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let messages = parsed["messages"].as_array().cloned().unwrap_or_default();
+                let is_summary = messages
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .is_some_and(|c| c.contains("context summarization assistant"));
+                let payload = if is_summary {
+                    summaries.fetch_add(1, Ordering::SeqCst);
+                    let chunk = json!({"choices":[{"index":0,"delta":{"content":"SUMMARY"}}]});
+                    let end = json!({
+                        "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":77,"completion_tokens":11}
+                    });
+                    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                } else {
+                    mains.fetch_add(1, Ordering::SeqCst);
+                    // let the background worker receive its summary result
+                    // before this final round finishes the run
+                    while !done.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let chunk = json!({"choices":[{"index":0,"delta":{"content":"ok"}}]});
+                    let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                };
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                    .as_bytes(),
+                );
+                if is_summary {
+                    done.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let mut model = mock_model(port);
+    model.context_window = Some(10_000);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    });
+    let mut updates: Vec<AgentUpdate> = Vec::new();
+    let mut on_update = |update: AgentUpdate| updates.push(update);
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(29_800))],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut on_update,
+            on_round_start: &mut || {},
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .expect("the run completes without crossing the trigger");
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert_eq!(outcome.final_text, "ok");
+    assert_eq!(summaries.load(Ordering::SeqCst), 1);
+    assert_eq!(mains.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(outcome.history.first(), Some(Msg::User { .. })),
+        "the background summary was never applied"
+    );
+    let compactions: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted { removed, usage } => Some((*removed, *usage)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        compactions,
+        vec![(
+            0,
+            Some(Usage {
+                input: 77,
+                output: 11,
+                cached: 0,
+                cached_write: 0,
+            })
+        )],
+        "the unapplied background summary's usage is recorded once at run end"
+    );
+}
