@@ -180,6 +180,8 @@ pub struct ThreadSummary {
     pub preview: String,
     /// working directory of the thread's last turn, when recorded
     pub cwd: Option<String>,
+    /// model of the thread's last turn, when recorded
+    pub model: Option<String>,
     /// the hand-set display name, when one was recorded (`agent::names`)
     pub name: Option<String>,
 }
@@ -226,6 +228,8 @@ struct TailTurn {
     #[serde(default)]
     response: String,
     #[serde(default)]
+    model: String,
+    #[serde(default)]
     cwd: Option<String>,
 }
 
@@ -266,6 +270,21 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// Exclusive writer ownership for one thread id, held in `threads/<id>.lock`
+/// (an empty 0600 sidecar ignored by thread listing). Dropping releases it;
+/// the OS releases it on process exit, so a crashed writer cannot leave a
+/// stale lock behind. Advisory: cooperation comes from every yak writer
+/// going through [`Store::lock_thread`].
+pub struct ThreadLock {
+    _file: fs::File,
+}
+
+impl Drop for ThreadLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 /// The session-name table that lives beside the threads: one JSON object
 /// mapping thread ids to display names (see `agent::names`).
 pub fn names_path() -> std::path::PathBuf {
@@ -284,6 +303,32 @@ impl Store {
         Ok(Store {
             dir: path.to_path_buf(),
         })
+    }
+
+    /// Claim exclusive writer ownership of `id`. Returns a loud error when
+    /// another live yak process already holds the thread, so two processes
+    /// never append rounds to the same conversation concurrently.
+    pub fn lock_thread(&self, id: &str) -> Result<ThreadLock, String> {
+        if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+            return Err(format!("invalid thread id for locking: {id:?}"));
+        }
+        let path = self.dir.join(format!("{id}.lock"));
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&path)
+            .map_err(|e| format!("cannot open thread lock {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(ThreadLock { _file: file }),
+            Err(e) => Err(format!(
+                "thread {id} is already in use by another yak process ({e})"
+            )),
+        }
     }
 
     fn thread_path(&self, id: &str) -> PathBuf {
@@ -559,6 +604,7 @@ impl Store {
             last: last.ts,
             preview: preview.unwrap_or_default(),
             cwd: last.cwd,
+            model: (!last.model.is_empty()).then_some(last.model),
             name: crate::agent::names::thread_name(Some(id)),
         })
     }
@@ -893,6 +939,24 @@ mod tests {
             Some(id.as_str())
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thread_lock_is_exclusive_and_releases_on_drop() {
+        let dir = crate::core::testutil::scratch_path("thread-lock");
+        let store = Store::open_path(&dir).unwrap();
+        let held = store.lock_thread("th1").unwrap();
+        let err = store
+            .lock_thread("th1")
+            .err()
+            .expect("second lock must fail");
+        assert!(err.contains("already in use"), "{err}");
+        // a different thread id has its own lock and stays available
+        let other = store.lock_thread("th2").unwrap();
+        drop(other);
+        drop(held);
+        assert!(store.lock_thread("th1").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

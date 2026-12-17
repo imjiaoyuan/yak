@@ -24,6 +24,7 @@ pub enum AgentUpdate {
     Delta(String),
     ReasoningDelta(String),
     ToolStart {
+        call_id: String,
         name: String,
         preview: String,
         /// optional change preview (edit/write diffs) printed under the
@@ -42,6 +43,7 @@ pub enum AgentUpdate {
     /// a plain "running" status while it arrives
     ToolReceiving,
     ToolEnd {
+        call_id: String,
         summary: String,
         is_error: bool,
         /// measured wall-clock duration of the execution (the `durationMs`):
@@ -94,6 +96,10 @@ pub enum ApprovalResponse {
 
 /// An approval prompt for one gated tool call.
 pub struct ApprovalRequest<'a> {
+    /// the model's id for the tool call awaiting approval
+    pub call_id: &'a str,
+    /// read, write or exec (the tier the call was gated at)
+    pub tier: &'a str,
     pub tool: &'a str,
     pub preview: &'a str,
     /// optional change preview (edit/write diffs) shown under the action line
@@ -190,6 +196,12 @@ pub struct RunRequest<'a> {
 /// questions.
 pub struct RunCallbacks<'a> {
     pub on_update: &'a mut dyn FnMut(AgentUpdate),
+    /// the start of one model round, before its first event: the session
+    /// preallocates the turn id this round will persist under, so live
+    /// events and the stored transcript share the same stable identifier.
+    /// Called once per loop iteration; a round that persists more than once
+    /// receives a fresh id on its next iteration.
+    pub on_round_start: &'a mut dyn FnMut(),
     /// a round boundary: the history slice this round added and the round's
     /// usage. The session persists here (at each round boundary, not at task
     /// end, so a crash loses only the round in flight). The borrow avoids
@@ -230,6 +242,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     } = req;
     let RunCallbacks {
         on_update,
+        on_round_start,
         on_round_end,
         on_approval,
         steer,
@@ -343,6 +356,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 usage: None,
             });
         }
+        // one persisted turn per loop iteration: allocate its id before any
+        // round event can stream, so live and stored identities agree
+        on_round_start();
         opts.hooks.fire("turn_start", &json!({"turn": turn}));
         if let Some(Msg::User { text, attachments }) = pending.as_ref() {
             let mut input_payload = json!({
@@ -1494,7 +1510,7 @@ fn gate_call<'a>(
     // route. The target resolves *after* the outer rewrite; its own gate
     // rewrite may only change the target arguments, never the identity.
     let delegated = tool.delegated_call(&call.arguments).map_err(denial)?;
-    let mut target_ask: Option<(String, Option<String>, String, String)> = None;
+    let mut target_ask: Option<(String, Option<String>, String, String, approval::Tier)> = None;
     if let Some(delegated) = delegated {
         let mut arguments = delegated.arguments.clone();
         if let Err(e) = tools::validate(&delegated.parameters, &mut arguments) {
@@ -1532,9 +1548,10 @@ fn gate_call<'a>(
             }
         }
         let preview = tools::args_preview(&delegated.name, &arguments);
+        let target_tier = delegated.tier;
         (delegated.apply)(&mut call.arguments, arguments);
         if let Some((reason, pattern)) = ask {
-            target_ask = Some((reason, pattern, delegated.name, preview));
+            target_ask = Some((reason, pattern, delegated.name, preview, target_tier));
         }
     }
     let preview = tool.preview(&call.arguments);
@@ -1542,10 +1559,17 @@ fn gate_call<'a>(
     // One prompt, merged: a target ask wins because it names the tool the
     // user is really allowing; otherwise the outer ask surfaces as usual.
     let ask = target_ask.or_else(|| {
-        outer_ask
-            .map(|(reason, pattern)| (reason, pattern, tool.name().to_string(), preview.clone()))
+        outer_ask.map(|(reason, pattern)| {
+            (
+                reason,
+                pattern,
+                tool.name().to_string(),
+                preview.clone(),
+                tool.tier(),
+            )
+        })
     });
-    if let Some((reason, pattern, ask_tool, ask_preview)) = ask {
+    if let Some((reason, pattern, ask_tool, ask_preview, ask_tier)) = ask {
         let ask_diff = if ask_tool == tool.name() {
             diff.as_deref()
         } else {
@@ -1566,6 +1590,8 @@ fn gate_call<'a>(
             hooks.fire("approval", &payload);
         }
         let answer = on_approval(ApprovalRequest {
+            call_id: &call.id,
+            tier: tier_name(ask_tier),
             tool: &ask_tool,
             preview: &ask_preview,
             diff: ask_diff,
@@ -1648,6 +1674,7 @@ fn prepare_call<'a>(
     }
     let cleared = gate_call(call, tools, cwd, on_approval, hooks)?;
     on_update(AgentUpdate::ToolStart {
+        call_id: call.id.clone(),
         name: call.name.clone(),
         preview: cleared.preview.clone(),
         diff: cleared.diff.clone(),
@@ -1673,6 +1700,7 @@ fn finish_call(
     // never the tool's result
     let out = rewrite_tool_result(out, hooks, call);
     on_update(AgentUpdate::ToolEnd {
+        call_id: call.id.clone(),
         summary: summarize(&out.content),
         is_error: out.is_error(),
         duration,

@@ -376,6 +376,7 @@ fn deny_callbacks_with<'a>(
 ) -> RunCallbacks<'a> {
     RunCallbacks {
         on_update: update,
+        on_round_start: Box::leak(Box::new(|| {})),
         on_round_end: Box::leak(Box::new(|_, _| {})),
         on_approval: deny,
         steer: Box::leak(Box::new(|| None)),
@@ -456,6 +457,7 @@ fn always_tool_call_server(
 fn deny_callbacks() -> RunCallbacks<'static> {
     RunCallbacks {
         on_update: Box::leak(Box::new(|_| {})),
+        on_round_start: Box::leak(Box::new(|| {})),
         on_round_end: Box::leak(Box::new(|_, _| {})),
         on_approval: Box::leak(Box::new(|_| ApprovalResponse::Deny)),
         steer: Box::leak(Box::new(|| None)),
@@ -650,6 +652,7 @@ fn a_reasoning_only_cut_stops_resending_at_two_and_keeps_the_last_thinking() {
         },
         RunCallbacks {
             on_update: &mut update,
+            on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
             steer: &mut || None,
@@ -1018,6 +1021,7 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
         },
         RunCallbacks {
             on_update: &mut on_update,
+            on_round_start: &mut || {},
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut || None,
@@ -1506,6 +1510,7 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
         },
         RunCallbacks {
             on_update: &mut |_| {},
+            on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Allow,
             steer: &mut || None,
@@ -1731,6 +1736,7 @@ fn an_unknown_provider_fails_without_stream_recovery() {
         },
         RunCallbacks {
             on_update: &mut update,
+            on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut deny,
             steer: &mut || None,
@@ -1865,6 +1871,7 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
         },
         RunCallbacks {
             on_update: &mut update,
+            on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut deny,
             steer: &mut steer,
@@ -2012,6 +2019,7 @@ fn before_request_context_rides_the_first_request_and_persisted_history() {
         },
         RunCallbacks {
             on_update: &mut |_| {},
+            on_round_start: &mut || {},
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut || None,
@@ -2078,6 +2086,7 @@ fn before_request_context_rides_a_tool_continuation_as_a_new_user_turn() {
         },
         RunCallbacks {
             on_update: &mut |_| {},
+            on_round_start: &mut || {},
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut || None,

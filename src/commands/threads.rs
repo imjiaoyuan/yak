@@ -102,6 +102,7 @@ fn summary_json(t: &ThreadSummary) -> serde_json::Value {
         "last": t.last,
         "preview": t.preview,
         "cwd": t.cwd,
+        "model": t.model,
     });
     if let Some(name) = &t.name {
         v["name"] = serde_json::json!(name);
