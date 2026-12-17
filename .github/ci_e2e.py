@@ -191,13 +191,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             call_args = {
                 "zread": {"path": seen.get("zread_path"), "offset": 0, "limit": 2},
                 "peek": {"path": seen.get("peek_path")},
+                "kernel_run": {"code": "6 * 7"},
+                "sql": {"query": "SELECT 2 + 2 AS four"},
             }[name]
             messages = body.get("messages", [])
             if any(m.get("role") == "tool" for m in messages):
                 seen[name + "_result"] = messages
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"content": {
-                        "zread": "paged", "peek": "peeked"}[name]}}]},
+                        "zread": "paged", "peek": "peeked", "kernel_run": "computed", "sql": "queried"}[name]}}]},
                     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                 ]
             else:
@@ -1361,6 +1363,31 @@ def main():
         f"peek result missing: {json.dumps(seen.get('peek_result'))[-300:]!r}"
     assert "peeked" in k.stdout + k.stderr, f"final answer missing: {(k.stdout + k.stderr)[-300:]!r}"
 
+    # the resident kernel and the duckdb query tool ride the same lane: the
+    # kernel is a resident, so the host spawns it once and delegates the call
+    shutil.copy(os.path.join(ex, "kernel.py"), os.path.join(user, "extensions", "kernel.py"))
+    shutil.copy(os.path.join(ex, "sql.py"), os.path.join(user, "extensions", "sql.py"))
+    seen["data_tool"] = "kernel_run"
+    kn = run([binary, "--no-session", "-m", "mock-wc/m-wc",
+              "compute in the kernel"], env, cwd=work, stdin=subprocess.DEVNULL)
+    assert kn.returncode == 0, f"kernel agent rc={kn.returncode} err={kn.stderr[-800:]}"
+    assert "kernel_run" in (seen.get("tools") or []), f"kernel_run not mounted: {seen.get('tools')}"
+    tool_msgs = [m for m in seen.get("kernel_run_result") or [] if m.get("role") == "tool"]
+    assert tool_msgs and "42" in tool_msgs[0].get("content", ""), \
+        f"kernel result missing: {json.dumps(seen.get('kernel_run_result'))[-300:]!r}"
+    assert "computed" in kn.stdout + kn.stderr, f"final answer missing: {(kn.stdout + kn.stderr)[-300:]!r}"
+    if shutil.which("duckdb") or subprocess.run(
+            ["python3", "-c", "import duckdb"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode == 0:  # the script tool runs under the python3 of its shebang
+        seen["data_tool"] = "sql"
+        q = run([binary, "--no-session", "-m", "mock-wc/m-wc",
+                 "query the file"], env, cwd=work, stdin=subprocess.DEVNULL)
+        assert q.returncode == 0, f"sql agent rc={q.returncode} err={q.stderr[-800:]}"
+        assert "sql" in (seen.get("tools") or []), f"sql not mounted: {seen.get('tools')}"
+        tool_msgs = [m for m in seen.get("sql_result") or [] if m.get("role") == "tool"]
+        assert tool_msgs and "\n4\n" in "\n" + tool_msgs[0].get("content", "") + "\n", \
+            f"sql result missing: {json.dumps(seen.get('sql_result'))[-300:]!r}"
+        assert "queried" in q.stdout + q.stderr, f"final answer missing: {(q.stdout + q.stderr)[-300:]!r}"
     seen["data_lane"] = False
 
     # the reference-template lane: the node template in extensions speaks the
