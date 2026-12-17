@@ -69,8 +69,9 @@ pub enum AgentUpdate {
     CompactStalled {
         reason: String,
     },
-    /// a dropped stream was recovered: the partial answer is kept as a real
-    /// assistant message and the model continues from it (bounded per run)
+    /// a dropped stream is resent unchanged: nothing the user acts on was
+    /// received. `chars` counts thinking that was received and discarded —
+    /// 0 when the cut came before any byte of the answer (bounded per run)
     StreamRecovered {
         chars: usize,
         error: String,
@@ -284,6 +285,11 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // separately from transport retries so an empty stream cannot loop.
     let mut recoveries = 0;
     const MAX_STREAM_RECOVERIES: usize = 5;
+    // Thinking alone (no answer text, no tool call) is resent too, but
+    // tighter: the reasoning phase is the expensive part to redo, and a
+    // gateway that always cuts it would otherwise run to the same cap.
+    let mut reasoning_recoveries = 0;
+    const MAX_REASONING_RECOVERIES: usize = 2;
 
     opts.hooks.fire(
         "agent_start",
@@ -526,38 +532,59 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             let recoverable_stream = crate::providers::is_truncation(&e)
                 || e.starts_with("stream: ")
                 || e.starts_with("stream idle ");
-            // Output already received belongs to this failed round. Save it
-            // and surface the error; do not invent another user request.
-            if round.has_output() {
+            // Thinking alone is not output the user acts on: with no answer
+            // text and no tool call, a replay duplicates nothing on screen.
+            // This is the shape of a gateway cutting a thinking model's long
+            // reasoning stream; the empty-stream case is a cut before the
+            // first byte of its answer.
+            let reasoning_only = round.reasoning_only();
+            let within_budget = if reasoning_only {
+                reasoning_recoveries < MAX_REASONING_RECOVERIES
+            } else {
+                recoveries < MAX_STREAM_RECOVERIES
+            };
+            if !recoverable_stream || (round.has_output() && !reasoning_only) || !within_budget {
+                // Output already received belongs to this failed round. Save
+                // it and surface the error; do not invent another user
+                // request.
                 if has_pending {
                     history.push(pending.take().expect("checked above"));
                 }
-                final_text = round.text.clone();
-                round.keep_partial(&mut history, opts.reasoning.clone());
-            } else if recoveries < MAX_STREAM_RECOVERIES && recoverable_stream {
-                // nothing was handed out — not one delta of text, reasoning
-                // or a tool call — so replaying the request cannot duplicate
-                // anything on screen. This is the shape of a gateway cutting
-                // a long-lived SSE connection before the first byte of its
-                // answer.
-                recoveries += 1;
-                if let Some(message) = pending.take() {
-                    history.push(message);
+                let kept = round.has_output();
+                if kept {
+                    final_text = round.text.clone();
+                    round.keep_partial(&mut history, opts.reasoning.clone());
                 }
-                on_round_end(&history[round_start..], round.usage);
-                on_update(AgentUpdate::StreamRecovered { chars: 0, error: e });
-                continue;
+                let message = if kept && recoverable_stream {
+                    format!("{e} — partial output kept; send `continue` to resume")
+                } else {
+                    e
+                };
+                return Err(AgentFailure {
+                    message,
+                    history,
+                    final_text: final_text.clone(),
+                    round_start,
+                    usage: round.usage,
+                });
             }
+            if reasoning_only {
+                reasoning_recoveries += 1;
+            } else {
+                recoveries += 1;
+            }
+            // the thinking received so far is discarded, not replayed: the
+            // request goes out again exactly as it stood
+            let dropped = round.reasoning.as_ref().map_or(0, |r| r.chars().count());
             if let Some(message) = pending.take() {
                 history.push(message);
             }
-            return Err(AgentFailure {
-                message: e,
-                history,
-                final_text: final_text.clone(),
-                round_start,
-                usage: round.usage,
+            on_round_end(&history[round_start..], round.usage);
+            on_update(AgentUpdate::StreamRecovered {
+                chars: dropped,
+                error: e,
             });
+            continue;
         }
 
         if has_pending {
@@ -737,6 +764,14 @@ impl Round {
             || self.reasoning.is_some()
             || self.reasoning_meta.is_some()
             || !self.tool_calls.is_empty()
+    }
+
+    /// Thinking (or its metadata) arrived, but no answer text and no tool
+    /// call: nothing a replay could duplicate on screen.
+    fn reasoning_only(&self) -> bool {
+        self.text.is_empty()
+            && self.tool_calls.is_empty()
+            && (self.reasoning.is_some() || self.reasoning_meta.is_some())
     }
 
     /// Keep received state together, including native signed tool parts.

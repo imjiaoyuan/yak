@@ -584,15 +584,92 @@ fn a_length_stop_with_text_does_not_invent_a_continuation_request() {
 }
 
 #[test]
-fn a_reasoning_only_drop_is_preserved_without_another_request() {
+fn a_reasoning_only_drop_is_resent_without_the_partial_thinking() {
     let first =
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"unfinished plan\"}}]}\n\n".into();
-    let (result, requests, _) = stream_recovery_fixture(vec![first]);
-    let failure = result.err().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(failure.history.len(), 2);
+    let second = "data: {\"choices\":[{\"delta\":{\"content\":\"fresh answer\"}}]}\n\n\
+                        data: [DONE]\n\n"
+        .into();
+    let (outcome, requests, executed) = stream_recovery_fixture(vec![first, second]);
+    let outcome = outcome.expect("a cut during thinking must be resent, not fatal");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(executed, 0);
+    assert_eq!(outcome.final_text, "fresh answer");
+    // the discarded thinking is not replayed: the second request is the
+    // first one again, exactly as it stood
+    assert_eq!(requests[0]["messages"], requests[1]["messages"]);
+}
+
+/// The gateway cuts the reasoning stream mid-body (the `stream: Peer
+/// disconnected` shape): two resends, then the last thinking is kept and
+/// the failure names what to do about it.
+#[test]
+fn a_reasoning_only_cut_stops_resending_at_two_and_keeps_the_last_thinking() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    let server = std::thread::spawn(move || {
+        use std::io::Write as _;
+        for conn in listener.incoming().flatten() {
+            let n = hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut c = conn;
+            read_request(&mut c);
+            // a content-length past what is sent, then the socket closes:
+            // the body ends before its framing does
+            let body = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"plan {n}\"}}}}]}}\n\n"
+            );
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len() + 40
+            );
+            if n == 2 {
+                break;
+            }
+        }
+    });
+    let model = mock_model(port);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let opts = test_opts();
+    let mut recovered = Vec::new();
+    let mut update = |event| {
+        if let AgentUpdate::StreamRecovered { chars, .. } = event {
+            recovered.push(chars);
+        }
+    };
+    let failure = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut update,
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .err()
+    .expect("two resends, then the cut is surfaced");
+    server.join().unwrap();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(recovered, vec![6, 6], "each resend discarded its thinking");
     assert!(
-        matches!(&failure.history[1], Msg::Assistant { reasoning: Some(text), .. } if text == "unfinished plan")
+        failure.message.starts_with("stream: ")
+            && failure
+                .message
+                .contains("partial output kept; send `continue` to resume"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        matches!(&failure.history[1], Msg::Assistant { reasoning: Some(text), .. } if text == "plan 2")
     );
 }
 
