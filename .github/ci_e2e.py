@@ -1758,71 +1758,6 @@ def main():
     assert "alpha marker" in body and "beta marker" not in body, \
         f"local continue picked the wrong thread: {body[-300:]!r}"
 
-    # export plugin lane: install the directory plugin into the test's user
-    # dir and exercise the rpc export_html bridge with and without a path
-    export_dst = os.path.join(user, "extensions", "export")
-    if os.path.isdir(export_dst):
-        shutil.rmtree(export_dst)
-    shutil.copytree(
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                     "extensions", "export"),
-        export_dst,
-    )
-    export_thread = None
-    for name in os.listdir(os.path.join(user, "threads")):
-        if not name.endswith(".jsonl"):
-            continue
-        tid = name[:-6]
-        with open(os.path.join(user, "threads", name), encoding="utf-8") as f:
-            for line in f:
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if record.get("prompt") == "local turn" \
-                        and os.path.realpath(record.get("cwd") or "") == os.path.realpath(here):
-                    export_thread = tid
-                    break
-        if export_thread:
-            break
-    assert export_thread, "no local thread found for the export lane"
-    explicit_html = os.path.join(stray, "exported.html")
-    rpc_export = subprocess.run(
-        [binary, "--rpc", "--session", export_thread],
-        input="".join(json.dumps(cmd) + "\n" for cmd in (
-            {"id": "exp-default", "type": "export_html"},
-            {"id": "exp-path", "type": "export_html", "path": explicit_html},
-            {"type": "exit"},
-        )),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", env=env, cwd=here, timeout=60,
-    )
-    assert rpc_export.returncode == 0, \
-        f"export rpc rc={rpc_export.returncode} err={rpc_export.stderr[-300:]!r}"
-    export_responses = {}
-    for line in rpc_export.stdout.splitlines():
-        if not line.strip():
-            continue
-        record = json.loads(line)
-        if record.get("id") in ("exp-default", "exp-path"):
-            export_responses[record["id"]] = record
-    default_export = export_responses.get("exp-default", {})
-    assert default_export.get("success"), f"default html export failed: {default_export!r}"
-    default_path = default_export["data"]["path"]
-    assert os.path.basename(default_path) == f"yak-{export_thread}.html", default_path
-    assert os.path.realpath(os.path.dirname(default_path)) == os.path.realpath(here), default_path
-    default_html = open(default_path, encoding="utf-8").read()
-    assert default_html.startswith("<!doctype html>") and "local turn" in default_html, \
-        f"default html export content: {default_html[:200]!r}"
-    explicit_export = export_responses.get("exp-path", {})
-    assert explicit_export.get("success"), f"explicit html export failed: {explicit_export!r}"
-    assert explicit_export["data"]["path"] == explicit_html, explicit_export
-    assert os.path.exists(explicit_html), "explicit export path was not written"
-    explicit_html_text = open(explicit_html, encoding="utf-8").read()
-    assert explicit_html_text.startswith("<!doctype html>") \
-        and "local turn" in explicit_html_text, \
-        f"explicit html export content: {explicit_html_text[:200]!r}"
-
     # project extensions: a project's `.yak/extensions` loads without any
     # trust record — discovery no longer gates the project's homes
     proj_root = tempfile.mkdtemp()
@@ -1856,7 +1791,7 @@ def main():
 def check_rpc(binary):
     """The long-lived control mode, end to end against a dedicated mock:
     prompt acceptance, a remote approval round-trip, steering between
-    rounds, get_state, naming, HTML export, and a clean exit on stdin EOF."""
+    rounds, get_state, naming, and a clean exit on stdin EOF."""
     import threading as _th
     import queue as _q
     rpc_port = 8231
@@ -1914,11 +1849,6 @@ def check_rpc(binary):
         os.makedirs(os.path.join(ext_dir, "blacklist"), exist_ok=True)
         shutil.copy2(os.path.join(os.path.dirname(__file__), "..", "extensions", "blacklist.py"),
                      os.path.join(ext_dir, "blacklist.py"))
-        shutil.copytree(
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                         "extensions", "export"),
-            os.path.join(ext_dir, "export"),
-        )
         with open(os.path.join(ext_dir, "blacklist", "blacklist"), "w") as f:
             f.write("echo\n")
         env = {**os.environ, "YAK_USER_PATH": user}
@@ -1960,11 +1890,11 @@ def check_rpc(binary):
             raise AssertionError(f"rpc timeout waiting for {what}: {json.dumps(seen)[:1500]}")
 
         first = expect(lambda v: v.get("type") == "session", "the opening session event")
-        assert first.get("protocol") == 2 and first.get("seq") == 1 and first.get("created") > 0, first
+        assert first.get("protocol") == 3 and first.get("seq") == 1 and first.get("created") > 0, first
         assert "idempotent-messages" in first.get("features", []), first
         send({"id": "caps", "type": "get_capabilities"})
         caps = expect(lambda v: v.get("id") == "caps", "capabilities")["data"]
-        assert caps["protocol"] == 2 and "thread-writer-lock" in caps["features"], caps
+        assert caps["protocol"] == 3 and "thread-writer-lock" in caps["features"], caps
         send({"id": "cold", "type": "get_state"})
         cold = expect(lambda v: v.get("id") == "cold", "cold context state")["data"]
         assert cold["context"]["source"] == "estimated", cold
@@ -2063,17 +1993,7 @@ def check_rpc(binary):
         send({"id": "a2", "type": "approval_response", "request": "ap999", "answer": "deny"})
         late = expect(lambda v: v.get("id") == "a2", "the late-approval ack")
         assert late["data"]["disposition"] == "dropped", late
-        send({"id": "e1", "type": "export_html"})
-        ex = expect(lambda v: v.get("id") == "e1", "the html export")
-        html = open(ex["data"]["path"], encoding="utf-8").read()
-        assert "run the echo" in html and "echo hi" in html, html[:200]
-        explicit_export = os.path.join(work, "explicit-export.html")
-        send({"id": "e2", "type": "export_html", "path": explicit_export})
-        ex2 = expect(lambda v: v.get("id") == "e2", "the explicit-path html export")
-        assert ex2.get("success") and ex2["data"]["path"] == explicit_export, ex2
-        html2 = open(explicit_export, encoding="utf-8").read()
-        assert "run the echo" in html2 and "echo hi" in html2, html2[:200]
-        # A tool-only saved round must have the same action label in RPC and HTML.
+        # A tool-only saved round gets the same action label in the RPC tree.
         with open(os.path.join(user, "threads", thread_id + ".jsonl"), encoding="utf-8") as f:
             tool_round = json.loads(f.readline())
         tool_round["prompt"] = ""
@@ -2082,14 +2002,10 @@ def check_rpc(binary):
             f.write(json.dumps(tool_round) + "\n")
         send({"id": "label-switch", "type": "switch_session", "thread": label_thread})
         expect(lambda v: v.get("id") == "label-switch" and v.get("success"), "tool-label session")
-        send({"id": "label-export", "type": "export_html"})
-        label_export = expect(lambda v: v.get("id") == "label-export", "tool-label HTML")
-        html = open(label_export["data"]["path"], encoding="utf-8").read()
         send({"id": "tree1", "type": "get_tree"})
         tree = expect(lambda v: v.get("id") == "tree1", "the conversation tree")
         labels = [row["label"] for row in tree["data"]["turns"]]
         assert any("run echo hi" in label for label in labels), labels
-        assert "run echo hi" in html, "HTML and RPC must both label tool-only rounds"
         send({"id": "reload1", "type": "switch_session", "thread": thread_id})
         expect(lambda v: v.get("id") == "reload1" and v.get("success"), "session restore")
         send({"id": "reload-state", "type": "get_state"})
@@ -2118,7 +2034,7 @@ def check_rpc(binary):
         assert replayed["data"]["thread"] == thread_id and replayed["data"]["events"], replayed
         srv.shutdown()
         srv.server_close()
-    print("rpc e2e passed (prompt, remote approval+ack, steer, events, history, sessions, models, html export)")
+    print("rpc e2e passed (prompt, remote approval+ack, steer, events, history, sessions, models)")
 
 
 if __name__ == "__main__":
