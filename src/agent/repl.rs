@@ -878,7 +878,7 @@ fn path_files(word: &str, cwd: &str) -> Vec<String> {
 }
 
 /// Handle a /command. Returns true when the REPL should exit.
-pub(crate) fn command_context(session: &Session) -> serde_json::Value {
+fn command_context(session: &Session) -> serde_json::Value {
     session.context_json()
 }
 

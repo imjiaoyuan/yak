@@ -16,7 +16,7 @@
 //! `follow_up` (queued for after the run settles), `clear_queue`, `abort`,
 //! `get_state`, `set_model`, `list_models`, `compact`, `new_session`,
 //! `switch_session`, `fork`, `name`, `list_sessions`, `get_session`,
-//! `get_messages`, `get_tree`, `get_last_assistant_text`, `export_html`,
+//! `get_messages`, `get_tree`, `get_last_assistant_text`,
 //! `interrupt` (ctrl-c), `approval_response` and `exit`. Every command may
 //! carry a string `id`; its response repeats it, so a client can correlate
 //! under concurrency. Events carry a monotonically increasing `seq` and
@@ -479,10 +479,6 @@ enum Command {
     GetLastAssistantText {
         id: Option<String>,
     },
-    ExportHtml {
-        id: Option<String>,
-        path: Option<String>,
-    },
     ApprovalResponse {
         id: Option<String>,
         request: String,
@@ -680,10 +676,6 @@ fn parse_command(line: &str) -> Result<Command, String> {
             })
         }
         "get_last_assistant_text" => Ok(Command::GetLastAssistantText { id }),
-        "export_html" => Ok(Command::ExportHtml {
-            id,
-            path: v.get("path").and_then(|p| p.as_str()).map(str::to_string),
-        }),
         "approval_response" => Ok(Command::ApprovalResponse {
             id,
             request: v
@@ -722,8 +714,10 @@ static STDIN_EOF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// client that sees a number it does not know can refuse early instead of
 /// mis-parsing records later. Version 2 added event `seq`/`created` stamps,
 /// `thread`/`turn` metadata, `call_id` on tool/approval records, unique
-/// approval ids and the session/history/model query commands.
-const RPC_PROTOCOL: u32 = 2;
+/// approval ids and the session/history/model query commands. Version 3
+/// removed `export_html`: exporting is the `export` plugin's command, and a
+/// client renders `get_messages`/`get_tree` itself when it is not installed.
+const RPC_PROTOCOL: u32 = 3;
 
 /// Stable feature tags for clients that negotiate behavior before issuing a
 /// command. Additive names, never renumbered within a protocol version.
@@ -765,7 +759,6 @@ const RPC_COMMANDS: &[&str] = &[
     "get_attachment",
     "get_tree",
     "get_last_assistant_text",
-    "export_html",
     "approval_response",
     "exit",
 ];
@@ -1407,40 +1400,6 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                     "get_last_assistant_text",
                     serde_json::json!({ "text": null }),
                 ),
-            }
-            true
-        }
-        Command::ExportHtml { id, path } => {
-            if rpc.session.conversation_id.is_none() {
-                respond_err(id.as_deref(), "export_html", "no session yet");
-                return true;
-            }
-            let Some(ext) = rpc.session.extensions.command_owner("export") else {
-                respond_err(
-                    id.as_deref(),
-                    "export_html",
-                    "export needs the export plugin (copy extensions/export into ~/.yak/extensions/)",
-                );
-                return true;
-            };
-            let args = match path.as_deref() {
-                Some(path) => format!("--html {path}"),
-                None => "--html".to_string(),
-            };
-            let context = crate::agent::repl::command_context(&rpc.session);
-            match ext.run_command("export", &args, Some(&context)) {
-                Ok(reply) => {
-                    let text = match reply.as_str() {
-                        Some(text) => text.to_string(),
-                        None => crate::jsonfmt::dumps_indent(&reply, 2),
-                    };
-                    respond(
-                        id.as_deref(),
-                        "export_html",
-                        serde_json::json!({"path": text}),
-                    );
-                }
-                Err(e) => respond_err(id.as_deref(), "export_html", &e),
             }
             true
         }
