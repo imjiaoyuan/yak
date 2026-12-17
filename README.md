@@ -53,11 +53,11 @@ cat error.log | yak "what broke?"   # the prompt can come from stdin
 
 Piped output is plain text (no colours, no control codes) so it drops straight into a file or another command.
 
-The first run needs a model: type `/login`, pick a provider from the shipped provider catalog (Anthropic, OpenAI, OpenCode Go, DeepSeek, MiniMax, Kimi Coding, Google, Groq, Mistral, xAI, OpenRouter, plus the local Ollama, LM Studio, llama.cpp and vLLM), paste the API key, pick the default model — or name the provider up front (`/login openai`) to skip the list and its prefilled questions. Or write the provider block into `config.json` by hand; see [Providers and models](docs/usage.md#providers-and-models).
+The first run needs a model: write a provider block into `config.json` by hand — see [Providers and models](docs/usage.md#providers-and-models) for the provider table with its base URLs and environment variables. Two provider families install as plugins: ChatGPT subscriptions through the `chatgpt` plugin (`/login`, then `/model`), and native Gemini through the `gemini` plugin.
 
 `/model` fetches the selected provider's current model list (including ChatGPT subscriptions), switches the current session and saves the global default without copying the discovered catalog into config. Optional directory memory is handled by the `model_pin` extension when a task starts; existing directory pins still take precedence over the global default for new sessions.
 
-Use `/login openai-responses` for the API-key Responses API; `/login openai` keeps Chat Completions. Custom providers can select `responses` too. `/login google-native` uses native Gemini (including signed tool history); `/login google` keeps Google’s OpenAI-compatible endpoint.
+Use `kind: "responses"` with `base_url: "https://api.openai.com/v1"` for the API-key Responses API; `kind: "openai-compat"` keeps Chat Completions. Custom providers can select `responses` too. Native Gemini (including signed tool history) comes from the `gemini` plugin's `kind: "gemini"`; the `google` entry keeps Google’s OpenAI-compatible endpoint.
 
 Attachments ride along natively (images, PDFs, audio, text) and in a session ctrl+v pastes the clipboard image straight into the prompt. Ask "remember this preference: ..." and the `memory` tool files it in `~/.yak/YAK.md`, injected into every future session.
 
@@ -77,7 +77,7 @@ The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.
 - [Sessions](docs/usage.md#sessions): resume, fork, export, `--no-session`
 - [Session tree](docs/usage.md#session-tree): `/tree` jumps that branch instead of truncating
 - [Skills](docs/usage.md#skills), [automatic learning](docs/usage.md#automatic-learning) and [prompt templates](docs/usage.md#prompt-templates)
-- [Providers and models](docs/usage.md#providers-and-models): `/login`, hand-edited config, aliases
+- [Providers and models](docs/usage.md#providers-and-models): hand-edited provider config, the `chatgpt` and `gemini` plugins, aliases
 - [Tuning the agent](docs/usage.md#tuning-the-agent): tool policies, request caps, cache TTL, compaction
 - [The --json interface](docs/usage.md#the---json-interface): drive `yak` from an editor, CI lane or another agent
 - [The --rpc control mode](docs/usage.md#the---rpc-control-mode): a long-lived session steered over JSONL — prompts, steers and approvals from another process

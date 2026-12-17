@@ -59,13 +59,13 @@ The benchmark reports minimum and median planning time; file reads, approval, di
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. Its main matrix runs on Ubuntu, macOS and Windows: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests. A separate Ubuntu job checks the bioinformatics extension with Python 3.10; the matrix uses Python 3.12.
 
-The Python scripts below are CI-local harnesses, not shipped runtime code. Pass the newly built binary as their argument (`target/debug/yak` locally; `target/release/yak`, with `.exe` on Windows, in CI).
+The Python scripts below are CI-local harnesses, not shipped runtime code. Pass the newly built binary as their argument (`target/debug/yak` locally; `target/release/yak`, with `.exe` on Windows, in CI). The provider plugins have stdio behavior suites of their own: `.github/chatgpt_plugin_test.py` and `.github/gemini_plugin_test.py`, each driving its plugin with local mocks (they replace the former combined `provider_plugin_test.py`).
 
 | Harness under `.github/` | Coverage |
 |---|---|
 | `ci_e2e.py` | full CLI paths, extensions, RPC and local provider mocks |
 | `ci_repl.py` | PTY interaction: multiline keys, kitty CSI-u folding, `!` completion, ctrl+g editor round-trip, and `/tree` branching with real file writes and `workspace_checkpoint.py` restore |
-| `provider_e2e.py` | native Responses plus plugin-backed Gemini against local mocks |
+| `provider_e2e.py` | API-key Responses plus plugin-backed Gemini against local mocks |
 | `wf_e2e.py` | `extensions/workflow/main.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle (a real pty REPL, Unix only) |
 | `wf_protocol_e2e.py` | the same workflow scenarios driven over the extension's own stdio protocol with real `yak --json` agent nodes — no terminal, so it runs on every platform including Windows |
 | `bioinformatics_e2e.py` | bioinformatics extension through the host |
