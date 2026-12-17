@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
-"""Provider plugin: native Gemini transport and ChatGPT OAuth/Responses headers.
-
-The core keeps the generic OpenAI Responses codec for `wire: "responses"`;
-this plugin owns the ChatGPT subscription login, token refresh, auth.json,
-model catalog and endpoint headers. Native Gemini requests are built and
-streamed here from the host's normalized conversation request.
-"""
+"""Gemini provider plugin: native wire streaming with pre-stream retries."""
 
 import base64
-import errno
-import hashlib
-import http.server
+import http.client
 import json
 import os
-import queue
-import secrets
-import socket
+import random
 import sys
 import threading
 import time
@@ -28,8 +18,14 @@ USER_DIR = os.path.expanduser("~/.yak")
 WRITE_LOCK = threading.Lock()
 ACTIVE_STREAMS = {}
 ACTIVE_STREAMS_LOCK = threading.Lock()
-LOGINS = {}
-LOGINS_LOCK = threading.Lock()
+
+REQUEST_MAX_RETRIES = 4
+CONNECTION_MAX_RETRIES = 6
+REQUEST_BASE_DELAY = 1.0
+REQUEST_MAX_DELAY = 30.0
+CONNECTION_BASE_DELAY = 5.0
+CONNECTION_MAX_DELAY = 60.0
+SLEEP_SLICE = 0.25
 
 TRUNCATED_STREAM = (
     "stream ended without a completion marker ([DONE] / message_stop / "
@@ -56,14 +52,12 @@ THINKING_BUDGET = {
     "xhigh": 65536,
 }
 
-# ChatGPT subscription OAuth constants.
-CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
-AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
-TOKEN_URL = "https://auth.openai.com/oauth/token"
-SCOPE = "openid profile email offline_access"
-JWT_AUTH_CLAIM = "https://api.openai.com/auth"
-EXPIRY_MARGIN_SECS = 180
-CODEX_CLIENT_VERSION = "0.166.0"
+GEMINI_STATIC_WINDOWS = (
+    ("gemini-2.5", 1048576),
+    ("gemini-2.0", 1048576),
+    ("gemini-1.5-pro", 2097152),
+    ("gemini-1.5", 1048576),
+)
 
 
 class ProviderError(Exception):
@@ -93,20 +87,8 @@ def user_dir():
     return USER_DIR
 
 
-def auth_path():
-    return os.path.join(user_dir(), "auth.json")
-
-
 def metadata_path():
-    return os.path.join(user_dir(), "extensions", "providers", "model_metadata.json")
-
-
-GEMINI_STATIC_WINDOWS = (
-    ("gemini-2.5", 1048576),
-    ("gemini-2.0", 1048576),
-    ("gemini-1.5-pro", 2097152),
-    ("gemini-1.5", 1048576),
-)
+    return os.path.join(user_dir(), "extensions", "gemini", "model_metadata.json")
 
 
 def positive_int(value):
@@ -219,7 +201,6 @@ def human_bytes(n):
 
 
 def ulid_like():
-    # Crockford-like 26-char id, enough for a synthesized local call id.
     alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
     ms = int(time.time() * 1000)
     value = (ms << 80) | int.from_bytes(os.urandom(10), "big")
@@ -264,9 +245,6 @@ def decoded_text(attachment):
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ProviderError(f"text attachment {name} must be valid UTF-8")
-
-
-# --- Gemini native wire ----------------------------------------------------
 
 
 def attachment_part(attachment):
@@ -669,22 +647,89 @@ def http_error_text(status, body):
     return f"HTTP {status}: {text}"
 
 
-def open_http(req, timeout):
+def parse_retry_after(value):
+    if not isinstance(value, str):
+        return None
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        try:
-            body = e.read()
-        except Exception:
-            body = b""
-        raise ProviderError(http_error_text(e.code, body))
-    except Exception as e:
-        raise ProviderError(str(e))
+        seconds = int(value.strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def backoff_delay(attempt, connection):
+    if connection:
+        base, cap = CONNECTION_BASE_DELAY, CONNECTION_MAX_DELAY
+    else:
+        base, cap = REQUEST_BASE_DELAY, REQUEST_MAX_DELAY
+    plain = min(base * (2 ** (attempt - 1)), cap)
+    return max(plain * (0.9 + 0.2 * random.random()), 0.05)
 
 
 def check_cancel(cancel):
     if cancel is not None and cancel.is_set():
         raise ProviderError("interrupted")
+
+
+def sleep_interruptible(delay, cancel):
+    deadline = time.monotonic() + delay
+    while True:
+        check_cancel(cancel)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(SLEEP_SLICE, remaining))
+
+
+def open_http(req, timeout, cancel=None):
+    connection_attempts = 0
+    response_attempts = 0
+    while True:
+        check_cancel(cancel)
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            status = e.code
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            message = http_error_text(status, body)
+            try:
+                retry_header = e.headers.get("Retry-After") if e.headers else None
+            except Exception:
+                retry_header = None
+            # 408 is the server giving up on a request it accepted: the
+            # same retry shape as a 5xx, as in core/http.rs
+            if status == 408 or status == 429 or 500 <= status <= 599:
+                response_attempts += 1
+                if response_attempts > REQUEST_MAX_RETRIES:
+                    raise ProviderError(message)
+                retry_after = parse_retry_after(retry_header)
+                if retry_after is not None:
+                    delay = min(float(retry_after), REQUEST_MAX_DELAY)
+                else:
+                    delay = backoff_delay(response_attempts, False)
+                sleep_interruptible(delay, cancel)
+                continue
+            raise ProviderError(message)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            connection_attempts += 1
+            if connection_attempts > CONNECTION_MAX_RETRIES:
+                raise ProviderError(str(e))
+            sleep_interruptible(
+                backoff_delay(connection_attempts, True), cancel
+            )
+            continue
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(str(e))
 
 
 def gemini_models(provider):
@@ -786,7 +831,7 @@ def gemini_stream(rid, params, cancel):
 
         decoder = GeminiDecoder()
         if stream:
-            resp = open_http(req, 300)
+            resp = open_http(req, 300, cancel)
             with resp:
                 saw_done = False
                 frame_event = ""
@@ -885,7 +930,6 @@ def gemini_stream(rid, params, cancel):
                         error = e
                         finished = True
 
-                # HTTPResponse is iterable by lines; readline keeps SSE framing.
                 while not finished:
                     check_cancel(cancel)
                     raw = resp.readline()
@@ -912,7 +956,7 @@ def gemini_stream(rid, params, cancel):
                 if not saw_done:
                     raise ProviderError(TRUNCATED_STREAM)
         else:
-            resp = open_http(req, 300)
+            resp = open_http(req, 300, cancel)
             with resp:
                 try:
                     value = json.loads(resp.read().decode("utf-8"))
@@ -930,530 +974,12 @@ def gemini_stream(rid, params, cancel):
             ACTIVE_STREAMS.pop(rid, None)
 
 
-# --- ChatGPT OAuth and Responses preparation --------------------------------
-
-
-def b64url(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def jwt_payload(token):
-    parts = token.split(".")
-    if len(parts) < 2:
-        return None
-    part = parts[1].replace("-", "+").replace("_", "/")
-    padding = "=" * ((4 - len(part) % 4) % 4)
-    try:
-        return json.loads(base64.b64decode(part + padding).decode("utf-8"))
-    except Exception:
-        return None
-
-
-def account_id(access):
-    payload = jwt_payload(access)
-    if not isinstance(payload, dict):
-        return None
-    claim = payload.get(JWT_AUTH_CLAIM)
-    if not isinstance(claim, dict):
-        return None
-    value = claim.get("chatgpt_account_id")
-    return value if isinstance(value, str) else None
-
-
-def read_auth():
-    path = auth_path()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except FileNotFoundError:
-        return {}
-    try:
-        root = json.loads(text)
-    except Exception as e:
-        sys.stderr.write(f"Warning: cannot parse {path}: {e}\n")
-        return {}
-    if not isinstance(root, dict):
-        return {}
-    out = {}
-    for name, value in root.items():
-        if not isinstance(value, dict):
-            continue
-        access = value.get("access")
-        refresh = value.get("refresh")
-        if not isinstance(access, str) or not isinstance(refresh, str):
-            continue
-        expires = value.get("expires")
-        if not isinstance(expires, int) or isinstance(expires, bool) or expires < 0:
-            expires = 0
-        out[name] = {"access": access, "refresh": refresh, "expires": expires}
-    return out
-
-
-def write_auth(root):
-    write_private_json(auth_path(), root)
-
-
-def write_token(name, token):
-    path = auth_path()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            root = json.loads(f.read())
-    except FileNotFoundError:
-        root = {}
-    except Exception as e:
-        raise ProviderError(f"{path} does not parse: {e}")
-    if not isinstance(root, dict):
-        raise ProviderError(f"{path} is not an auth table")
-    root[name] = {
-        "access": token["access"],
-        "refresh": token["refresh"],
-        "expires": token["expires"],
-    }
-    write_auth(root)
-
-
-def remove_token(name):
-    path = auth_path()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            root = json.loads(f.read())
-    except FileNotFoundError:
-        return
-    except Exception as e:
-        raise ProviderError(f"{path} does not parse: {e}")
-    if isinstance(root, dict):
-        root.pop(name, None)
-        write_auth(root)
-
-
-def token_post(form):
-    data = form.encode("utf-8")
-    req = urllib.request.Request(
-        TOKEN_URL,
-        data=data,
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "User-Agent": f"yak/{VERSION}",
-        },
-        method="POST",
-    )
-    try:
-        resp = urllib.request.urlopen(req, timeout=30)
-    except urllib.error.HTTPError as e:
-        status = e.code
-        body = e.read().decode("utf-8", errors="replace")
-    except Exception as e:
-        raise ProviderError(f"token endpoint unreachable: {e}")
-    else:
-        status = resp.status
-        try:
-            body = resp.read().decode("utf-8", errors="replace")
-        finally:
-            resp.close()
-    try:
-        value = json.loads(body)
-    except Exception as e:
-        raise ProviderError(f"token response not JSON ({status}): {e}")
-    if status >= 400:
-        msg = (
-            value.get("error")
-            if isinstance(value, dict) and isinstance(value.get("error"), str)
-            else body
-        )
-        raise ProviderError(f"token exchange failed (HTTP {status}): {msg}")
-    return value
-
-
-def token_from_response(value):
-    if not isinstance(value, dict):
-        raise ProviderError("token response must be a JSON object")
-    access = value.get("access_token")
-    if not isinstance(access, str) or not access:
-        raise ProviderError("token response missing access_token")
-    refresh = value.get("refresh_token")
-    if not isinstance(refresh, str) or not refresh:
-        raise ProviderError("token response missing refresh_token")
-    expires_in = value.get("expires_in")
-    if not isinstance(expires_in, int) or isinstance(expires_in, bool):
-        raise ProviderError("no expires_in")
-    return {
-        "access": access,
-        "refresh": refresh,
-        "expires": int(time.time()) + max(expires_in - EXPIRY_MARGIN_SECS, 0),
-    }
-
-
-def refresh_token(name, refresh):
-    form = (
-        "grant_type=refresh_token&client_id="
-        + CLIENT_ID
-        + "&refresh_token="
-        + refresh
-    )
-    try:
-        token = token_from_response(token_post(form))
-    except ProviderError as e:
-        raise ProviderError(f"refresh failed for '{name}': {e} — run /login again")
-    write_token(name, token)
-    return token
-
-
-def access_token(name):
-    tokens = read_auth()
-    token = tokens.get(name)
-    if token is None:
-        raise ProviderError(f"no saved ChatGPT login for '{name}' — run /login")
-    if token["expires"] > int(time.time()):
-        return token["access"]
-    refreshed = refresh_token(name, token["refresh"])
-    return refreshed["access"]
-
-
-def codex_headers(name, cache_key=None):
-    token = access_token(name)
-    account = account_id(token)
-    if account is None:
-        raise ProviderError(
-            "the ChatGPT access token carries no account id — run /login again"
-        )
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "chatgpt-account-id": account,
-        "OpenAI-Beta": "responses=experimental",
-        "originator": "yak",
-        "Accept": "text/event-stream",
-    }
-    if cache_key:
-        headers["session-id"] = cache_key
-        headers["x-client-request-id"] = cache_key
-    return headers
-
-
-def codex_models(provider):
-    name = provider.get("name", "")
-    token = access_token(name)
-    account = account_id(token)
-    if account is None:
-        raise ProviderError(
-            "the ChatGPT access token carries no account id — run /login again"
-        )
-    base = (provider.get("base_url") or "").rstrip("/")
-    if base.endswith("/responses"):
-        base = base[: -len("/responses")]
-    if not base.endswith("/codex"):
-        base = base + "/codex"
-    url = f"{base}/models?client_version={CODEX_CLIENT_VERSION}"
-    headers = merged_headers(
-        {
-            "Authorization": f"Bearer {token}",
-            "chatgpt-account-id": account,
-            "originator": "codex_cli_rs",
-            "Accept": "application/json",
-            "User-Agent": f"yak/{VERSION}",
-        },
-        provider.get("headers"),
-    )
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        resp = urllib.request.urlopen(req, timeout=30)
-    except urllib.error.HTTPError as e:
-        raise ProviderError(f"Codex model catalog returned HTTP {e.code}")
-    except Exception as e:
-        raise ProviderError(f"Codex model catalog unreachable: {e}")
-    with resp:
-        try:
-            value = json.loads(resp.read().decode("utf-8"))
-        except Exception as e:
-            raise ProviderError(f"invalid Codex model catalog: {e}")
-    models = value.get("models") if isinstance(value, dict) else None
-    if not isinstance(models, list):
-        raise ProviderError("Codex catalog missing models array")
-    visible = []
-    metadata = {}
-    for model in models:
-        if not isinstance(model, dict):
-            raise ProviderError("Codex model missing visibility")
-        visibility = model.get("visibility")
-        if not isinstance(visibility, str):
-            raise ProviderError("Codex model missing visibility")
-        slug = model.get("slug")
-        if not isinstance(slug, str) or not slug:
-            raise ProviderError("Codex model missing slug")
-        window = extract_context_window(model)
-        if window is not None:
-            metadata[slug] = {"context_window": window}
-        if visibility == "list":
-            priority = model.get("priority")
-            if not isinstance(priority, int) or isinstance(priority, bool):
-                priority = 2**63 - 1
-            visible.append((priority, slug))
-    visible.sort(key=lambda item: (item[0], item[1]))
-    entries = []
-    seen = set()
-    for _, slug in visible:
-        if slug in seen:
-            continue
-        seen.add(slug)
-        entry = {"id": slug}
-        window = (metadata.get(slug) or {}).get("context_window")
-        if window is not None:
-            entry["context_window"] = window
-        entries.append(entry)
-    save_model_metadata("codex", metadata)
-    return {"url": url, "models": entries}
-
-
-def codex_prepare(provider, cache_key):
-    name = provider.get("name", "")
-    headers = codex_headers(name, cache_key)
-    base = (provider.get("base_url") or "").rstrip("/")
-    if base.endswith("/responses"):
-        url = base
-    elif base.endswith("/codex"):
-        url = f"{base}/responses"
-    else:
-        url = f"{base}/codex/responses"
-    return {"url": url, "headers": headers, "force_stream": True}
-
-
-# OAuth login flow -----------------------------------------------------------
-
-
-def redirect_uri(port):
-    return f"http://127.0.0.1:{port}/auth/callback"
-
-
-def pkce():
-    verifier = b64url(secrets.token_bytes(64))
-    challenge = b64url(hashlib.sha256(verifier.encode("ascii")).digest())
-    return verifier, challenge
-
-
-class CallbackServer:
-    def __init__(self):
-        self.stop = threading.Event()
-        self.urls = queue.Queue()
-        listener = None
-        try:
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(("127.0.0.1", 1455))
-        except OSError as e:
-            if listener is not None:
-                listener.close()
-            if e.errno != errno.EADDRINUSE:
-                raise ProviderError(
-                    f"cannot bind port 1455 for the login callback ({e})"
-                )
-            try:
-                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                listener.bind(("127.0.0.1", 0))
-            except OSError as inner:
-                if listener is not None:
-                    listener.close()
-                raise ProviderError(
-                    f"cannot bind a loopback port for the login callback ({inner})"
-                )
-        listener.listen(5)
-        listener.settimeout(0.05)
-        self.listener = listener
-        self.port = listener.getsockname()[1]
-        self.thread = threading.Thread(target=self._serve, daemon=True)
-        self.thread.start()
-
-    def _serve(self):
-        while not self.stop.is_set():
-            try:
-                conn, _ = self.listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            try:
-                conn.settimeout(2.0)
-                data = b""
-                while b"\r\n" not in data and len(data) < 8192:
-                    chunk = conn.recv(1024)
-                    if not chunk:
-                        break
-                    data += chunk
-                request_line = data.split(b"\r\n", 1)[0].decode(
-                    "utf-8", errors="replace"
-                )
-                parts = request_line.split()
-                path = parts[1] if len(parts) > 1 else ""
-                if not path.startswith("/auth/callback") or "?" not in path:
-                    conn.sendall(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                    continue
-                url = f"http://127.0.0.1:{self.port}{path}"
-                conn.sendall(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
-                    b'<html><body style="font-family: sans-serif; text-align: center; padding-top: 3em">'
-                    b"<h2>Sign-in complete.</h2><p>You can close this tab and go back to the terminal.</p></body></html>\n"
-                )
-                self.urls.put(url)
-                return
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-
-    def close(self):
-        self.stop.set()
-        try:
-            self.listener.close()
-        except OSError:
-            pass
-
-
-def start_login_request(redirect):
-    verifier, challenge = pkce()
-    state = b64url(secrets.token_bytes(32))
-    url = (
-        f"{AUTHORIZE_URL}?response_type=code&client_id={CLIENT_ID}"
-        f"&redirect_uri={redirect}&scope={SCOPE}"
-        f"&code_challenge={challenge}&code_challenge_method=S256&state={state}"
-        f"&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=yak"
-    )
-    url = url.replace(" ", "%20")
-    return url, verifier, state
-
-
-def exchange_code(code, verifier, redirect):
-    form = (
-        "grant_type=authorization_code&client_id="
-        + CLIENT_ID
-        + "&code="
-        + code
-        + "&code_verifier="
-        + verifier
-        + "&redirect_uri="
-        + redirect
-    )
-    return token_from_response(token_post(form))
-
-
-def complete_login(login, callback_url):
-    query = callback_url.split("?", 1)[1] if "?" in callback_url else None
-    if query is None:
-        raise ProviderError("the callback must be a URL with a query string")
-    code = None
-    state = None
-    error = None
-    for pair in query.split("&"):
-        if "=" not in pair:
-            raise ProviderError("malformed callback query")
-        key, value = pair.split("=", 1)
-        value = value.replace("%3A", ":").replace("%2F", "/")
-        if key == "code":
-            code = value
-        elif key == "state":
-            state = value
-        elif key == "error":
-            error = value
-    if error is not None:
-        raise ProviderError(f"authorization failed: {error}")
-    if state != login["state"]:
-        raise ProviderError("state mismatch — not your login callback")
-    if code is None:
-        raise ProviderError("callback carried no authorization code")
-    return exchange_code(code, login["verifier"], login["redirect_uri"])
-
-
-def login_start(provider):
-    if provider.get("kind") != "codex":
-        raise ProviderError(
-            f"provider kind '{provider.get('kind')}' does not use OAuth login"
-        )
-    server = CallbackServer()
-    redirect = redirect_uri(server.port)
-    url, verifier, state = start_login_request(redirect)
-    login_id = b64url(secrets.token_bytes(18))
-    entry = {
-        "name": provider.get("name", ""),
-        "server": server,
-        "verifier": verifier,
-        "state": state,
-        "redirect_uri": redirect,
-    }
-    with LOGINS_LOCK:
-        LOGINS[login_id] = entry
-    return {
-        "login_id": login_id,
-        "url": url,
-        "redirect_uri": redirect,
-        "auth_file": auth_path(),
-    }
-
-
-def take_login(login_id):
-    with LOGINS_LOCK:
-        entry = LOGINS.pop(login_id, None)
-    if entry is None:
-        raise ProviderError("unknown or expired provider login")
-    return entry
-
-
-def cancel_login(login_id):
-    with LOGINS_LOCK:
-        entry = LOGINS.pop(login_id, None)
-    if entry is not None:
-        entry["server"].close()
-
-
-def finish_login(login_id, callback_url):
-    entry = take_login(login_id)
-    try:
-        token = complete_login(entry, callback_url)
-        write_token(entry["name"], token)
-    finally:
-        entry["server"].close()
-    return {"status": "done"}
-
-
-def login_poll(login_id):
-    with LOGINS_LOCK:
-        entry = LOGINS.get(login_id)
-        if entry is None:
-            raise ProviderError("unknown or expired provider login")
-        try:
-            url = entry["server"].urls.get_nowait()
-        except queue.Empty:
-            return {"status": "pending"}
-    # finish_login pops the same entry; the callback thread stopped itself.
-    return finish_login(login_id, url)
-
-
 def provider_model_info(provider):
     kind = provider.get("kind")
-    model_id = provider.get("model_id") or ""
-    if kind not in ("gemini", "codex"):
+    if kind != "gemini":
         raise ProviderError(f"unsupported provider kind '{kind}'")
-    return {"context_window": metadata_window(kind, model_id)}
-
-
-def provider_presets():
-    return {
-        "presets": [
-            {
-                "id": "chatgpt",
-                "kind": "codex",
-                "base_url": "https://chatgpt.com/backend-api",
-                "env": "",
-            },
-            {
-                "id": "google-native",
-                "kind": "gemini",
-                "base_url": "https://generativelanguage.googleapis.com/v1beta",
-                "env": "GEMINI_API_KEY",
-            },
-        ]
-    }
+    model_id = provider.get("model_id") or ""
+    return {"context_window": metadata_window("gemini", model_id)}
 
 
 def handle_provider(data):
@@ -1461,42 +987,14 @@ def handle_provider(data):
     action = data.get("action")
     params = data.get("params") or {}
     try:
-        if action == "presets":
-            return reply(rid, provider_presets())
         if action == "model_info":
             return reply(rid, provider_model_info(params.get("provider") or {}))
-        if action == "prepare":
-            provider = params.get("provider") or {}
-            if provider.get("kind") != "codex":
-                raise ProviderError(
-                    f"provider kind '{provider.get('kind')}' does not use the responses wire"
-                )
-            return reply(rid, codex_prepare(provider, params.get("cache_key")))
         if action == "models":
             provider = params.get("provider") or {}
             kind = provider.get("kind")
             if kind == "gemini":
                 return reply(rid, gemini_models(provider))
-            if kind == "codex":
-                return reply(rid, codex_models(provider))
             raise ProviderError(f"unsupported provider kind '{kind}'")
-        if action == "login_start":
-            return reply(rid, login_start(params.get("provider") or {}))
-        if action == "login_poll":
-            return reply(rid, login_poll(params.get("login_id", "")))
-        if action == "login_callback":
-            return reply(
-                rid,
-                finish_login(params.get("login_id", ""), params.get("url", "")),
-            )
-        if action == "login_cancel":
-            cancel_login(params.get("login_id", ""))
-            return reply(rid, None)
-        if action == "logout":
-            provider = params.get("provider") or {}
-            if provider.get("kind") == "codex":
-                remove_token(provider.get("name", ""))
-            return reply(rid, None)
         if action == "stream":
             provider = params.get("provider") or {}
             if provider.get("kind") != "gemini":
@@ -1525,24 +1023,19 @@ def handle_message(req):
     kind = req.get("type")
     if kind == "initialize":
         VERSION = (req.get("params") or {}).get("version", "0")
-        USER_DIR = (req.get("params") or {}).get("user_dir") or os.path.expanduser("~/.yak")
+        USER_DIR = (req.get("params") or {}).get("user_dir") or os.path.expanduser(
+            "~/.yak"
+        )
         reply(
             req.get("id"),
             {
                 "providers": [
-                    {"kind": "gemini", "wire": "native", "auth": "api_key"},
                     {
-                        "kind": "codex",
-                        "wire": "responses",
-                        "auth": "oauth",
-                        "options": {
-                            "force_stream": "true",
-                            "strict_null_tools": "true",
-                            "disable_mid_convo_effort": "true",
-                            "auto_prompt_cache_key": "true",
-                        },
-                    },
-                ]
+                        "kind": "gemini",
+                        "wire": "native",
+                    }
+                ],
+                "commands": [],
             },
         )
     elif kind == "provider":
@@ -1558,10 +1051,6 @@ def handle_message(req):
         with ACTIVE_STREAMS_LOCK:
             for event in ACTIVE_STREAMS.values():
                 event.set()
-        with LOGINS_LOCK:
-            ids = list(LOGINS.keys())
-        for login_id in ids:
-            cancel_login(login_id)
         return False
     return True
 

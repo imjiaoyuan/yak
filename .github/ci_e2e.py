@@ -978,8 +978,8 @@ def check_codex(binary):
             work = os.path.join(tmp, "work")
             os.makedirs(os.path.join(user, "extensions"))
             shutil.copytree(
-                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extensions", "providers"),
-                os.path.join(user, "extensions", "providers"),
+                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extensions", "chatgpt"),
+                os.path.join(user, "extensions", "chatgpt"),
             )
             os.makedirs(work)
             fake_log = os.path.join(tmp, "echo.log")

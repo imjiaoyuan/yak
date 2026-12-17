@@ -195,11 +195,13 @@ def read_until_after(fd, first, second, timeout=30.0):
         f"tail: {out_bytes()[-400:]!r}")
 
 
-def provider_relogin_lane(binary, work, env):
-    """Removing and re-adding the active provider must discard the old model
-    and credentials, then adopt the new default without another /model."""
+def hand_edited_provider_lane(binary, work, env):
+    """A provider block hand-edited on disk is picked up without a restart:
+    /model re-reads config for its catalog and credentials, so the next task
+    sends the new key."""
     with tempfile.TemporaryDirectory() as user:
-        with open(os.path.join(user, "config.json"), "w") as f:
+        config_path = os.path.join(user, "config.json")
+        with open(config_path, "w") as f:
             json.dump({
                 "providers": {"mock": {
                     "kind": "openai-compat",
@@ -208,6 +210,7 @@ def provider_relogin_lane(binary, work, env):
                 }},
                 "models": {"default": "mock/old-flash"},
             }, f)
+        seen.clear()
         OUT.clear()
         OUT_DONE.clear()
         pid, fd = pty.fork()
@@ -218,26 +221,33 @@ def provider_relogin_lane(binary, work, env):
         threading.Thread(target=drain_reader, args=(fd,), daemon=True).start()
         try:
             read_until(fd, rb">")
-            send(fd, b"/logout\r")
-            read_until(fd, rb"remove provider:")
-            send(fd, b"\r")
-            read_until(fd, rb"no longer resolves")
             OUT.clear()
-            send(fd, b"/login custom\r")
-            read_until(fd, rb"Provider name")
-            send(fd, b"mock\r")
-            read_until(fd, rb"Kind \[")
-            send(fd, b"\r")
-            read_until(fd, rb"Base URL")
-            send(fd, f"http://127.0.0.1:{PORT}/v1\r".encode())
-            read_until(fd, rb"API key")
-            send(fd, b"new-key\r")
-            read_until(fd, rb"default model:")
-            send(fd, b"\r")
-            read_until(fd, rb"model \xe2\x86\x92 mock/new-flash")
+            send(fd, b"verify old key\r")
+            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            assert seen["last_model"] == "old-flash", seen["last_model"]
+            assert seen["last_auth"] == "Bearer old-key", seen["last_auth"]
+
+            with open(config_path, "w") as f:
+                json.dump({
+                    "providers": {"mock": {
+                        "kind": "openai-compat",
+                        "base_url": f"http://127.0.0.1:{PORT}/v1",
+                        "api_key": "new-key", "models": ["new-flash"],
+                    }},
+                    "models": {"default": "mock/old-flash"},
+                }, f)
+
             OUT.clear()
-            send(fd, b"verify new flash\r")
-            read_until(fd, rb"ok from mock")
+            send(fd, b"/model\r")
+            read_until(fd, rb"models:")
+            send(fd, b"new-flash\r")
+            read_until(fd, rb"thinking:")
+            send(fd, b"\r")
+            read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash",
+                             rb">(?:\x1b\[[0-9;]*m)* ")
+            OUT.clear()
+            send(fd, b"verify new key\r")
+            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
             assert seen["last_model"] == "new-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer new-key", seen["last_auth"]
         finally:
@@ -254,7 +264,6 @@ def provider_relogin_lane(binary, work, env):
                 os.waitpid(pid, 0)
             OUT_DONE.wait(2)
             os.close(fd)
-
 
 def model_default_lane(binary, env):
     """/model saves the global default; only the extension writes directory pins."""
@@ -830,7 +839,7 @@ def main():
     assert os.waitstatus_to_exitcode(status) == 0, f"exit code {status}"
 
     resume_picker_lane(binary, work, env)
-    provider_relogin_lane(binary, work, env)
+    hand_edited_provider_lane(binary, work, env)
     model_default_lane(binary, env)
     print("repl pty smoke passed")
     return 0

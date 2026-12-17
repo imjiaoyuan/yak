@@ -13,11 +13,11 @@ import threading
 EXTENSIONS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extensions")
 
 
-def install_providers(user_dir):
+def install_extension(user_dir, name):
     os.makedirs(os.path.join(user_dir, "extensions"), exist_ok=True)
     shutil.copytree(
-        os.path.join(EXTENSIONS, "providers"),
-        os.path.join(user_dir, "extensions", "providers"),
+        os.path.join(EXTENSIONS, name),
+        os.path.join(user_dir, "extensions", name),
     )
 
 
@@ -79,6 +79,7 @@ def check_responses(binary):
                 f.write("fixture contents\n")
             with open(os.path.join(tmp, "config.json"), "w") as f:
                 json.dump({"providers": {"mock": {"kind": "responses", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "local-test-key", "models": ["local-model"]}}, "models": {"default": "mock/local-model"}}, f)
+            install_extension(tmp, "chatgpt")
             for flags in ([], ["--no-stream"]):
                 before = len(requests)
                 result = subprocess.run([binary, "--json", "--no-session", *flags, "read sample.txt"],
@@ -152,7 +153,7 @@ def check_gemini(binary):
                 f.write("fixture contents\n")
             with open(os.path.join(tmp, "config.json"), "w") as f:
                 json.dump({"providers": {"mock": {"kind": "gemini", "base_url": f"http://127.0.0.1:{server.server_port}/v1beta", "api_key": "local-test-key", "models": ["gemini-local"]}}, "models": {"default": "mock/gemini-local"}}, f)
-            install_providers(tmp)
+            install_extension(tmp, "gemini")
             env = dict(os.environ, YAK_USER_PATH=tmp)
             for flags in ([], ["--no-stream"]):
                 before = len(requests)
