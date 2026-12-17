@@ -1,4 +1,4 @@
-"""Behavior tests for extensions/chatgpt driven over stdio with local mocks."""
+"""Behavior tests for the ChatGPT backend in extensions/providers with local mocks."""
 
 import base64
 import http.server
@@ -21,7 +21,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "extensions/chatgpt/main.py"
+PLUGIN = ROOT / "extensions/providers/main.py"
+CHATGPT_MODULE = ROOT / "extensions/providers/chatgpt.py"
 
 WRAPPER = (
     "import runpy, sys, webbrowser\n"
@@ -296,7 +297,7 @@ class ChatGPTPluginTests(unittest.TestCase):
         }
 
     def start_login(self):
-        reply = self.plugin.command("login", "")
+        reply = self.plugin.command("login", "chatgpt")
         self.assertNotIn("error", reply, reply)
         text = reply["result"]
         match = re.search(r"https://auth\.openai\.com/oauth/authorize\?\S+", text)
@@ -312,12 +313,12 @@ class ChatGPTPluginTests(unittest.TestCase):
 
     def test_initialize_declares_codex_responses_options_and_commands(self):
         providers = self.capabilities["providers"]
-        self.assertEqual(len(providers), 1)
-        self.assertEqual(providers[0]["kind"], "codex")
-        self.assertEqual(providers[0]["wire"], "responses")
-        self.assertNotIn("auth", providers[0])
+        self.assertEqual(len(providers), 2)
+        codex = next(p for p in providers if p["kind"] == "codex")
+        self.assertEqual(codex["wire"], "responses")
+        self.assertNotIn("auth", codex)
         self.assertEqual(
-            providers[0]["options"],
+            codex["options"],
             {
                 "force_stream": "true",
                 "strict_null_tools": "true",
@@ -473,7 +474,7 @@ class ChatGPTPluginTests(unittest.TestCase):
     def test_logout_cancels_a_pending_login(self):
         _, _, query = self.start_login()
         _, callback_url = self.callback(query)
-        reply = self.plugin.command("logout", "")
+        reply = self.plugin.command("logout", "chatgpt")
         self.assertNotIn("error", reply, reply)
         self.assertIn("cancelled the pending sign-in", reply["result"])
         # a late browser redirect finds no listener and writes no token
@@ -483,7 +484,7 @@ class ChatGPTPluginTests(unittest.TestCase):
         self.assertEqual(self.server.token_requests, [])
 
     def test_pending_login_expiry_closes_listener(self):
-        namespace = runpy.run_path(str(PLUGIN))
+        namespace = runpy.run_path(str(CHATGPT_MODULE))
         module = namespace["start_login"].__globals__
         with tempfile.TemporaryDirectory(prefix="yak-chatgpt-expiry-") as tmp:
             module["USER_DIR"] = tmp
@@ -541,7 +542,7 @@ class ChatGPTPluginTests(unittest.TestCase):
                 },
                 f,
             )
-        reply = self.plugin.command("logout", "")
+        reply = self.plugin.command("logout", "chatgpt")
         self.assertNotIn("error", reply, reply)
         text = reply["result"]
         self.assertIn("auth.json", text)
@@ -572,7 +573,7 @@ class ChatGPTPluginTests(unittest.TestCase):
                 },
                 f,
             )
-        reply = self.plugin.command("logout", "")
+        reply = self.plugin.command("logout", "chatgpt")
         self.assertNotIn("error", reply, reply)
         self.assertIn("left config.json providers.chatgpt untouched", reply["result"])
         config = self.read_json(self.config_file())
@@ -772,7 +773,7 @@ class ChatGPTPluginTests(unittest.TestCase):
             [{"id": "first", "context_window": 12345}],
         )
         cache_path = os.path.join(
-            self.user, "extensions", "chatgpt", "model_metadata.json"
+            self.user, "extensions", "providers", "chatgpt_metadata.json"
         )
         self.assertTrue(os.path.isfile(cache_path))
         self.assertEqual(

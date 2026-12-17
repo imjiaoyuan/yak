@@ -24,18 +24,18 @@ A commit is a review unit and a release note; both break when it sprawls.
 
 Run this before writing the commit:
 
-1. `git status` — name every modified file and tie it to a step of the task;
+1. `git status`: name every modified file and tie it to a step of the task;
    anything untied gets investigated or reverted, not committed.
-2. `git diff --stat` — a change 10x the subject's claim means the subject
+2. `git diff --stat`: a change 10x the subject's claim means the subject
    is wrong or the commit is two.
-3. `git diff --cached` after staging — the staged patch is the commit;
+3. `git diff --cached` after staging: the staged patch is the commit;
    the unstaged remainder is the next one.
 
 ## Fixing history
 
 - A bad tip is `git commit --amend`; anything older that must change is a
   rebase, and a rebase over pushed shared history needs the user's explicit
-  go-ahead first — ask, never force.
+  go-ahead first; ask, never force.
 
 ## See also
 

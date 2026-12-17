@@ -46,7 +46,7 @@ across extension reloads and replacements.
   and tool subset. The reply's last fenced ```json block (or a whole-body
   JSON object) is the state patch; fields outside `writes` are an error.
 - **tool**: `{"kind": "tool", "tool": "bash", "args": {"command": "ls"}, "writes": ["out"]}`
-  — args values map from state via `$.path` or stay literal; with `writes`
+  Args values map from state via `$.path` or stay literal; with `writes`
   the tool's raw output becomes that field.
 - **router**: `routes: [{"when": "<expr>", "to": "node"}]`, first match
   wins, `default` the fallback; a router on a cycle needs `max_iterations`
@@ -57,15 +57,15 @@ across extension reloads and replacements.
   branches' `join` or the parallel node's own edge.
 - **human**: parks the run (`prompt`, `choices`); continue with
   `/workflow answer <run> <value>` (or `/workflow resume <run> <value>`).
-  With `writes`, the answer lands in that field — `boolean` answers map
+  With `writes`, the answer lands in that field: `boolean` answers map
   approve/yes/true &c.
 - **subgraph**: `{"graph": "other", "input": {"k": "$.path"}, "output": {"field": "$.sub"}}`
-  — runs another graph as a child run and maps its final state back.
+  Runs another graph as a child run and maps its final state back.
 
 ## Routing expressions
 
 `$.path` reads, literals (`"str"`, `123`, `true`, `null`), comparisons
-(`==`, `!=`, `<`, `<=`, `>`, `>=` — ordering needs numbers), `and`, `or`,
+(`==`, `!=`, `<`, `<=`, `>`, `>=`, with ordering requiring numbers), `and`, `or`,
 `not` and parentheses. Nothing else executes.
 
 ## Runs and events

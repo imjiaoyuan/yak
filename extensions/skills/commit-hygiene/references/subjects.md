@@ -8,15 +8,15 @@ Good subjects name the user-visible change in imperative lowercase:
 
 Bad ones, and why:
 
-- `fix` — names nothing; a history search for the fix finds every commit.
-- `Fix Bug in EditTool` — capitalized and names the component file, not the
+- `fix`: names nothing; a history search for the fix finds every commit.
+- `Fix Bug in EditTool`: capitalized and names the component file, not the
   behavior; the release notes would read "Fix Bug in EditTool".
-- `update code + docs + tests` — three changes, one commit, and "update"
+- `update code + docs + tests`: three changes, one commit, and "update"
   is what git already knows from the diff.
-- `refactor: extract truncation helpers` — the prefix is noise in a
+- `refactor: extract truncation helpers`: the prefix is noise in a
   single-contributor repo and breaks the lowercase rule; the colon format
   belongs to convention-driven teams.
-- `it works now` — describes the author's relief, not the change.
+- `it works now`: describes the author's relief, not the change.
 
 The borderline case: a change touching code and its docs in the same motion
 (one behavior, both halves) is *one* commit. A change touching two behaviors

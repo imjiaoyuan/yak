@@ -72,7 +72,7 @@ Ask yak to search first, for example: “Find the PDB capability for obtaining a
 
 The model-facing tools are:
 
-- `bioinformatics_search`: optional `query` (up to 2,000 characters), `provider`, `limit` (default 8, range 1–100), and `offset` (default 0, range 0–1,000,000). Returns a ranked page of matching capabilities, full argument schemas, mutation flags, total count and a truncation flag. Constraint documents are included once per provider represented on the page; an explicit provider filter returns that provider's docs even when no tools match. Pages are shortened as needed to fit the output budget without dropping schemas or constraints. Continue with the returned `next_offset` (null at the end), rather than adding the requested limit to `offset`. It performs no network requests.
+- `bioinformatics_search`: optional `query` (up to 2,000 characters), `provider`, `limit` (default 8, range 1 to 100), and `offset` (default 0, range 0 to 1,000,000). Returns a ranked page of matching capabilities, full argument schemas, mutation flags, total count and a truncation flag. Constraint documents are included once per provider represented on the page; an explicit provider filter returns that provider's docs even when no tools match. Pages are shortened as needed to fit the output budget without dropping schemas or constraints. Continue with the returned `next_offset` (null at the end), rather than adding the requested limit to `offset`. It performs no network requests.
 - `bioinformatics_call`: required `provider`, `tool` and `arguments`. Validates the provider/tool allowlist and argument schema before calling the provider function.
 
 Example call arguments:

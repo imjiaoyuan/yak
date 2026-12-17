@@ -79,7 +79,7 @@ def check_responses(binary):
                 f.write("fixture contents\n")
             with open(os.path.join(tmp, "config.json"), "w") as f:
                 json.dump({"providers": {"mock": {"kind": "responses", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "local-test-key", "models": ["local-model"]}}, "models": {"default": "mock/local-model"}}, f)
-            install_extension(tmp, "chatgpt")
+            install_extension(tmp, "providers")
             for flags in ([], ["--no-stream"]):
                 before = len(requests)
                 result = subprocess.run([binary, "--json", "--no-session", *flags, "read sample.txt"],
@@ -153,7 +153,7 @@ def check_gemini(binary):
                 f.write("fixture contents\n")
             with open(os.path.join(tmp, "config.json"), "w") as f:
                 json.dump({"providers": {"mock": {"kind": "gemini", "base_url": f"http://127.0.0.1:{server.server_port}/v1beta", "api_key": "local-test-key", "models": ["gemini-local"]}}, "models": {"default": "mock/gemini-local"}}, f)
-            install_extension(tmp, "gemini")
+            install_extension(tmp, "providers")
             env = dict(os.environ, YAK_USER_PATH=tmp)
             for flags in ([], ["--no-stream"]):
                 before = len(requests)
