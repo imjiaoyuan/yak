@@ -468,9 +468,13 @@ def main():
     user_ext = os.path.join(user, "extensions")
     os.makedirs(user_ext, exist_ok=True)
     for extension in ("status", "export"):
-        shutil.copyfile(os.path.join(here, "extensions", extension),
-                        os.path.join(user_ext, extension))
-        os.chmod(os.path.join(user_ext, extension), 0o755)
+        src = os.path.join(here, "extensions", extension)
+        dst = os.path.join(user_ext, extension)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o755)
     os.makedirs(os.path.join(user_ext, "commands"))
     shutil.copyfile(os.path.join(here, "extensions", "commands", "main.py"),
                     os.path.join(user_ext, "commands", "main.py"))
@@ -681,12 +685,13 @@ def main():
     assert " · ".encode() in screen, "/status must preserve Unicode text"
     assert b"\\n" not in screen and b"\\u00b7" not in screen, \
         f"/status must not print JSON escapes: {screen[-1600:]!r}"
-    exported = os.path.join(user, "exported.md")
+    exported = os.path.join(work, "exported.md")
     with OUT_lock:
         OUT.clear()
-    send(fd, ("/export " + exported).encode() + b"\r")
-    read_until_after(fd, rb"exported 01localresumeprobe0000000",
-                     rb"\x1b\[1m>\x1b\[0m ")
+    send(fd, b"/export exported.md\r")
+    # the reply is the written path, so wait for the resolved path under the
+    # work directory (the typed relative name alone is only the echo)
+    read_until_after(fd, exported.encode(), rb"\x1b\[1m>\x1b\[0m ")
     assert os.path.exists(exported), f"no export written; screen: {out_bytes()[-800:]!r}"
     md = open(exported).read()
     assert md.startswith("# local session marker"), f"export: {md[:200]!r}"

@@ -448,7 +448,7 @@ fn compact_surface(names: &[String]) -> String {
 }
 
 const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/clear", "/exit", "/model", "/resume", "/tree", "/export", "/reload",
+    "/help", "/clear", "/exit", "/model", "/resume", "/tree", "/reload",
 ];
 
 /// Whether the line opens with a path rather than a command name. The first
@@ -878,7 +878,7 @@ fn path_files(word: &str, cwd: &str) -> Vec<String> {
 }
 
 /// Handle a /command. Returns true when the REPL should exit.
-fn command_context(session: &Session) -> serde_json::Value {
+pub(crate) fn command_context(session: &Session) -> serde_json::Value {
     session.context_json()
 }
 
@@ -907,7 +907,6 @@ fn repl_command(
                 "/model         switch model and thinking effort, saved as the global default",
                 "/resume [ID]   load a past session (id/prefix, or pick)",
                 "/tree          jump between branches of this session",
-                "/export [PATH] write this conversation to markdown",
                 "/clear         fresh session",
                 "/reload        reload skills/extensions",
                 "/exit          quit",
@@ -993,25 +992,6 @@ fn repl_command(
                 eprintln!("Error: {e}");
             }
         }
-        "/export" => match session.conversation_id.clone() {
-            Some(cid) => {
-                let path = (!arg.is_empty()).then_some(arg);
-                match crate::core::export::export_thread(&cid, &session.cwd, path) {
-                    Ok(path) => eprintln!(
-                        "{}exported {cid} → {}{}",
-                        crate::theme::err().dim,
-                        path.display(),
-                        crate::theme::err().reset
-                    ),
-                    Err(e) => eprintln!("Error: {e}"),
-                }
-            }
-            None => eprintln!(
-                "{}no session yet — nothing to export{}",
-                crate::theme::err().dim,
-                crate::theme::err().reset
-            ),
-        },
         "/reload" => {
             // incremental: residents whose files did not change keep running
             // (state, live progress and children survive), only new, changed
@@ -1430,9 +1410,7 @@ mod tests {
         ] {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
-        for kept in [
-            "model", "resume", "clear", "reload", "tree", "export", "help", "exit",
-        ] {
+        for kept in ["model", "resume", "clear", "reload", "tree", "help", "exit"] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }
     }

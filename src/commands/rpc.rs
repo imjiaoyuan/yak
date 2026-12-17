@@ -1411,22 +1411,36 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             true
         }
         Command::ExportHtml { id, path } => {
-            match rpc.session.conversation_id.as_deref() {
-                Some(cid) => {
-                    match crate::core::export::export_html_thread(
-                        cid,
-                        &rpc.session.cwd,
-                        path.as_deref(),
-                    ) {
-                        Ok(written) => respond(
-                            id.as_deref(),
-                            "export_html",
-                            serde_json::json!({"path": written.display().to_string()}),
-                        ),
-                        Err(e) => respond_err(id.as_deref(), "export_html", &e),
-                    }
+            if rpc.session.conversation_id.is_none() {
+                respond_err(id.as_deref(), "export_html", "no session yet");
+                return true;
+            }
+            let Some(ext) = rpc.session.extensions.command_owner("export") else {
+                respond_err(
+                    id.as_deref(),
+                    "export_html",
+                    "export needs the export plugin (copy extensions/export into ~/.yak/extensions/)",
+                );
+                return true;
+            };
+            let args = match path.as_deref() {
+                Some(path) => format!("--html {path}"),
+                None => "--html".to_string(),
+            };
+            let context = crate::agent::repl::command_context(&rpc.session);
+            match ext.run_command("export", &args, Some(&context)) {
+                Ok(reply) => {
+                    let text = match reply.as_str() {
+                        Some(text) => text.to_string(),
+                        None => crate::jsonfmt::dumps_indent(&reply, 2),
+                    };
+                    respond(
+                        id.as_deref(),
+                        "export_html",
+                        serde_json::json!({"path": text}),
+                    );
                 }
-                None => respond_err(id.as_deref(), "export_html", "no session yet"),
+                Err(e) => respond_err(id.as_deref(), "export_html", &e),
             }
             true
         }
