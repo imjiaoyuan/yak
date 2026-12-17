@@ -1082,6 +1082,8 @@ fn background_compaction_summary_is_reused_when_due() {
     let stop2 = stop.clone();
     let summaries2 = summaries.clone();
     let mains2 = mains.clone();
+    let summaries_done = std::sync::Arc::new(AtomicUsize::new(0));
+    let summaries_done2 = summaries_done.clone();
     let server = std::thread::spawn(move || {
         while !stop2.load(Ordering::SeqCst) {
             let (mut c, _) = match listener.accept() {
@@ -1094,6 +1096,7 @@ fn background_compaction_summary_is_reused_when_due() {
             };
             let summaries = summaries2.clone();
             let mains = mains2.clone();
+            let summaries_done = summaries_done2.clone();
             std::thread::spawn(move || {
                 let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut raw = Vec::new();
@@ -1129,6 +1132,20 @@ fn background_compaction_summary_is_reused_when_due() {
                     let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
                     format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
                 } else {
+                    // the first main round must not outrun the background
+                    // summarizer on a loaded runner: hold it until the summary
+                    // response is on the wire, then give the worker a moment
+                    // to hand its result to the loop
+                    if mains.load(Ordering::SeqCst) == 0 {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while summaries_done.load(Ordering::SeqCst) == 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                     let round = mains.fetch_add(1, Ordering::SeqCst);
                     if round == 0 {
                         let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
@@ -1150,6 +1167,9 @@ fn background_compaction_summary_is_reused_when_due() {
                     )
                     .as_bytes(),
                 );
+                if is_summary {
+                    summaries_done.fetch_add(1, Ordering::SeqCst);
+                }
             });
         }
     });
@@ -2925,6 +2945,8 @@ fn applied_background_compaction_records_summary_usage_once() {
     let stop2 = stop.clone();
     let summaries2 = summaries.clone();
     let mains2 = mains.clone();
+    let summaries_done = std::sync::Arc::new(AtomicUsize::new(0));
+    let summaries_done2 = summaries_done.clone();
     let server = std::thread::spawn(move || {
         while !stop2.load(Ordering::SeqCst) {
             let (mut c, _) = match listener.accept() {
@@ -2937,6 +2959,7 @@ fn applied_background_compaction_records_summary_usage_once() {
             };
             let summaries = summaries2.clone();
             let mains = mains2.clone();
+            let summaries_done = summaries_done2.clone();
             std::thread::spawn(move || {
                 let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut raw = Vec::new();
@@ -2975,6 +2998,20 @@ fn applied_background_compaction_records_summary_usage_once() {
                     });
                     format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
                 } else {
+                    // the first main round must not outrun the background
+                    // summarizer on a loaded runner: hold it until the summary
+                    // response is on the wire, then give the worker a moment
+                    // to hand its result to the loop
+                    if mains.load(Ordering::SeqCst) == 0 {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while summaries_done.load(Ordering::SeqCst) == 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                     let round = mains.fetch_add(1, Ordering::SeqCst);
                     if round == 0 {
                         let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
@@ -2998,6 +3035,9 @@ fn applied_background_compaction_records_summary_usage_once() {
                     )
                     .as_bytes(),
                 );
+                if is_summary {
+                    summaries_done.fetch_add(1, Ordering::SeqCst);
+                }
             });
         }
     });
@@ -3071,6 +3111,8 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
     let stop2 = stop.clone();
     let summaries2 = summaries.clone();
     let mains2 = mains.clone();
+    let summaries_done = std::sync::Arc::new(AtomicUsize::new(0));
+    let summaries_done2 = summaries_done.clone();
     let server = std::thread::spawn(move || {
         while !stop2.load(Ordering::SeqCst) {
             let (mut c, _) = match listener.accept() {
@@ -3083,6 +3125,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
             };
             let summaries = summaries2.clone();
             let mains = mains2.clone();
+            let summaries_done = summaries_done2.clone();
             std::thread::spawn(move || {
                 let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut raw = Vec::new();
@@ -3134,6 +3177,20 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
                         )
                     }
                 } else {
+                    // the first main round must not outrun the background
+                    // summarizer on a loaded runner: hold it until the summary
+                    // response is on the wire, then give the worker a moment
+                    // to hand its result to the loop
+                    if mains.load(Ordering::SeqCst) == 0 {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while summaries_done.load(Ordering::SeqCst) == 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                     let round = mains.fetch_add(1, Ordering::SeqCst);
                     let payload = if round == 0 {
                         let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
@@ -3155,6 +3212,9 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
                     )
                 };
                 let _ = c.write_all(response.as_bytes());
+                if is_summary {
+                    summaries_done.fetch_add(1, Ordering::SeqCst);
+                }
             });
         }
     });
