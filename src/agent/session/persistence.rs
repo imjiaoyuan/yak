@@ -202,6 +202,9 @@ pub(crate) fn event_json(u: &AgentUpdate) -> serde_json::Value {
         AgentUpdate::StreamRecovered { chars, error } => {
             serde_json::json!({"type": "stream_recovered", "chars": chars, "error": error})
         }
+        AgentUpdate::StreamContinued { chars, error } => {
+            serde_json::json!({"type": "stream_continued", "chars": chars, "error": error})
+        }
         AgentUpdate::ToolResultsPruned { count } => {
             serde_json::json!({"type": "tool_results_pruned", "count": count})
         }

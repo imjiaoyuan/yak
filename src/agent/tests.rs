@@ -484,18 +484,31 @@ fn read_request(c: &mut std::net::TcpStream) {
     crate::core::testutil::read_request(c)
 }
 
-/// A dropped reply stays in the failed round; no synthetic user turn follows.
+/// A stream cut after answer text began keeps the partial as a real
+/// assistant message and the run continues from it: the next request ends
+/// with that message and a continuation note, and the final text is the
+/// whole answer.
 #[test]
-fn a_dropped_stream_keeps_its_partial_answer_without_continuing() {
+fn a_cut_after_answer_text_continues_from_the_partial_answer() {
     let first = "data: {\"choices\":[{\"delta\":{\"content\":\"partial ans\",\"reasoning_content\":\"plan before answer\"}}]}\n\n".into();
-    let (result, requests, _) = stream_recovery_fixture(vec![first]);
-    let failure = result.err().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(failure.final_text, "partial ans");
-    assert_eq!(failure.history.len(), 2);
+    let second =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"wer rests here\"}}]}\n\ndata: [DONE]\n\n"
+            .into();
+    let (outcome, requests, _) = stream_recovery_fixture(vec![first, second]);
+    let outcome = outcome.expect("a cut after answer text must continue, not fail");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(outcome.final_text, "partial answer rests here");
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let (kept, note) = (&messages[messages.len() - 2], messages.last().unwrap());
+    assert_eq!(kept["role"], "assistant");
+    assert_eq!(kept["content"], "partial ans");
+    assert_eq!(note["role"], "user");
     assert!(
-        matches!(&failure.history[1], Msg::Assistant { text, reasoning, .. }
-        if text == "partial ans" && reasoning.as_deref() == Some("plan before answer"))
+        note["content"]
+            .as_str()
+            .unwrap()
+            .contains("Continue exactly where"),
+        "{note}"
     );
 }
 
@@ -692,8 +705,12 @@ fn a_reasoning_only_cut_stops_resending_at_two_and_keeps_the_last_thinking() {
 
 #[test]
 fn tools_from_a_dropped_stream_are_never_executed() {
+    // a fatal error inside the same stream keeps the interrupted call as a
+    // recorded, never-executed tool result
     let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pending","function":{"name":"probe","arguments":"{\"unfinished\":"}}]}}]});
-    let (result, requests, executed) = stream_recovery_fixture(vec![format!("data: {chunk}\n\n")]);
+    let body =
+        format!("data: {chunk}\n\ndata: {{\"error\":{{\"message\":\"provider refused\"}}}}\n\n");
+    let (result, requests, executed) = stream_recovery_fixture(vec![body]);
     let outcome = result.err().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(executed, 0);
@@ -703,6 +720,103 @@ fn tools_from_a_dropped_stream_are_never_executed() {
     assert!(
         matches!(&outcome.history[2], Msg::ToolResult { content, .. } if content.contains("not executed"))
     );
+}
+
+/// A cut inside a tool call's arguments has shown nothing a replay could
+/// duplicate (a call is only displayed once complete): the request is resent
+/// unchanged and the fragments never run.
+#[test]
+fn a_cut_inside_tool_call_arguments_is_resent_without_the_fragments() {
+    let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pending","function":{"name":"probe","arguments":"{\"unfinished\":"}}]}}]});
+    let retry =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"fresh answer\"}}]}\n\ndata: [DONE]\n\n";
+    let (outcome, requests, executed) =
+        stream_recovery_fixture(vec![format!("data: {chunk}\n\n"), retry.into()]);
+    let outcome = outcome.expect("a cut inside a tool call is resent");
+    assert_eq!(executed, 0);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["messages"], requests[1]["messages"]);
+    assert_eq!(outcome.final_text, "fresh answer");
+}
+
+/// A gateway that keeps cutting after answer text gets two automatic
+/// continuations; the third cut surfaces with every kept partial and the
+/// whole answer so far as the final text.
+#[test]
+fn partial_continuations_stop_at_two_and_surface_the_last_cut() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    let server = std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let n = hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut c = conn;
+            read_request(&mut c);
+            // the `stream: Peer disconnected` shape: a content-length past
+            // what is sent, then the socket closes
+            let body =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"part {n} \"}}}}]}}\n\n");
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len() + 40
+            );
+            if n == 2 {
+                break;
+            }
+        }
+    });
+    let model = mock_model(port);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let opts = test_opts();
+    let mut continued = Vec::new();
+    let mut update = |event| {
+        if let AgentUpdate::StreamContinued { chars, .. } = event {
+            continued.push(chars);
+        }
+    };
+    let failure = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut update,
+            on_round_start: &mut || {},
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
+            steer: &mut || None,
+        },
+    )
+    .err()
+    .expect("two continuations, then the cut is surfaced");
+    server.join().unwrap();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(continued, vec![7, 7], "each continuation kept its partial");
+    assert_eq!(failure.final_text, "part 0 part 1 part 2 ");
+    assert!(
+        failure.message.starts_with("stream: ")
+            && failure
+                .message
+                .contains("partial output kept; send `continue` to resume"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.history.len(), 6, "{:?}", failure.history);
+    assert!(matches!(
+        &failure.history[5],
+        Msg::Assistant { text, tool_calls, .. } if text == "part 2 " && tool_calls.is_empty()
+    ));
+    assert!(matches!(
+        &failure.history[4],
+        Msg::User { text, .. } if text.contains("Continue exactly where")
+    ));
 }
 
 #[test]

@@ -80,6 +80,14 @@ pub enum AgentUpdate {
         chars: usize,
         error: String,
     },
+    /// a stream dropped after answer text began: the partial answer is kept
+    /// as a real assistant message and the run continues from it with a
+    /// continuation turn. `chars` is the kept answer's length (bounded per
+    /// run)
+    StreamContinued {
+        chars: usize,
+        error: String,
+    },
     /// oversized tool results were replaced by head+marker+tail views to
     /// relieve context pressure (the full text stays in the session log)
     ToolResultsPruned {
@@ -297,6 +305,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // a prefix that was rewritten under it.
     let mut cache_stable: Option<usize> = usable_anchor(opts.cache_anchor, history.len());
     let mut final_text = String::new();
+    // answer text kept from dropped streams earlier in this run: the final
+    // text of a continued task is the whole answer, not its last segment
+    let mut continued_prefix = String::new();
     let mut interrupted = false;
     // Stream failures before any output may retry unchanged. Bound these
     // separately from transport retries so an empty stream cannot loop.
@@ -307,6 +318,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // gateway that always cuts it would otherwise run to the same cap.
     let mut reasoning_recoveries = 0;
     const MAX_REASONING_RECOVERIES: usize = 2;
+    // A cut after answer text began continues from the kept partial answer
+    // instead of stopping the task; bounded so a gateway that cuts every
+    // few seconds still ends the run with the partial output preserved.
+    let mut partial_continues = 0;
+    const MAX_PARTIAL_CONTINUES: usize = 2;
+    const CONTINUATION_NOTE: &str = "The connection dropped mid-answer. Continue exactly where \
+         the previous message stopped; do not repeat what was already written.";
 
     opts.hooks.fire(
         "agent_start",
@@ -541,7 +559,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     history.push(pending.take().expect("checked above"));
                 }
                 if round.has_output() {
-                    final_text = round.text.clone();
+                    final_text = format!("{continued_prefix}{}", round.text);
                     round.keep_partial(&mut history, opts.reasoning.clone());
                 }
                 on_round_end(&history[round_start..], round.usage);
@@ -582,28 +600,30 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             let recoverable_stream = crate::providers::is_truncation(&e)
                 || e.starts_with("stream: ")
                 || e.starts_with("stream idle ");
-            // Thinking alone is not output the user acts on: with no answer
-            // text and no tool call, a replay duplicates nothing on screen.
-            // This is the shape of a gateway cutting a thinking model's long
-            // reasoning stream; the empty-stream case is a cut before the
-            // first byte of its answer.
-            let reasoning_only = round.reasoning_only();
-            let within_budget = if reasoning_only {
+            // Nothing a replay could duplicate on screen: the cut landed in
+            // the reasoning phase or inside a tool call's arguments (a call
+            // is only shown once it is complete), so the request can go out
+            // again exactly as it stood. A cut after answer text began
+            // instead continues from the kept partial answer.
+            let no_visible_output = round.text.is_empty();
+            let thinking_cut = round.reasoning.is_some() || round.reasoning_meta.is_some();
+            let within_budget = if !no_visible_output {
+                partial_continues < MAX_PARTIAL_CONTINUES
+            } else if thinking_cut {
                 reasoning_recoveries < MAX_REASONING_RECOVERIES
             } else {
                 recoveries < MAX_STREAM_RECOVERIES
             };
-            if !recoverable_stream || (round.has_output() && !reasoning_only) || !within_budget {
+            if !recoverable_stream || !within_budget {
                 drain_background_usage(&mut background_summary, on_update);
                 // Output already received belongs to this failed round. Save
-                // it and surface the error; do not invent another user
-                // request.
+                // it and surface the error; the user decides what follows.
                 if has_pending {
                     history.push(pending.take().expect("checked above"));
                 }
                 let kept = round.has_output();
                 if kept {
-                    final_text = round.text.clone();
+                    final_text = format!("{continued_prefix}{}", round.text);
                     round.keep_partial(&mut history, opts.reasoning.clone());
                 }
                 let message = if kept && recoverable_stream {
@@ -619,7 +639,42 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     usage: round.usage,
                 });
             }
-            if reasoning_only {
+            if !no_visible_output {
+                // Answer text began: keep it as a real assistant message and
+                // continue from it. Unfinished tool calls are dropped rather
+                // than recorded as not executed: the model re-issues them
+                // whole on the continuation round.
+                partial_continues += 1;
+                if let Some(message) = pending.take() {
+                    history.push(message);
+                }
+                let kept_chars = round.text.chars().count();
+                continued_prefix.push_str(&round.text);
+                history.push(Msg::Assistant {
+                    text: round.text.clone(),
+                    tool_calls: Vec::new(),
+                    reasoning: round.reasoning.clone(),
+                    reasoning_meta: round.reasoning_meta.clone(),
+                    effort: opts.reasoning.clone(),
+                });
+                // a usage report on the cut stream covered the request's
+                // prompt; the kept partial is the tail the next estimate
+                // prices from its text
+                if round.usage.is_some() {
+                    usage_marker = round.usage.map(|u| (history.len(), u));
+                }
+                on_round_end(&history[round_start..], round.usage);
+                on_update(AgentUpdate::StreamContinued {
+                    chars: kept_chars,
+                    error: e,
+                });
+                pending = Some(Msg::User {
+                    text: CONTINUATION_NOTE.to_string(),
+                    attachments: Vec::new(),
+                });
+                continue;
+            }
+            if thinking_cut {
                 reasoning_recoveries += 1;
             } else {
                 recoveries += 1;
@@ -655,7 +710,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             reasoning_meta: round.reasoning_meta,
             effort: opts.reasoning.clone(),
         });
-        final_text = text;
+        final_text = format!("{continued_prefix}{text}");
         last_usage.set(usage);
         // u.input covers the request's prompt and u.output the assistant just
         // pushed, so the report covers the whole history: everything the next
@@ -835,14 +890,6 @@ impl Round {
             || self.reasoning.is_some()
             || self.reasoning_meta.is_some()
             || !self.tool_calls.is_empty()
-    }
-
-    /// Thinking (or its metadata) arrived, but no answer text and no tool
-    /// call: nothing a replay could duplicate on screen.
-    fn reasoning_only(&self) -> bool {
-        self.text.is_empty()
-            && self.tool_calls.is_empty()
-            && (self.reasoning.is_some() || self.reasoning_meta.is_some())
     }
 
     /// Keep received state together, including native signed tool parts.
