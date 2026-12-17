@@ -446,7 +446,7 @@ fn a_task_without_a_model_fails_loudly() {
         Ok(_) => panic!("no model must refuse the task"),
         Err(e) => e,
     };
-    assert!(err.contains("/login"), "the error points at /login: {err}");
+    assert!(err.contains("/model"), "the error points at /model: {err}");
 }
 
 /// A conversation carried into the next task names the cache anchor for

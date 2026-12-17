@@ -25,7 +25,7 @@ pub fn cascade_model_picker(
     let cfg = config::load();
     if cfg.providers.is_empty() {
         eprintln!(
-            "{}no models available (run /login){}",
+            "{}no models available (configure a provider){}",
             crate::theme::err().dim,
             crate::theme::err().reset
         );

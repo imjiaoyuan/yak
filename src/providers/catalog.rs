@@ -1,35 +1,14 @@
-//! Provider preset catalog and data-driven vendor profiles. The data lives in
-//! `catalog.json` beside this file: preset ids, endpoints and env vars; retired
-//! URL rewrites; model-list URL overrides; generic default options/headers per
-//! host/kind/model pattern; and image-capability heuristics. Core only parses
-//! and matches the data — no vendor-specific branches live in Rust here.
+//! Data-driven vendor profiles. The data lives in `catalog.json` beside this
+//! file: retired URL rewrites; model-list URL overrides; generic default
+//! options/headers per host/kind/model pattern; and image-capability
+//! heuristics. Core only parses and matches the data — no vendor-specific
+//! branches live in Rust here.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::Value;
-
-/// One catalogued provider.
-pub struct Entry {
-    pub id: &'static str,
-    /// our adapter kind: openai-compat | anthropic | responses
-    pub kind: &'static str,
-    /// the endpoint the request paths hang off, any version segment
-    /// included: the adapters glue `/chat/completions` or `/v1/messages`
-    /// onto it verbatim, they never insert a version themselves
-    pub base_url: &'static str,
-    /// the conventional env var for the API key
-    pub env: &'static str,
-}
-
-#[derive(Deserialize)]
-struct RawEntry {
-    id: String,
-    kind: String,
-    base_url: String,
-    env: String,
-}
 
 #[derive(Deserialize)]
 struct Rewrite {
@@ -68,7 +47,6 @@ struct ImageHeuristics {
 
 #[derive(Deserialize)]
 struct RawCatalog {
-    presets: Vec<RawEntry>,
     base_url_rewrites: Vec<Rewrite>,
     models_url_overrides: Vec<ModelsUrlOverride>,
     profiles: Vec<Profile>,
@@ -76,7 +54,6 @@ struct RawCatalog {
 }
 
 struct Catalog {
-    presets: Vec<Entry>,
     base_url_rewrites: Vec<Rewrite>,
     models_url_overrides: Vec<ModelsUrlOverride>,
     profiles: Vec<Profile>,
@@ -142,29 +119,13 @@ impl Catalog {
 static DATA: LazyLock<Catalog> = LazyLock::new(|| {
     let raw: RawCatalog = serde_json::from_str(include_str!("catalog.json"))
         .expect("provider catalog data is valid JSON");
-    let presets = raw
-        .presets
-        .into_iter()
-        .map(|entry| Entry {
-            id: Box::leak(entry.id.into_boxed_str()),
-            kind: Box::leak(entry.kind.into_boxed_str()),
-            base_url: Box::leak(entry.base_url.into_boxed_str()),
-            env: Box::leak(entry.env.into_boxed_str()),
-        })
-        .collect();
     Catalog {
-        presets,
         base_url_rewrites: raw.base_url_rewrites,
         models_url_overrides: raw.models_url_overrides,
         profiles: raw.profiles,
         image_heuristics: raw.image_heuristics,
     }
 });
-
-/// Every catalogued provider preset.
-pub fn all() -> &'static [Entry] {
-    &DATA.presets
-}
 
 /// Generic default options/headers for a `(kind, base_url, model_id)` from the
 /// data profiles: later matching profiles override earlier entries. Header
@@ -217,8 +178,8 @@ pub(super) fn current_base_url<'a>(kind: &str, base_url: &'a str) -> &'a str {
     base_url
 }
 
-/// Console protocol presets share one plan model list; other providers use
-/// the protocol's ordinary `/models` or Anthropic `/v1/models` path.
+/// Console protocol URLs share one plan model list; other providers use the
+/// protocol's ordinary `/models` or Anthropic `/v1/models` path.
 pub fn models_url(kind: &str, base_url: &str) -> String {
     let base_url = current_base_url(kind, base_url).trim_end_matches('/');
     for entry in &DATA.models_url_overrides {
@@ -251,8 +212,7 @@ pub fn fetch_models_url(
     (url, headers)
 }
 
-/// Fetch a provider's model list (OpenAI-compatible `/models` endpoint); the
-/// wizard offers what the endpoint actually serves.
+/// Fetch a provider's model list (OpenAI-compatible `/models` endpoint).
 pub(crate) fn fetch_model_list(
     url: &str,
     headers: &[(String, String)],
@@ -298,24 +258,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn console_protocol_presets_share_the_plan_model_list() {
-        for entry in all().iter().filter(|e| e.id.starts_with("opencode")) {
-            let expected = if entry.id.starts_with("opencode-go") {
-                "https://opencode.ai/inference/go/v1/models"
-            } else {
-                "https://opencode.ai/inference/v1/models"
-            };
-            assert_eq!(
-                models_url(entry.kind, entry.base_url),
-                expected,
-                "{}",
-                entry.id
-            );
+    fn console_protocol_urls_share_the_plan_model_list() {
+        for (kind, base_url, expected) in [
+            (
+                "openai-compat",
+                "https://opencode.ai/inference/go/openai/v1",
+                "https://opencode.ai/inference/go/v1/models",
+            ),
+            (
+                "anthropic",
+                "https://opencode.ai/inference/go/anthropic",
+                "https://opencode.ai/inference/go/v1/models",
+            ),
+            (
+                "openai-compat",
+                "https://opencode.ai/inference/openai/v1",
+                "https://opencode.ai/inference/v1/models",
+            ),
+            (
+                "anthropic",
+                "https://opencode.ai/inference/anthropic",
+                "https://opencode.ai/inference/v1/models",
+            ),
+        ] {
+            assert_eq!(models_url(kind, base_url), expected, "{base_url}");
         }
     }
 
     #[test]
-    fn retired_presets_resolve_to_current_endpoints_without_touching_custom_urls() {
+    fn retired_urls_resolve_to_current_endpoints_without_touching_custom_urls() {
         for (kind, old, current) in [
             (
                 "openai-compat",
@@ -371,100 +342,6 @@ mod tests {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
-    }
-
-    #[test]
-    fn every_catalogued_base_url_is_requestable() {
-        // a URL with a space reaches ureq as "http: invalid uri character",
-        // which the wizard only reports as a failed model fetch — every row
-        // must be a URL the /models request can actually be built from
-        for entry in all() {
-            assert!(
-                entry.base_url.starts_with("http://") || entry.base_url.starts_with("https://"),
-                "{}: not an http(s) url: {}",
-                entry.id,
-                entry.base_url
-            );
-            assert!(
-                !entry.base_url.contains(char::is_whitespace),
-                "{}: base url contains whitespace: {}",
-                entry.id,
-                entry.base_url
-            );
-            let url = models_url(entry.kind, entry.base_url);
-            assert!(
-                !url.contains(char::is_whitespace),
-                "{}: models url contains whitespace: {}",
-                entry.id,
-                url
-            );
-        }
-    }
-
-    #[test]
-    fn the_zai_family_points_at_the_coding_endpoints() {
-        let url_of = |id: &str| {
-            all()
-                .iter()
-                .find(|e| e.id == id)
-                .unwrap_or_else(|| panic!("missing catalog entry {id}"))
-                .base_url
-        };
-        assert_eq!(url_of("zai"), "https://api.z.ai/api/coding/paas/v4");
-        assert_eq!(
-            url_of("zai-coding-cn"),
-            "https://open.bigmodel.cn/api/coding/paas/v4"
-        );
-        assert_eq!(url_of("zhipu"), "https://open.bigmodel.cn/api/paas/v4");
-    }
-
-    #[test]
-    fn a_row_whose_endpoint_is_versioned_carries_the_version() {
-        // the adapters glue "/models" and "/chat/completions" onto base_url,
-        // so a row whose endpoint lives under a version segment must carry
-        // it: without it the wizard's probe answers 404, which is how
-        // mistral, fireworks, kimi-coding and vercel-ai-gateway shipped
-        let models = |id: &str| {
-            let entry = all()
-                .iter()
-                .find(|e| e.id == id)
-                .unwrap_or_else(|| panic!("missing catalog entry {id}"));
-            models_url(entry.kind, entry.base_url)
-        };
-        for (id, expected) in [
-            ("ant-ling", "https://api.ant-ling.com/v1/models"),
-            ("mistral", "https://api.mistral.ai/v1/models"),
-            ("fireworks", "https://api.fireworks.ai/inference/v1/models"),
-            ("kimi-coding", "https://api.kimi.com/coding/v1/models"),
-            (
-                "vercel-ai-gateway",
-                "https://ai-gateway.vercel.sh/v1/models",
-            ),
-            ("meta", "https://api.meta.ai/v1/models"),
-            ("siliconflow-com", "https://api.siliconflow.com/v1/models"),
-            ("opencode", "https://opencode.ai/inference/v1/models"),
-            (
-                "opencode-anthropic",
-                "https://opencode.ai/inference/v1/models",
-            ),
-        ] {
-            assert_eq!(models(id), expected, "{id}");
-        }
-    }
-
-    #[test]
-    fn an_anthropic_row_does_not_repeat_the_version_segment() {
-        // models_url appends /v1/models for the anthropic kind, and the
-        // messages adapter appends /v1/messages the same way, so a row that
-        // already ends in /v1 would be requested at .../v1/v1/...
-        for entry in all().iter().filter(|e| e.kind == "anthropic") {
-            assert!(
-                !entry.base_url.trim_end_matches('/').ends_with("/v1"),
-                "{}: anthropic base url already carries the version: {}",
-                entry.id,
-                entry.base_url
-            );
-        }
     }
 
     #[test]
