@@ -539,16 +539,21 @@ impl Session {
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamRecovered { chars, error } => {
-                    // Only failures before any output can retry automatically.
-                    debug_assert_eq!(chars, 0);
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
-                    let what = "no output received, retrying";
+                    // `chars` is thinking received and discarded: the cut
+                    // landed in the reasoning phase, before any answer text
+                    // or tool call a replay could duplicate
+                    let what = if chars == 0 {
+                        "no output received".to_string()
+                    } else {
+                        format!("thinking cut off ({chars} chars)")
+                    };
                     if crate::providers::is_truncation(&error) {
                         // the transport closed cleanly but the provider never
                         // said it was done: that is a warning about the answer
                         // on screen, not a failed link like a mid-stream drop
-                        eprintln!("{}! {error}; {what}{}", p.red, p.reset);
+                        eprintln!("{}! {error}; {what}, retrying{}", p.red, p.reset);
                     } else {
                         eprintln!(
                             "{}{}stream dropped ({error}) — {what}{}",
