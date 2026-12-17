@@ -73,7 +73,9 @@ pub fn build_body(
     // request's level ends the input, so the prefix stays byte-identical
     // across a `/thinking` change. The ChatGPT Codex channel rejects the
     // items and never asks for the mechanism.
-    let mid_convo = m.kind != "codex" && super::mid_convo_effort(m) && input.reasoning.is_some();
+    let mid_convo = !super::behavior_flag(m, "disable_mid_convo_effort")
+        && super::mid_convo_effort(m)
+        && input.reasoning.is_some();
     let push_configuration_update = |items: &mut Vec<Value>, level: &str| {
         items.push(json!({
             "type": "configuration_update",
@@ -202,7 +204,7 @@ pub fn build_body(
     let mut body = json!({
         "model": m.model_id,
         "input": items,
-        "stream": if m.kind == "codex" { true } else { stream },
+        "stream": if super::behavior_flag(m, "force_stream") { true } else { stream },
         "store": false,
         "instructions": input.system.unwrap_or("You are a helpful assistant."),
     });
@@ -217,7 +219,7 @@ pub fn build_body(
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.parameters,
-                        "strict": if m.kind == "codex" { Value::Null } else { json!(false) },
+                        "strict": if super::behavior_flag(m, "strict_null_tools") { Value::Null } else { json!(false) },
                     })
                 })
                 .collect(),
@@ -600,7 +602,7 @@ pub fn run(
     if let Some(key) = m.api_key.as_deref().filter(|key| !key.is_empty()) {
         headers.extend(super::auth_headers("responses", key));
     }
-    headers.extend(super::gateway_headers(&url));
+    headers.extend(super::provider_headers(m));
     let body = build_body(m, input, stream)?.to_string();
     super::check_request_body(&body, input)?;
     let req = HttpRequest {

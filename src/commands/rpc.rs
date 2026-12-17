@@ -2819,6 +2819,7 @@ mod tests {
                 base_url: "http://localhost/v1".into(),
                 api_key: None,
                 models: vec!["m1".into(), "m2".into()],
+                ..Default::default()
             },
         );
         let mut options = std::collections::BTreeMap::new();
