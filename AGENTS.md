@@ -59,12 +59,12 @@ All paths below are relative to `src/`.
 | Path | Role |
 |---|---|
 | `main.rs` | console initialization, broken-pipe hook, `dispatch(argv)` |
-| `providers/` | wire adapters, ChatGPT OAuth, catalog, unified `Msg`/`ToolDef`/`ToolCall` |
+| `providers/` | generic Anthropic/OpenAI Chat/Responses adapters, data catalog, unified `Msg`/`ToolDef`/`ToolCall` |
 | `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
 | `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
 | `agent/` | loop, REPL, approval ask UI, compaction, context, names, settings, system prompt |
 | `agent/session/` | shared task execution across terminal/JSON/RPC, round persistence, replay, attachment budgets and session state |
-| `agent/ext/` | extension discovery, manifests, resident protocol, script tools, event hooks, request context and model requests |
+| `agent/ext/` | extension discovery, manifests, resident protocol, script tools, event hooks, request context, model requests and provider plugins |
 | `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, registry and shared execution helpers |
 | `term/` | line editor, picker, TaskView/rendering, ticker |
 | `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt |
@@ -102,7 +102,7 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | `YAK.md` | global memory, injected by the memory extension |
 | `extensions/` | installed plugins and their owned content |
 | `extensions/model_pin/pins.json` | directory pins, written by the extension and read by core |
-| `extensions/{mcp_bridge,todo_board,stop_guard,usage_tracker,scheduler,ssh,permissions,bash_bg,hooks,evolve,session_search,vector_search}/` | per-plugin state and config (MCP config/cache, todo board, goals, usage ledger, schedules/logs, ssh hosts/known_hosts/ctl, permission rules, background job logs, hook config, reflection state, session index, vector store); pre-layout root files migrate there once |
+| `extensions/{mcp_bridge,todo_board,stop_guard,usage_tracker,scheduler,ssh,permissions,bash_bg,hooks,evolve,session_search,vector_search,providers}/` | per-plugin state and config (MCP config/cache, todo board, goals, usage ledger, schedules/logs, ssh hosts/known_hosts/ctl, permission rules, background job logs, hook config, reflection state, session index, vector store, provider model metadata cache); pre-layout root files migrate there once |
 | `teams/` | team task board and member registry shared by `team_board.py` and `subagent` teammates |
 | `tmp/` | pasted images, editor buffers, spilled output, Rust script cache |
 
