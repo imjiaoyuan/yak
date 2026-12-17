@@ -189,9 +189,43 @@ pub fn load_args(args: &crate::core::args::ParsedArgs) -> Result<Vec<Loaded>, St
     Ok(out)
 }
 
-/// Resolve one `-a` reference: `-` reads stdin, http(s) URLs are
-/// fetched (content-type wins the mime), anything else is a local file.
+/// Resolve one `-a` reference: `-` reads stdin, `data:` URLs decode inline,
+/// http(s) URLs are fetched (content-type wins the mime), anything else is a
+/// local file.
 pub fn load(reference: &str, mime: Option<&str>) -> Result<Loaded, String> {
+    if let Some(rest) = reference.strip_prefix("data:") {
+        let (header, payload) = rest
+            .split_once(',')
+            .ok_or("data: attachment is missing its comma")?;
+        let mut parts = header.split(';');
+        let declared = parts.next().unwrap_or("").trim();
+        let base64 = parts.any(|p| p.eq_ignore_ascii_case("base64"));
+        let mime_type = mime.map(String::from).or_else(|| {
+            Some(if declared.is_empty() {
+                "text/plain".to_string()
+            } else {
+                declared.to_string()
+            })
+        });
+        let content = if base64 {
+            crate::b64::decode(payload).ok_or("data: attachment holds invalid base64")?
+        } else {
+            percent_decode_bytes(payload)?
+        };
+        if content.len() > crate::core::http::MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "data: attachment is {} (over the {} limit)",
+                crate::core::text::human_bytes(content.len() as u64),
+                crate::core::text::human_bytes(crate::core::http::MAX_ATTACHMENT_BYTES as u64)
+            ));
+        }
+        return Ok(Loaded {
+            path: None,
+            url: None,
+            mime_type,
+            content,
+        });
+    }
     if reference == "-" {
         let mut buf = Vec::new();
         std::io::stdin()
@@ -247,6 +281,40 @@ pub fn load(reference: &str, mime: Option<&str>) -> Result<Loaded, String> {
             content: data,
         })
     }
+}
+
+/// Percent-decode a data URL's non-base64 payload. `+` stays literal (unlike
+/// form encoding), and malformed escapes fail loudly rather than guessing.
+fn percent_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes
+                .get(i + 1)
+                .and_then(|b| hex(*b))
+                .ok_or("data: attachment has an invalid percent escape")?;
+            let lo = bytes
+                .get(i + 2)
+                .and_then(|b| hex(*b))
+                .ok_or("data: attachment has an invalid percent escape")?;
+            out.push(hi << 4 | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Extensions whose files are plain text: they attach as text documents
@@ -483,6 +551,38 @@ mod tests {
             content: Vec::new(),
         };
         assert_eq!(l.file_name().as_deref(), Some("shot.png"));
+    }
+
+    #[test]
+    fn data_urls_decode_base64_and_percent_text() {
+        let a = load("data:image/png;base64,iVBORw0KGgo=", None).unwrap();
+        assert_eq!(a.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(a.content, b"\x89PNG\r\n\x1a\n");
+        let text = load("data:text/plain,%E4%BD%A0%E5%A5%BD%20world", None).unwrap();
+        assert_eq!(text.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(text.content, "你好 world".as_bytes());
+        let default = load("data:,plain", None).unwrap();
+        assert_eq!(default.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(default.content, b"plain");
+    }
+
+    #[test]
+    fn malformed_data_urls_fail_loudly() {
+        assert!(
+            load("data:image/png;base64", None)
+                .unwrap_err()
+                .contains("comma")
+        );
+        assert!(
+            load("data:image/png;base64,@@@@", None)
+                .unwrap_err()
+                .contains("base64")
+        );
+        assert!(
+            load("data:text/plain,%zz", None)
+                .unwrap_err()
+                .contains("percent")
+        );
     }
 
     #[test]
