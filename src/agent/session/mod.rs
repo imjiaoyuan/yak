@@ -187,10 +187,9 @@ impl Session {
         let estimate = crate::agent::compact::estimate_tokens(&self.seed, None);
         // a resumed thread is priced against the model's real window when one
         // is recorded, else the configured fallback
-        let trigger = crate::agent::compact::effective_trigger(
-            self.compact.trigger_tokens,
-            self.model.as_ref().and_then(|m| m.context_window),
-        );
+        let trigger = self
+            .compact
+            .effective_trigger(self.model.as_ref().and_then(|m| m.context_window));
         if crate::agent::compact::should_compact(estimate, trigger) {
             crate::agent::compact::prune_tool_results(&mut self.seed);
             self.context_marker = None;
@@ -343,7 +342,8 @@ impl Session {
     /// Switch the session's model (the `/model` command): re-resolve,
     /// keep history, rebuild the tool registry.
     pub fn switch_model(&mut self, qualified: &str) -> Result<(), String> {
-        let model = crate::providers::resolve_model_by_id(qualified)?;
+        let mut model = crate::providers::resolve_model_by_id(qualified)?;
+        self.extensions.attach_model_provider(&mut model)?;
         self.model = Some(model.clone());
         // `model_request` frames from a `model: true` extension run on the
         // session's own model: attach it the moment it exists

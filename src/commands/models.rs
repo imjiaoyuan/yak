@@ -17,7 +17,11 @@ pub struct ModelChoice {
 
 /// The provider → model → thinking cascade. Cancelling any step returns
 /// None: nothing is switched, nothing is persisted.
-pub fn cascade_model_picker(current: &str, current_thinking: Option<&str>) -> Option<ModelChoice> {
+pub fn cascade_model_picker(
+    extensions: &crate::agent::ext::Extensions,
+    current: &str,
+    current_thinking: Option<&str>,
+) -> Option<ModelChoice> {
     let cfg = config::load();
     if cfg.providers.is_empty() {
         eprintln!(
@@ -53,18 +57,43 @@ pub fn cascade_model_picker(current: &str, current_thinking: Option<&str>) -> Op
         let (pname, provider) = cfg.providers.iter().nth(i).expect("picked in range");
         (pname.clone(), provider)
     };
-    // Fetch the selected provider's current catalog.
-    let result = if provider.kind == "codex" {
-        crate::providers::codex::fetch_models(&pname, &provider.base_url)
-    } else {
-        eprintln!(
-            "{}fetching models from {pname} …{}",
-            crate::theme::err().dim,
-            crate::theme::err().reset
-        );
-        let key = cfg.api_key(provider).unwrap_or_default();
-        crate::providers::catalog::fetch_models(&provider.kind, &provider.base_url, &key)
-    };
+    // Fetch the selected provider's current catalog. An installed provider
+    // plugin owns discovery for its kinds; the core catalog remains for the
+    // built-in wire families.
+    let key = cfg.api_key(provider).unwrap_or_default();
+    let key_opt = (!key.is_empty()).then_some(key.as_str());
+    let result: Result<Vec<String>, String> =
+        match extensions.provider_models(&pname, provider, key_opt) {
+            Ok(Some(found)) => {
+                if let Some(url) = found.url {
+                    eprintln!(
+                        "{}fetching models from {url} …{}",
+                        crate::theme::err().dim,
+                        crate::theme::err().reset
+                    );
+                } else {
+                    eprintln!(
+                        "{}fetching models from {pname} …{}",
+                        crate::theme::err().dim,
+                        crate::theme::err().reset
+                    );
+                }
+                Ok(found.models.into_iter().map(|model| model.id).collect())
+            }
+            Ok(None) if crate::providers::is_builtin_provider_kind(&provider.kind) => {
+                eprintln!(
+                    "{}fetching models from {pname} …{}",
+                    crate::theme::err().dim,
+                    crate::theme::err().reset
+                );
+                crate::providers::catalog::fetch_models(&provider.kind, &provider.base_url, &key)
+            }
+            Ok(None) => Err(format!(
+                "provider kind '{}' needs an installed provider plugin",
+                provider.kind
+            )),
+            Err(e) => Err(e),
+        };
     let ids = match result {
         Ok(ids) => ids,
         Err(e) => {

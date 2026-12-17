@@ -1,5 +1,5 @@
 //! OpenAI Responses wire format, streaming decoder and API-key transport.
-//! The Codex subscription reuses the body builder and decoder.
+//! Plugin-backed Responses providers share the same body builder and decoder.
 
 use serde_json::{Value, json};
 
@@ -60,10 +60,20 @@ fn user_content(
     Ok(Value::Array(parts))
 }
 
+#[cfg(test)]
 pub fn build_body(
     m: &ResolvedModel,
     input: &PromptInput<'_>,
     stream: bool,
+) -> Result<Value, String> {
+    build_body_with_force(m, input, stream, None)
+}
+
+fn build_body_with_force(
+    m: &ResolvedModel,
+    input: &PromptInput<'_>,
+    stream: bool,
+    force_stream: Option<bool>,
 ) -> Result<Value, String> {
     let last_result = last_result_index(input.history);
     // mid-conversation effort: the thinking level rides `configuration_update`
@@ -71,8 +81,8 @@ pub fn build_body(
     // invalidate the provider's prompt cache. One item precedes every reply
     // that recorded its level (the level it ran at), and one with the current
     // request's level ends the input, so the prefix stays byte-identical
-    // across a `/thinking` change. The ChatGPT Codex channel rejects the
-    // items and never asks for the mechanism.
+    // across a `/thinking` change. Some subscription routes reject the items;
+    // a provider plugin disables them with `disable_mid_convo_effort`.
     let mid_convo = !super::behavior_flag(m, "disable_mid_convo_effort")
         && super::mid_convo_effort(m)
         && input.reasoning.is_some();
@@ -201,10 +211,11 @@ pub fn build_body(
         push_configuration_update(&mut items, input.reasoning.expect("checked above"));
     }
 
+    let force_stream = force_stream.unwrap_or_else(|| super::behavior_flag(m, "force_stream"));
     let mut body = json!({
         "model": m.model_id,
         "input": items,
-        "stream": if super::behavior_flag(m, "force_stream") { true } else { stream },
+        "stream": if force_stream { true } else { stream },
         "store": false,
         "instructions": input.system.unwrap_or("You are a helpful assistant."),
     });
@@ -598,27 +609,79 @@ pub fn run(
     } else {
         format!("{base}/responses")
     };
-    let mut headers = vec![("Content-Type".into(), "application/json".into())];
+    let mut headers = Vec::new();
     if let Some(key) = m.api_key.as_deref().filter(|key| !key.is_empty()) {
         headers.extend(super::auth_headers("responses", key));
     }
     headers.extend(super::provider_headers(m));
-    let body = build_body(m, input, stream)?.to_string();
+    run_prepared(
+        m,
+        input,
+        stream,
+        super::PreparedResponse {
+            url,
+            headers,
+            force_stream: None,
+        },
+        on_event,
+    )
+}
+
+/// Run the Responses wire with an endpoint/header set supplied by a provider
+/// plugin. The body builder and decoder stay shared so API-key and plugin
+/// providers cannot drift apart.
+pub fn run_prepared(
+    m: &ResolvedModel,
+    input: &PromptInput,
+    stream: bool,
+    prepared: super::PreparedResponse,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let force_stream = prepared
+        .force_stream
+        .unwrap_or_else(|| super::behavior_flag(m, "force_stream"));
+    let mut headers = prepared.headers;
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type".into(), "application/json".into()));
+    }
+    let body = build_body_with_force(m, input, stream, Some(force_stream))?.to_string();
     super::check_request_body(&body, input)?;
     let req = HttpRequest {
-        url,
+        url: prepared.url,
         headers,
         body: std::sync::Arc::new(body),
     };
     let mut decoder = ResponseStream::default();
-    if stream {
-        super::dispatch(
-            req,
-            true,
-            |event, chunk, usage, stop, sink| decoder.feed(event, chunk, usage, stop, sink),
-            |_, _| {},
-            on_event,
-        )
+    let transport_stream = stream || force_stream;
+    if transport_stream {
+        if stream {
+            let mut sink = |event| on_event(event);
+            super::dispatch(
+                req,
+                true,
+                |event, chunk, usage, stop, sink| decoder.feed(event, chunk, usage, stop, sink),
+                |_, _| {},
+                &mut sink,
+            )
+        } else {
+            let mut buffered = Vec::new();
+            let mut sink = |event| buffered.push(event);
+            let result = super::dispatch(
+                req,
+                true,
+                |event, chunk, usage, stop, sink| decoder.feed(event, chunk, usage, stop, sink),
+                |_, _| {},
+                &mut sink,
+            );
+            result?;
+            for event in buffered {
+                on_event(event);
+            }
+            Ok(())
+        }
     } else {
         let value = super::complete_json(&req)?;
         let status = value["status"]
@@ -651,8 +714,7 @@ mod tests {
 
     #[test]
     fn api_key_responses_do_not_inherit_subscription_defaults() {
-        let mut model = codex_model();
-        model.kind = "responses".into();
+        let model = crate::providers::testutil::model("responses");
         let tools = vec![tool_def()];
         let body = build_body(&model, &input(&[], &tools), false).unwrap();
         assert_eq!(body["stream"], false);
@@ -663,8 +725,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_leaves_effort_verbosity_and_tool_policy_unset_by_default() {
-        let m = codex_model();
+    fn subscription_leaves_effort_verbosity_and_tool_policy_unset_by_default() {
+        let m = subscription_model();
         let body = build_body(&m, &input(&[], &[tool_def()]), true).unwrap();
         for field in ["reasoning", "text", "parallel_tool_calls", "tool_choice"] {
             assert!(body.get(field).is_none(), "{field}: {body}");
@@ -675,7 +737,7 @@ mod tests {
 
     #[test]
     fn explicit_responses_options_override_selected_effort() {
-        let mut m = codex_model();
+        let mut m = subscription_model();
         m.options = vec![
             ("reasoning".into(), r#"{"effort":"low"}"#.into()),
             ("text".into(), r#"{"verbosity":"high"}"#.into()),
@@ -693,29 +755,28 @@ mod tests {
 
     #[test]
     fn responses_cache_key_is_scoped_to_documented_endpoints() {
-        let mut m = codex_model();
+        let mut m = crate::providers::testutil::model("responses");
         let mut i = input(&[], &[]);
         i.cache_key = Some("conversation-key");
-        for (kind, url, supported) in [
-            ("codex", "https://chatgpt.com/backend-api", true),
-            ("responses", "https://api.openai.com/v1", true),
-            ("responses", "https://api.x.ai/v1", true),
-            ("responses", "https://api.deepseek.com", false),
-            (
-                "responses",
-                "https://opencode.ai/inference/openai/v1",
-                false,
-            ),
-            ("responses", "https://custom.example/v1", false),
-            ("responses", "https://api.openai.com.evil.example/v1", false),
+        for (url, supported) in [
+            ("https://api.openai.com/v1", true),
+            ("https://api.x.ai/v1", true),
+            ("https://api.deepseek.com", false),
+            ("https://opencode.ai/inference/openai/v1", false),
+            ("https://custom.example/v1", false),
+            ("https://api.openai.com.evil.example/v1", false),
         ] {
-            m.kind = kind.into();
             m.base_url = url.into();
             let body = build_body(&m, &i, true).unwrap();
             assert_eq!(body.get("prompt_cache_key").is_some(), supported, "{url}");
         }
-        m.options
-            .push(("prompt_cache_key".into(), "custom-key".into()));
+        // plugin metadata supplies auto_prompt_cache_key where a host needs
+        // it, and an explicit option still wins with the caller's key.
+        m.base_url = "https://custom.example/v1".into();
+        m.options = vec![
+            ("auto_prompt_cache_key".into(), "true".into()),
+            ("prompt_cache_key".into(), "custom-key".into()),
+        ];
         let body = build_body(&m, &i, true).unwrap();
         assert_eq!(body["prompt_cache_key"], "custom-key");
     }
@@ -759,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn mid_convo_effort_stays_off_without_the_option_or_on_codex() {
+    fn mid_convo_effort_stays_off_without_the_option_or_when_disabled() {
         let history = vec![Msg::Assistant {
             text: "done".into(),
             tool_calls: Vec::new(),
@@ -780,10 +841,13 @@ mod tests {
                 .iter()
                 .any(|item| item["type"] == json!("configuration_update"))
         );
-        // the ChatGPT channel rejects the items: the option is ignored there
-        let mut codex = crate::providers::testutil::model("codex");
-        codex.options = vec![("mid_convo_effort".into(), "true".into())];
-        let body = build_body(&codex, &i, true).unwrap();
+        // a plugin can disable the items: the parameter stays selected
+        let mut disabled = crate::providers::testutil::model("responses");
+        disabled.options = vec![
+            ("mid_convo_effort".into(), "true".into()),
+            ("disable_mid_convo_effort".into(), "true".into()),
+        ];
+        let body = build_body(&disabled, &i, true).unwrap();
         assert_eq!(body["reasoning"]["effort"], json!("high"));
         assert!(
             !body["input"]
@@ -794,16 +858,17 @@ mod tests {
         );
     }
 
-    fn codex_model() -> ResolvedModel {
-        ResolvedModel {
-            provider_name: "chatgpt".into(),
-            kind: "codex".into(),
-            base_url: "https://chatgpt.com/backend-api".into(),
-            api_key: None,
-            model_id: "gpt-5.2-codex".into(),
-            context_window: None,
-            options: Vec::new(),
-        }
+    fn subscription_model() -> ResolvedModel {
+        let mut model = crate::providers::testutil::model("responses");
+        model.provider_name = "plugin".into();
+        model.base_url = "https://subscription.example/v1".into();
+        model.model_id = "model-x".into();
+        model.options = vec![
+            ("force_stream".into(), "true".into()),
+            ("strict_null_tools".into(), "true".into()),
+            ("disable_mid_convo_effort".into(), "true".into()),
+        ];
+        model
     }
 
     #[test]
@@ -826,7 +891,7 @@ mod tests {
         let tools = [tool_def()];
         let mut i = input(&history, &tools);
         i.system = Some("be brief");
-        let body = build_body(&codex_model(), &i, true).unwrap();
+        let body = build_body(&subscription_model(), &i, true).unwrap();
         assert_eq!(body["instructions"], json!("be brief"));
         let items = body["input"].as_array().unwrap();
         // user → reasoning → assistant message → function_call → output
@@ -847,7 +912,7 @@ mod tests {
         let mut i = input(&[], &[]);
         let atts = [att("image/png", Some("shot.png"))];
         i.attachments = &atts;
-        let body = build_body(&codex_model(), &i, false).unwrap();
+        let body = build_body(&subscription_model(), &i, false).unwrap();
         let content = body["input"][0]["content"].as_array().unwrap();
         assert_eq!(content[1]["type"], json!("input_image"));
         assert!(
@@ -1063,7 +1128,7 @@ mod tests {
             reasoning_meta: meta,
             effort: None,
         }];
-        let body = build_body(&codex_model(), &input(&history, &[]), true).unwrap();
+        let body = build_body(&subscription_model(), &input(&history, &[]), true).unwrap();
         assert_eq!(body["input"][0], items[0]);
         assert_eq!(body["input"][1], items[1]);
     }
@@ -1128,7 +1193,7 @@ mod tests {
     #[test]
     fn optional_tool_parameters_remain_optional_and_transport_always_streams() {
         let tools = [tool_def()];
-        let body = build_body(&codex_model(), &input(&[], &tools), false).unwrap();
+        let body = build_body(&subscription_model(), &input(&[], &tools), false).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["tools"][0].get("strict"), Some(&Value::Null));
         assert_eq!(body["instructions"], "You are a helpful assistant.");
@@ -1139,7 +1204,7 @@ mod tests {
             text: "look".into(),
             attachments: vec![att("image/png", Some("shot.png"))],
         }];
-        let body = build_body(&codex_model(), &input(&history, &[]), true).unwrap();
+        let body = build_body(&subscription_model(), &input(&history, &[]), true).unwrap();
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
     }
@@ -1162,7 +1227,7 @@ mod tests {
         ];
         let mut request = input(&history, &[]);
         request.prompt = "";
-        let body = build_body(&codex_model(), &request, true).unwrap();
+        let body = build_body(&subscription_model(), &request, true).unwrap();
         assert_eq!(body["input"][0]["id"], "fc_1");
         assert_eq!(body["input"][0]["call_id"], "call_1");
         assert_eq!(body["input"][1]["call_id"], "call_1");

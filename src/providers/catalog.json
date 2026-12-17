@@ -31,12 +31,6 @@
       "env": "OPENAI_API_KEY"
     },
     {
-      "id": "chatgpt",
-      "kind": "codex",
-      "base_url": "https://chatgpt.com/backend-api",
-      "env": ""
-    },
-    {
       "id": "ant-ling",
       "kind": "openai-compat",
       "base_url": "https://api.ant-ling.com/v1",
@@ -101,12 +95,6 @@
       "kind": "anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
       "env": "DEEPSEEK_API_KEY"
-    },
-    {
-      "id": "google-native",
-      "kind": "gemini",
-      "base_url": "https://generativelanguage.googleapis.com/v1beta",
-      "env": "GEMINI_API_KEY"
     },
     {
       "id": "google",
@@ -444,17 +432,6 @@
     },
     {
       "hosts": [
-        "chatgpt.com"
-      ],
-      "kinds": [
-        "codex"
-      ],
-      "options": {
-        "auto_prompt_cache_key": "true"
-      }
-    },
-    {
-      "hosts": [
         "api.x.ai"
       ],
       "kinds": [
@@ -462,16 +439,6 @@
       ],
       "options": {
         "auto_prompt_cache_key": "true"
-      }
-    },
-    {
-      "kinds": [
-        "codex"
-      ],
-      "options": {
-        "force_stream": "true",
-        "strict_null_tools": "true",
-        "disable_mid_convo_effort": "true"
       }
     }
   ],

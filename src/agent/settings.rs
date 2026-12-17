@@ -1,16 +1,21 @@
 //! `[agent]` settings from config.json.
 
-use crate::agent::compact::CompactConfig;
+use crate::agent::compact::{CompactBuffer, CompactConfig};
 use crate::providers::CacheTtl;
 
 /// `[agent]` settings from config.json — everything optional, defaults live
 /// next to their consumers. CLI flags override whatever is set here.
 #[derive(Default)]
 pub struct AgentSettings {
-    /// the auto-compaction trigger in tokens, used only when the model's
-    /// context window is unknown (a known window anchors the trigger at
-    /// `window - reserve`, see `compact::effective_trigger`)
+    /// explicit auto-compaction trigger in tokens; a known window anchors
+    /// the trigger at `window - reserve` unless this tightens it
     pub compact_at_tokens: Option<u64>,
+    /// reserve below a known window (`agent.compact_buffer`): token count or
+    /// percentage string; `None` uses the 15%/16k default
+    pub compact_buffer: Option<CompactBuffer>,
+    /// precompute automatic compaction summaries in the background
+    /// (`agent.background_compaction`, default true)
+    pub background_compaction: Option<bool>,
     pub keep_recent_tokens: Option<u64>,
     /// ceiling on one serialized request body, in bytes; a gateway in front of
     /// the model may refuse far less than the provider documents, and the
@@ -55,6 +60,8 @@ impl AgentSettings {
         CompactConfig {
             trigger_tokens: self.compact_at_tokens,
             keep_recent_tokens: self.keep_recent_tokens.unwrap_or(20_000),
+            buffer: self.compact_buffer,
+            background: self.background_compaction.unwrap_or(true),
         }
     }
 }
@@ -115,6 +122,24 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
     };
     s.compact_at_tokens = agent.get("compact_at_tokens").and_then(|v| v.as_u64());
     s.keep_recent_tokens = agent.get("keep_recent_tokens").and_then(|v| v.as_u64());
+    if let Some(value) = agent.get("compact_buffer")
+        && !value.is_null()
+    {
+        match CompactBuffer::from_value(value) {
+            Ok(buffer) => s.compact_buffer = Some(buffer),
+            Err(e) => s.problems.push(format!("agent.compact_buffer {e}")),
+        }
+    }
+    if let Some(value) = agent.get("background_compaction")
+        && !value.is_null()
+    {
+        match value.as_bool() {
+            Some(enabled) => s.background_compaction = Some(enabled),
+            None => s
+                .problems
+                .push("agent.background_compaction must be a boolean".to_string()),
+        }
+    }
     s.max_request_bytes = agent
         .get("max_request_bytes")
         .and_then(|v| v.as_u64())
@@ -222,6 +247,26 @@ mod agent_settings_tests {
         let s = parse(raw);
         assert_eq!(s.compact_at_tokens, Some(250_000));
         assert_eq!(s.keep_recent_tokens, Some(100));
+    }
+
+    #[test]
+    fn compact_buffer_accepts_tokens_or_percent_and_rejects_bad_values() {
+        let tokens = parse(r#"{"agent": {"compact_buffer": 20000}}"#);
+        assert_eq!(tokens.compact_buffer, Some(CompactBuffer::Tokens(20_000)));
+        let percent = parse(r#"{"agent": {"compact_buffer": "15%"}}"#);
+        assert_eq!(percent.compact_buffer, Some(CompactBuffer::Percent(1500)));
+        assert!(percent.validate().is_ok());
+        assert!(percent.compact_config().background);
+        let no_background = parse(r#"{"agent": {"background_compaction": false}}"#);
+        assert!(!no_background.compact_config().background);
+        assert!(
+            parse(r#"{"agent": {"background_compaction": "yes"}}"#)
+                .validate()
+                .is_err()
+        );
+        let bad = parse(r#"{"agent": {"compact_buffer": "150%"}}"#);
+        assert!(bad.compact_at_tokens.is_none());
+        assert!(bad.validate().unwrap_err().contains("compact_buffer"));
     }
 
     #[test]

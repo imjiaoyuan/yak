@@ -947,6 +947,7 @@ fn repl_command(
                 .map(|m| m.qualified_id())
                 .unwrap_or_default();
             let Some(choice) = crate::commands::models::cascade_model_picker(
+                &session.extensions,
                 &current,
                 session.thinking.as_deref(),
             ) else {
@@ -988,7 +989,10 @@ fn repl_command(
                 );
                 return false;
             }
-            match crate::commands::login::wizard((!arg.is_empty()).then_some(arg)) {
+            match crate::commands::login::wizard(
+                &session.extensions,
+                (!arg.is_empty()).then_some(arg),
+            ) {
                 Ok(()) => {
                     // the wizard writes the picked model as the stored
                     // default: adopt it into the live session when none is
@@ -1000,18 +1004,23 @@ fn repl_command(
                     if session.model.is_none() {
                         let cfg = crate::core::config::load();
                         if let Some(q) = cfg.default_model.clone()
-                            && let Ok(m) = crate::providers::resolve_model_by_id(&q)
+                            && let Ok(mut m) = crate::providers::resolve_model_by_id(&q)
                         {
-                            session.extensions.set_model(Some(m.clone()));
-                            session.model = Some(m);
-                            session.rebuild_tools();
-                            adopted = true;
-                            eprintln!(
-                                "{}model → {}{}",
-                                crate::theme::err().dim,
-                                model_label(session),
-                                crate::theme::err().reset
-                            );
+                            match session.extensions.attach_model_provider(&mut m) {
+                                Ok(()) => {
+                                    session.extensions.set_model(Some(m.clone()));
+                                    session.model = Some(m);
+                                    session.rebuild_tools();
+                                    adopted = true;
+                                    eprintln!(
+                                        "{}model → {}{}",
+                                        crate::theme::err().dim,
+                                        model_label(session),
+                                        crate::theme::err().reset
+                                    );
+                                }
+                                Err(e) => eprintln!("Error: {e}"),
+                            }
                         }
                     }
                     if !adopted {
@@ -1034,7 +1043,7 @@ fn repl_command(
                 );
                 return false;
             }
-            if let Err(e) = crate::commands::login::logout_picker() {
+            if let Err(e) = crate::commands::login::logout_picker(&session.extensions) {
                 eprintln!("Error: {e}");
             }
             // Drop the resolved model and its credentials with the provider.

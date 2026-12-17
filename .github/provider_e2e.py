@@ -3,10 +3,22 @@
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+
+
+EXTENSIONS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extensions")
+
+
+def install_providers(user_dir):
+    os.makedirs(os.path.join(user_dir, "extensions"), exist_ok=True)
+    shutil.copytree(
+        os.path.join(EXTENSIONS, "providers"),
+        os.path.join(user_dir, "extensions", "providers"),
+    )
 
 
 def check_responses(binary):
@@ -140,6 +152,7 @@ def check_gemini(binary):
                 f.write("fixture contents\n")
             with open(os.path.join(tmp, "config.json"), "w") as f:
                 json.dump({"providers": {"mock": {"kind": "gemini", "base_url": f"http://127.0.0.1:{server.server_port}/v1beta", "api_key": "local-test-key", "models": ["gemini-local"]}}, "models": {"default": "mock/gemini-local"}}, f)
+            install_providers(tmp)
             env = dict(os.environ, YAK_USER_PATH=tmp)
             for flags in ([], ["--no-stream"]):
                 before = len(requests)

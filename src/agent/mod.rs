@@ -275,6 +275,8 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     let mut usage_marker: Option<(usize, Usage)> = None;
     // Automatic compaction cooldown and the once-per-run stall notice.
     let mut compact_stalled = CompactRetry::default();
+    // background pre-summary started before the trigger is crossed
+    let mut background_summary: Option<compact::BackgroundSummary> = None;
     // how many times a refused request was answered with a fresh compaction:
     // bounded, so a provider that refuses everything ends the run
     const MAX_OVERFLOW_COMPACTIONS: usize = 2;
@@ -451,6 +453,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 cache_stable,
                 &mut sink,
                 &mut ch,
+                &mut background_summary,
             );
             usage_marker = after.usage_marker;
             cache_stable = after.cache_stable;
@@ -539,6 +542,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     &mut cache_stable,
                     &mut sink,
                     &mut ch,
+                    &mut background_summary,
                 ) {
                     overflow_compactions += 1;
                     reuse_request_context = true;
@@ -669,6 +673,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     &mut cache_stable,
                     &mut sink,
                     &mut ch,
+                    &mut background_summary,
                 ) {
                     overflow_compactions += 1;
                     continue;
@@ -889,9 +894,7 @@ fn price_and_rewrite(
 ) {
     let used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
     let rewrite = match (cfg, used_tokens) {
-        (Some(c), Some(used)) => {
-            compact::rewrite_prefix(used, compact::effective_trigger(c.trigger_tokens, window))
-        }
+        (Some(c), Some(used)) => compact::rewrite_prefix(used, c.effective_trigger(window)),
         (None, _) | (Some(_), None) => true,
     };
     if rewrite {
@@ -919,6 +922,7 @@ struct AfterTurn {
 /// request goes out (the pre-request check), so an interrupted or resumed
 /// session cannot skip it. A compaction that cannot run reports why through
 /// the sink instead of leaving the session quietly over its window.
+#[allow(clippy::too_many_arguments)] // compaction threads model/history/config/sinks
 fn maybe_compact(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
@@ -927,6 +931,7 @@ fn maybe_compact(
     cache_stable: Option<usize>,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
+    background: &mut Option<compact::BackgroundSummary>,
 ) -> AfterTurn {
     let mut after = AfterTurn {
         usage_marker,
@@ -935,7 +940,7 @@ fn maybe_compact(
     let Some(cfg) = cfg else {
         return after;
     };
-    let trigger = compact::effective_trigger(cfg.trigger_tokens, model.context_window);
+    let trigger = cfg.effective_trigger(model.context_window);
     // The usage report covered everything except the assistant we just pushed.
     // A round whose counts never arrived is priced from the text instead (the
     // same chars/4 math `prune_seed_to_fit` runs), because a gateway that omits
@@ -969,11 +974,31 @@ fn maybe_compact(
             &mut after,
             &mut *sink.on_update,
             ch,
+            background,
         ) {
             Ok(()) => sink.retry.succeeded(),
             // The history is untouched either way: the run continues, but a
             // session that keeps growing past the trigger has to say why
             Err(reason) => sink.stalled(reason),
+        }
+    } else if !compact::should_compact(estimate, trigger) {
+        if background
+            .as_ref()
+            .is_some_and(|summary| !summary.matches(history))
+        {
+            *background = None;
+        }
+        if cfg.background
+            && trigger > 0
+            && ch.focus.is_none()
+            && !ch.hooks.subscribes("compact")
+            && background.is_none()
+            && estimate.saturating_mul(4) >= trigger.saturating_mul(3)
+        {
+            let keep = cfg.effective_keep_recent(trigger);
+            if let Some(cut) = compact::find_cut(history, keep) {
+                *background = compact::BackgroundSummary::start(model, history, cut);
+            }
         }
     }
     after
@@ -1056,6 +1081,7 @@ struct CompactHooks<'a> {
 /// rebuild did not happen — the caller reports it, because a window that
 /// silently stays over its limit is the one failure compaction exists to
 /// prevent.
+#[allow(clippy::too_many_arguments)] // compaction threads model/history/config/sinks
 fn compact_now(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
@@ -1064,6 +1090,7 @@ fn compact_now(
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
     ch: &mut CompactHooks<'_>,
+    background: &mut Option<compact::BackgroundSummary>,
 ) -> Result<(), String> {
     // an extension that answers the `compact` event with a
     // `{"decision":"compact","summary":..}` reply replaces the built-in
@@ -1105,6 +1132,7 @@ fn compact_now(
         let (replacement, additions) = hooks.compact_reply(&params);
         preserved = additions;
         if let Some((summary, ext_keep)) = replacement {
+            *background = None;
             let cut = ext_keep
                 .and_then(|k| compact::find_cut(history, u64::from(k)))
                 .unwrap_or(cut);
@@ -1113,10 +1141,31 @@ fn compact_now(
             return Ok(());
         }
     }
-    let Some(cut) = cut else {
+    let Some(mut cut) = cut else {
+        *background = None;
         return Err("no turn boundary can be dropped without orphaning a tool result".to_string());
     };
-    let summary = compact::summarize(model, &history[..cut], ch.focus)?;
+    let prepared = if ch.focus.is_none() {
+        match background.as_mut() {
+            Some(bg) if bg.matches(history) => bg.try_take().and_then(|result| match result {
+                Ok(summary) if !summary.trim().is_empty() && bg.cut() > 0 => {
+                    Some((bg.cut(), summary))
+                }
+                _ => None,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    *background = None;
+    let summary = match prepared {
+        Some((prepared_cut, summary)) if prepared_cut <= history.len() => {
+            cut = prepared_cut;
+            summary
+        }
+        _ => compact::summarize(model, &history[..cut], ch.focus)?,
+    };
     if summary.trim().is_empty() {
         return Err("the summarizer returned nothing".to_string());
     }
@@ -1170,7 +1219,7 @@ pub fn compact_manual(
     opts: &AgentOptions<'_>,
     on_update: &mut dyn FnMut(AgentUpdate),
 ) -> Result<usize, String> {
-    let trigger = compact::effective_trigger(cfg.trigger_tokens, model.context_window);
+    let trigger = cfg.effective_trigger(model.context_window);
     let mut skip_round = false;
     let mut ch = CompactHooks {
         hooks: opts.hooks,
@@ -1183,7 +1232,17 @@ pub fn compact_manual(
         cache_stable: None,
     };
     let before = history.len();
-    compact_now(model, history, cfg, trigger, &mut after, on_update, &mut ch)?;
+    let mut background = None;
+    compact_now(
+        model,
+        history,
+        cfg,
+        trigger,
+        &mut after,
+        on_update,
+        &mut ch,
+        &mut background,
+    )?;
     // a replacement ends the task in the run loop; here it is just the
     // verdict the user asked for — the count is what changed either way
     Ok(before - history.len() + 1)
@@ -1194,6 +1253,7 @@ pub fn compact_manual(
 /// overflow). The caller retries the round on success, bounded by
 /// `MAX_OVERFLOW_COMPACTIONS`. A failure reports through the sink and the run
 /// carries on — over its window, but loudly.
+#[allow(clippy::too_many_arguments)] // compaction threads model/history/config/sinks
 fn force_compact(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
@@ -1202,6 +1262,7 @@ fn force_compact(
     cache_stable: &mut Option<usize>,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
+    background: &mut Option<compact::BackgroundSummary>,
 ) -> bool {
     let mut after = AfterTurn {
         usage_marker: *usage_marker,
@@ -1212,10 +1273,11 @@ fn force_compact(
         model,
         history,
         cfg,
-        compact::effective_trigger(cfg.trigger_tokens, model.context_window),
+        cfg.effective_trigger(model.context_window),
         &mut after,
         &mut *sink.on_update,
         ch,
+        background,
     ) {
         Ok(()) => {
             sink.retry.succeeded();

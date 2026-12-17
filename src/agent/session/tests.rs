@@ -22,7 +22,7 @@ fn signed_final_answers_survive_persistence_without_duplicate_replay() {
             tool_calls: vec![],
             reasoning: None,
             reasoning_meta: Some(
-                serde_json::json!({"gemini_model":"m", "gemini_parts":[{"text":"answer", "thoughtSignature":"opaque"}]}),
+                serde_json::json!({"provider_model":"m", "provider_parts":[{"text":"answer", "opaque":"signature"}]}),
             ),
             effort: None,
         },
@@ -224,6 +224,8 @@ fn tight_session(seed: Vec<Msg>) -> Session {
         compact: CompactConfig {
             trigger_tokens: Some(4_000),
             keep_recent_tokens: 100,
+            buffer: None,
+            background: false,
         },
         cache_ttl: None,
         model: Some(crate::providers::ResolvedModel {
@@ -232,6 +234,7 @@ fn tight_session(seed: Vec<Msg>) -> Session {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
             model_id: "m".into(),
+            backend: None,
             context_window: Some(40_000),
             options: vec![],
         }),
@@ -499,6 +502,8 @@ fn a_resumed_seed_under_the_window_is_left_alone() {
     session.compact = CompactConfig {
         trigger_tokens: Some(128_000),
         keep_recent_tokens: 32_000,
+        buffer: None,
+        background: false,
     };
     session.prune_seed_to_fit();
     assert_eq!(session.seed, seed);
@@ -574,6 +579,7 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             api_key: None,
             model_id: "m".into(),
+            backend: None,
             context_window: Some(40_000),
             options: vec![],
         }),
@@ -703,6 +709,7 @@ done
             base_url: format!("http://127.0.0.1:{port}/v1"),
             api_key: None,
             model_id: "m".into(),
+            backend: None,
             context_window: Some(40_000),
             options: vec![],
         }),
@@ -813,6 +820,7 @@ fn a_branch_parent_is_consumed_once() {
         base_url: "http://127.0.0.1:1/v1".into(),
         api_key: None,
         model_id: "m".into(),
+        backend: None,
         context_window: None,
         options: vec![],
     };
@@ -1042,6 +1050,7 @@ fn a_failed_round_persists_its_tool_rounds() {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
             model_id: "m".into(),
+            backend: None,
             context_window: Some(40_000),
             options: vec![],
         }),
@@ -1123,6 +1132,7 @@ fn a_persist_failure_is_kept_visible() {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
             model_id: "m".into(),
+            backend: None,
             context_window: Some(40_000),
             options: vec![],
         }),
@@ -1872,6 +1882,7 @@ fn extension_context_reports_whether_the_model_takes_images() {
         base_url: String::new(),
         api_key: None,
         model_id: model_id.to_string(),
+        backend: None,
         context_window: None,
         options: Vec::new(),
     };
@@ -1912,6 +1923,8 @@ fn the_agent_options_carry_the_configured_run_caps() {
     let compact = CompactConfig {
         trigger_tokens: None,
         keep_recent_tokens: 20_000,
+        buffer: None,
+        background: false,
     };
     let opts = agent_opts(
         1024,

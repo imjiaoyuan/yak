@@ -1,5 +1,5 @@
 //! OpenAI-compatible chat/completions adapter (OpenAI, DeepSeek, Ollama,
-//! OpenRouter, Gemini's compat endpoint, ...).
+//! OpenRouter and other compatible endpoints).
 
 use serde_json::{Value, json};
 

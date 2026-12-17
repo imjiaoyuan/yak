@@ -60,7 +60,7 @@ pub fn measure(
         }
         None => breakdown.system + breakdown.tools + breakdown.messages,
     };
-    let trigger = compact::effective_trigger(config.trigger_tokens, window);
+    let trigger = config.effective_trigger(window);
     ContextStats {
         tokens,
         window,

@@ -62,6 +62,11 @@ pub struct ExtManifest {
     /// runs the session's billing, so it is a declared capability, not a
     /// given. Script tools have no resident loop and cannot ask at all.
     pub model: bool,
+    /// provider kinds this resident implements through `provider` frames.
+    /// The declaration is required before the handshake and must match the
+    /// kinds the `initialize` reply advertises; a provider plugin cannot
+    /// appear without its owner knowing which kinds it claims.
+    pub providers: Vec<String>,
     /// the opt-in static catalog: a pure-tool plugin not started until one
     /// of these tools is called through `extension_call`. Presence is the
     /// opt-in; the initialize handshake must match it exactly.
@@ -222,8 +227,46 @@ impl ExtManifest {
                 format!("manifest {}: \"model\" must be a boolean", path.display())
             })?;
         }
+        if let Some(v) = value.get("providers") {
+            let list = v.as_array().ok_or_else(|| {
+                format!(
+                    "manifest {}: \"providers\" must be a list of provider kinds",
+                    path.display()
+                )
+            })?;
+            if list.is_empty() {
+                return Err(format!(
+                    "manifest {}: \"providers\" must declare at least one provider kind",
+                    path.display()
+                ));
+            }
+            for item in list {
+                let kind = item
+                    .as_str()
+                    .filter(|kind| !kind.trim().is_empty() && *kind == kind.trim())
+                    .ok_or_else(|| {
+                        format!(
+                            "manifest {}: \"providers\" entries must be nonempty strings without surrounding whitespace",
+                            path.display()
+                        )
+                    })?;
+                if out.providers.iter().any(|seen| seen == kind) {
+                    return Err(format!(
+                        "manifest {}: \"providers\" declares '{kind}' twice",
+                        path.display()
+                    ));
+                }
+                out.providers.push(kind.to_string());
+            }
+        }
         if let Some(v) = value.get("lazy") {
             out.lazy = Some(parse_lazy(v, path)?);
+        }
+        if out.lazy.is_some() && !out.providers.is_empty() {
+            return Err(format!(
+                "manifest {}: \"lazy\" is for pure-tool plugins and cannot be combined with \"providers\"",
+                path.display()
+            ));
         }
         Ok(out)
     }
@@ -723,6 +766,11 @@ pub(super) fn discover_in(
             }
             seen.insert(name.clone());
             if let Some(mut spec) = spec {
+                if manifest.as_ref().is_some_and(|m| !m.providers.is_empty()) {
+                    return Err(format!(
+                        "extension {name}: script tools cannot declare \"providers\"; provider plugins are residents"
+                    ));
+                }
                 if python && spec.interpreter.is_none() {
                     spec.interpreter =
                         Some(if cfg!(windows) { "python" } else { "python3" }.into());
