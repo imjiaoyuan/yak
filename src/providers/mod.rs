@@ -841,13 +841,16 @@ pub struct PreparedResponse {
 pub trait ProviderBackend: Send + Sync {
     fn wire(&self) -> ProviderWire;
 
-    /// Prepare URL and headers for a core-owned wire codec.
+    /// Prepare URL and headers for a core-owned wire codec. `stale` asks the
+    /// plugin to refresh credentials after the previous attempt was refused
+    /// with HTTP 401.
     fn prepare(
         &self,
         model: &ResolvedModel,
         input: &PromptInput,
         stream: bool,
         extra_headers: &[(String, String)],
+        stale: bool,
     ) -> Result<PreparedResponse, String>;
 
     /// Run a native-wire request and forward normalized events.
@@ -1023,8 +1026,30 @@ impl ResolvedModel {
                     backend.stream_native(self, input, stream, &extra, on_event)
                 }
                 ProviderWire::Responses => {
-                    let prepared = backend.prepare(self, input, stream, &extra)?;
-                    responses::run_prepared(self, input, stream, prepared, on_event)
+                    let prepared = backend.prepare(self, input, stream, &extra, false)?;
+                    let (result, delivered) = {
+                        let mut delivered = false;
+                        let result = {
+                            let mut forward = |event| {
+                                delivered = true;
+                                on_event(event);
+                            };
+                            responses::run_prepared(self, input, stream, prepared, &mut forward)
+                        };
+                        (result, delivered)
+                    };
+                    match result {
+                        Ok(()) => Ok(()),
+                        // The plugin may hold refreshed credentials but the
+                        // prepared header was already stale. A 401 before any
+                        // event is safe to replay once; a second refusal
+                        // (or any error after output started) surfaces as-is.
+                        Err(error) if !delivered && error.starts_with("HTTP 401:") => {
+                            let prepared = backend.prepare(self, input, stream, &extra, true)?;
+                            responses::run_prepared(self, input, stream, prepared, on_event)
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
             };
         }
