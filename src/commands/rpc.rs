@@ -14,11 +14,16 @@
 //! Commands: `prompt` (with attachments), `steer` (a message the run picks
 //! up between its current tool round and the next model request),
 //! `follow_up` (queued for after the run settles), `clear_queue`, `abort`,
-//! `get_state`, `set_model`, `compact`, `new_session`, `switch_session`,
-//! `fork`, `name`, `get_tree`, `export_html`, `interrupt`
-//! (ctrl-c). Every command may carry a string `id`; its response repeats
-//! it, so a client can correlate under concurrency. Events carry no id —
-//! they describe session activity, not command results.
+//! `get_state`, `set_model`, `list_models`, `compact`, `new_session`,
+//! `switch_session`, `fork`, `name`, `list_sessions`, `get_session`,
+//! `get_messages`, `get_tree`, `get_last_assistant_text`, `export_html`,
+//! `interrupt` (ctrl-c), `approval_response` and `exit`. Every command may
+//! carry a string `id`; its response repeats it, so a client can correlate
+//! under concurrency. Events carry a monotonically increasing `seq` and
+//! `created` timestamp; task events also carry `thread` and `turn` (the
+//! preallocated persisted round id), and tool/approval events carry the
+//! model's `call_id`. Events have no request id — they describe session
+//! activity, not command results.
 //!
 //! stdout is protocol records only (diagnostics to stderr, like `--json`);
 //! stdin is commands until EOF, which ends the process cleanly.
@@ -150,6 +155,19 @@ fn emit(value: &serde_json::Value) {
     let _ = out.flush();
 }
 
+/// Stamp one event with the process-wide monotonically increasing `seq` and a
+/// millisecond `created` timestamp, then emit it. Command responses are not
+/// events and keep their id-correlated envelopes; every event-shaped record
+/// goes through here.
+fn emit_stamped(seq: &std::cell::Cell<u64>, event: &serde_json::Value) {
+    let mut stamped = event.clone();
+    let next = seq.get().saturating_add(1);
+    seq.set(next);
+    stamped["seq"] = serde_json::json!(next);
+    stamped["created"] = serde_json::json!(crate::core::db::now_ms());
+    emit(&stamped);
+}
+
 /// A command's response envelope.
 fn respond(id: Option<&str>, command: &str, data: serde_json::Value) {
     emit(&serde_json::json!({
@@ -176,6 +194,8 @@ fn approval_json(request_id: &str, req: &crate::agent::ApprovalRequest) -> serde
     let mut v = serde_json::json!({
         "type": "approval_request",
         "id": request_id,
+        "call_id": req.call_id,
+        "tier": req.tier,
         "tool": req.tool,
         "preview": req.preview,
         "reason": req.reason,
@@ -199,7 +219,23 @@ struct Rpc {
     queue: Vec<QueuedMessage>,
     /// commands that arrived mid-run and can wait for the idle loop
     deferred: Vec<Command>,
+    /// monotonic event sequence for this process, shared with run callbacks
+    event_seq: std::rc::Rc<std::cell::Cell<u64>>,
+    /// accepted prompt/steer/follow_up message ids for retry idempotency,
+    /// shared with the mid-run command drain
+    seen_messages: std::rc::Rc<std::cell::RefCell<SeenMap>>,
 }
+
+/// One accepted message under a client-supplied `message_id`: its kind,
+/// content fingerprint and original acknowledgement.
+#[derive(Clone)]
+struct SeenMessage {
+    kind: String,
+    fingerprint: String,
+    data: serde_json::Value,
+}
+
+type SeenMap = std::collections::HashMap<String, SeenMessage>;
 
 struct QueuedMessage {
     text: String,
@@ -236,16 +272,19 @@ impl Rpc {
 enum Command {
     Prompt {
         id: Option<String>,
+        message_id: Option<String>,
         text: String,
         attachments: Vec<Attachment>,
     },
     Steer {
         id: Option<String>,
+        message_id: Option<String>,
         text: String,
         attachments: Vec<Attachment>,
     },
     FollowUp {
         id: Option<String>,
+        message_id: Option<String>,
         text: String,
         attachments: Vec<Attachment>,
     },
@@ -261,9 +300,15 @@ enum Command {
     GetState {
         id: Option<String>,
     },
+    GetCapabilities {
+        id: Option<String>,
+    },
     SetModel {
         id: Option<String>,
         model: String,
+    },
+    ListModels {
+        id: Option<String>,
     },
     Compact {
         id: Option<String>,
@@ -286,6 +331,23 @@ enum Command {
     GetTree {
         id: Option<String>,
     },
+    ListSessions {
+        id: Option<String>,
+        limit: usize,
+        ascending: bool,
+        cwd: Option<String>,
+        search: Option<String>,
+    },
+    GetSession {
+        id: Option<String>,
+        thread: Option<String>,
+    },
+    GetMessages {
+        id: Option<String>,
+        thread: Option<String>,
+        limit: Option<usize>,
+        before: Option<String>,
+    },
     /// pi-parity: the last persisted assistant text, so a supervisor that
     /// attached late (or dropped a delta) can still read the answer
     GetLastAssistantText {
@@ -301,6 +363,25 @@ enum Command {
         answer: String,
     },
     Quit,
+}
+
+fn optional_string(v: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a non-empty string")),
+    }
+}
+
+fn positive_usize(v: &serde_json::Value, key: &str) -> Result<Option<usize>, String> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| Some(n as usize))
+            .ok_or_else(|| format!("`{key}` must be a positive integer")),
+    }
 }
 
 /// Parse one stdin line into a command; Err carries the message back to
@@ -333,7 +414,8 @@ fn parse_command(line: &str) -> Result<Command, String> {
                 .as_str()
                 .or_else(|| item.get("path").and_then(|p| p.as_str()))
                 .or_else(|| item.get("url").and_then(|u| u.as_str()))
-                .ok_or("an attachment entry must be a path or url string")?;
+                .or_else(|| item.get("uri").and_then(|u| u.as_str()))
+                .ok_or("an attachment entry must be a path, URL or uri string")?;
             let loaded = crate::core::attachments::load(reference, None)?;
             out.push(loaded.request());
         }
@@ -342,16 +424,19 @@ fn parse_command(line: &str) -> Result<Command, String> {
     match kind.as_str() {
         "prompt" => Ok(Command::Prompt {
             id,
+            message_id: optional_string(&v, "message_id")?,
             text: text_of(&v),
             attachments: attachments_of(&v)?,
         }),
         "steer" => Ok(Command::Steer {
             id,
+            message_id: optional_string(&v, "message_id")?,
             text: text_of(&v),
             attachments: attachments_of(&v)?,
         }),
         "follow_up" => Ok(Command::FollowUp {
             id,
+            message_id: optional_string(&v, "message_id")?,
             text: text_of(&v),
             attachments: attachments_of(&v)?,
         }),
@@ -359,6 +444,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "abort" => Ok(Command::Abort { id }),
         "interrupt" => Ok(Command::Interrupt { id }),
         "get_state" => Ok(Command::GetState { id }),
+        "get_capabilities" => Ok(Command::GetCapabilities { id }),
         "set_model" => {
             let model = v
                 .get("model")
@@ -367,6 +453,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
                 .to_string();
             Ok(Command::SetModel { id, model })
         }
+        "list_models" => Ok(Command::ListModels { id }),
         "compact" => Ok(Command::Compact {
             id,
             focus: v
@@ -392,6 +479,34 @@ fn parse_command(line: &str) -> Result<Command, String> {
             name: v.get("name").and_then(|n| n.as_str()).map(str::to_string),
         }),
         "get_tree" => Ok(Command::GetTree { id }),
+        "list_sessions" => {
+            let ascending = match v.get("order").and_then(|o| o.as_str()) {
+                None | Some("desc") => false,
+                Some("asc") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "list_sessions `order` must be \"asc\" or \"desc\" (got {other:?})"
+                    ));
+                }
+            };
+            Ok(Command::ListSessions {
+                id,
+                limit: positive_usize(&v, "limit")?.unwrap_or(50),
+                ascending,
+                cwd: optional_string(&v, "cwd")?.or(optional_string(&v, "directory")?),
+                search: optional_string(&v, "search")?,
+            })
+        }
+        "get_session" => Ok(Command::GetSession {
+            id,
+            thread: optional_string(&v, "thread")?.or(optional_string(&v, "session")?),
+        }),
+        "get_messages" => Ok(Command::GetMessages {
+            id,
+            thread: optional_string(&v, "thread")?.or(optional_string(&v, "session")?),
+            limit: positive_usize(&v, "limit")?,
+            before: optional_string(&v, "before")?,
+        }),
         "get_last_assistant_text" => Ok(Command::GetLastAssistantText { id }),
         "export_html" => Ok(Command::ExportHtml {
             id,
@@ -433,8 +548,138 @@ static STDIN_EOF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// The wire protocol version, stamped on the up-front `session` event: a
 /// client that sees a number it does not know can refuse early instead of
-/// mis-parsing records later.
-const RPC_PROTOCOL: u32 = 1;
+/// mis-parsing records later. Version 2 added event `seq`/`created` stamps,
+/// `thread`/`turn` metadata, `call_id` on tool/approval records, unique
+/// approval ids and the session/history/model query commands.
+const RPC_PROTOCOL: u32 = 2;
+
+/// Stable feature tags for clients that negotiate behavior before issuing a
+/// command. Additive names, never renumbered within a protocol version.
+const RPC_FEATURES: &[&str] = &[
+    "event-envelope",
+    "event-turn-ids",
+    "event-call-ids",
+    "unique-approval-ids",
+    "idempotent-messages",
+    "thread-writer-lock",
+    "session-queries",
+    "message-history",
+    "model-catalog",
+    "data-url-attachments",
+];
+
+const RPC_COMMANDS: &[&str] = &[
+    "prompt",
+    "steer",
+    "follow_up",
+    "clear_queue",
+    "abort",
+    "interrupt",
+    "get_state",
+    "get_capabilities",
+    "set_model",
+    "list_models",
+    "compact",
+    "new_session",
+    "switch_session",
+    "fork",
+    "name",
+    "list_sessions",
+    "get_session",
+    "get_messages",
+    "get_tree",
+    "get_last_assistant_text",
+    "export_html",
+    "approval_response",
+    "exit",
+];
+
+const RPC_EVENTS: &[&str] = &[
+    "session",
+    "text",
+    "reasoning",
+    "tool_start",
+    "tool_log",
+    "lane",
+    "tool_receiving",
+    "tool_end",
+    "turn_end",
+    "compacted",
+    "compacting",
+    "compact_stalled",
+    "stream_recovered",
+    "tool_results_pruned",
+    "approval_request",
+    "result",
+    "error",
+];
+
+fn capabilities_json() -> serde_json::Value {
+    serde_json::json!({
+        "protocol": RPC_PROTOCOL,
+        "features": RPC_FEATURES,
+        "commands": RPC_COMMANDS,
+        "events": RPC_EVENTS,
+    })
+}
+
+/// Content identity for an idempotent message: kind, text and every loaded
+/// attachment field (metadata plus payload digest through the combined hash).
+fn message_fingerprint(kind: &str, text: &str, attachments: &[Attachment]) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(kind.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(text.as_bytes());
+    for a in attachments {
+        bytes.push(0);
+        bytes.extend_from_slice(a.mime_type.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(a.base64_data.as_bytes());
+        for field in [&a.filename, &a.path, &a.url].into_iter().flatten() {
+            bytes.push(0);
+            bytes.extend_from_slice(field.as_bytes());
+        }
+    }
+    crate::b64::encode(&crate::core::sha256::digest(&bytes))
+}
+
+/// Accept one prompt-like message under an optional client `message_id`.
+/// Returns `(acknowledgement, fresh)`: a repeated id with identical content
+/// replays the original acknowledgement and `fresh == false` (the caller
+/// must not enqueue again); reusing an id for another kind/content fails
+/// loudly instead of silently dropping the new message.
+fn accept_message(
+    seen: &mut SeenMap,
+    kind: &str,
+    message_id: Option<&str>,
+    text: &str,
+    attachments: &[Attachment],
+    data: serde_json::Value,
+) -> Result<(serde_json::Value, bool), String> {
+    let Some(message_id) = message_id else {
+        return Ok((data, true));
+    };
+    let fingerprint = message_fingerprint(kind, text, attachments);
+    if let Some(prior) = seen.get(message_id) {
+        if prior.kind != kind || prior.fingerprint != fingerprint {
+            return Err(format!(
+                "message_id '{message_id}' was already used for a different message"
+            ));
+        }
+        return Ok((prior.data.clone(), false));
+    }
+    let mut data = data;
+    data["message_id"] = serde_json::json!(message_id);
+    seen.insert(
+        message_id.to_string(),
+        SeenMessage {
+            kind: kind.to_string(),
+            fingerprint,
+            data: data.clone(),
+        },
+    );
+    Ok((data, true))
+}
 
 fn spawn_stdin_reader() -> CmdRx {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -503,16 +748,22 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
         session,
         queue: Vec::new(),
         deferred: Vec::new(),
+        event_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
+        seen_messages: std::rc::Rc::new(std::cell::RefCell::new(SeenMap::new())),
     };
     let rx = spawn_stdin_reader();
     // the session event up front: the thread a client may address, and the
     // protocol stamp it pins its parser to (bumped when a record changes)
-    emit(&serde_json::json!({
-        "type": "session",
-        "protocol": RPC_PROTOCOL,
-        "thread": rpc.session.conversation_id,
-        "cwd": rpc.session.cwd.display().to_string(),
-    }));
+    emit_stamped(
+        &rpc.event_seq,
+        &serde_json::json!({
+            "type": "session",
+            "protocol": RPC_PROTOCOL,
+            "features": RPC_FEATURES,
+            "thread": rpc.session.conversation_id,
+            "cwd": rpc.session.cwd.display().to_string(),
+        }),
+    );
     // ctrl-c on the host console is a plain interrupt, not a death
     crate::term::install_sigint_handler();
     let mut exit_code = 0;
@@ -562,6 +813,7 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
     match cmd {
         Command::Prompt {
             id,
+            message_id,
             text,
             attachments,
         } => {
@@ -576,16 +828,28 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             } else {
                 "queued"
             };
-            respond(
-                id.as_deref(),
+            let data = serde_json::json!({ "disposition": disposition });
+            match accept_message(
+                &mut rpc.seen_messages.borrow_mut(),
                 "prompt",
-                serde_json::json!({ "disposition": disposition }),
-            );
-            rpc.queue.push(QueuedMessage { text, attachments });
+                message_id.as_deref(),
+                &text,
+                &attachments,
+                data,
+            ) {
+                Ok((data, fresh)) => {
+                    respond(id.as_deref(), "prompt", data);
+                    if fresh {
+                        rpc.queue.push(QueuedMessage { text, attachments });
+                    }
+                }
+                Err(e) => respond_err(id.as_deref(), "prompt", &e),
+            }
             true
         }
         Command::Steer {
             id,
+            message_id,
             text,
             attachments,
         } => {
@@ -594,16 +858,28 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                 respond_err(id.as_deref(), "steer", "the message is empty");
                 return true;
             }
-            respond(
-                id.as_deref(),
+            let data = serde_json::json!({"disposition": "queued"});
+            match accept_message(
+                &mut rpc.seen_messages.borrow_mut(),
                 "steer",
-                serde_json::json!({"disposition": "queued"}),
-            );
-            rpc.queue.push(QueuedMessage { text, attachments });
+                message_id.as_deref(),
+                &text,
+                &attachments,
+                data,
+            ) {
+                Ok((data, fresh)) => {
+                    respond(id.as_deref(), "steer", data);
+                    if fresh {
+                        rpc.queue.push(QueuedMessage { text, attachments });
+                    }
+                }
+                Err(e) => respond_err(id.as_deref(), "steer", &e),
+            }
             true
         }
         Command::FollowUp {
             id,
+            message_id,
             text,
             attachments,
         } => {
@@ -611,12 +887,23 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                 respond_err(id.as_deref(), "follow_up", "the message is empty");
                 return true;
             }
-            respond(
-                id.as_deref(),
+            let data = serde_json::json!({"disposition": "queued"});
+            match accept_message(
+                &mut rpc.seen_messages.borrow_mut(),
                 "follow_up",
-                serde_json::json!({"disposition": "queued"}),
-            );
-            rpc.queue.push(QueuedMessage { text, attachments });
+                message_id.as_deref(),
+                &text,
+                &attachments,
+                data,
+            ) {
+                Ok((data, fresh)) => {
+                    respond(id.as_deref(), "follow_up", data);
+                    if fresh {
+                        rpc.queue.push(QueuedMessage { text, attachments });
+                    }
+                }
+                Err(e) => respond_err(id.as_deref(), "follow_up", &e),
+            }
             true
         }
         Command::ClearQueue { id } => {
@@ -628,9 +915,18 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             );
             true
         }
-        Command::Abort { id } | Command::Interrupt { id } => {
+        Command::Abort { id } => {
             // idle: nothing to interrupt, and a stale request must not kill
             // the *next* task's first round
+            crate::core::http::clear_interrupt();
+            respond(
+                id.as_deref(),
+                "abort",
+                serde_json::json!({"running": false}),
+            );
+            true
+        }
+        Command::Interrupt { id } => {
             crate::core::http::clear_interrupt();
             respond(
                 id.as_deref(),
@@ -643,6 +939,10 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             respond(id.as_deref(), "get_state", rpc.state());
             true
         }
+        Command::GetCapabilities { id } => {
+            respond(id.as_deref(), "get_capabilities", capabilities_json());
+            true
+        }
         Command::SetModel { id, model } => {
             match rpc.session.switch_model(&model) {
                 Ok(()) => respond(
@@ -653,6 +953,14 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                     }),
                 ),
                 Err(e) => respond_err(id.as_deref(), "set_model", &e),
+            }
+            true
+        }
+        Command::ListModels { id } => {
+            let current = rpc.session.model.as_ref().map(|m| m.qualified_id());
+            match list_models(&current) {
+                Ok(data) => respond(id.as_deref(), "list_models", data),
+                Err(e) => respond_err(id.as_deref(), "list_models", &e),
             }
             true
         }
@@ -695,8 +1003,19 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             match forked {
                 Some(forked) => {
                     // the fork shares turns so far; this session continues
-                    // on the new id
+                    // on the new id and owns that thread's writer lock
+                    let lock = match rpc.session.store.as_ref() {
+                        Some(store) => match store.lock_thread(&forked) {
+                            Ok(lock) => Some(lock),
+                            Err(e) => {
+                                respond_err(id.as_deref(), "fork", &e);
+                                return true;
+                            }
+                        },
+                        None => None,
+                    };
                     rpc.session.conversation_id = Some(forked.clone());
+                    rpc.session.thread_lock = lock;
                     rpc.session.branch_parent = None;
                     respond(id.as_deref(), "fork", serde_json::json!({"thread": forked}));
                 }
@@ -736,6 +1055,72 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                     Err(e) => respond_err(id.as_deref(), "get_tree", &e),
                 },
                 None => respond_err(id.as_deref(), "get_tree", "no session yet"),
+            }
+            true
+        }
+        Command::ListSessions {
+            id,
+            limit,
+            ascending,
+            cwd,
+            search,
+        } => match list_sessions(limit, ascending, cwd.as_deref(), search.as_deref()) {
+            Ok(data) => {
+                respond(id.as_deref(), "list_sessions", data);
+                true
+            }
+            Err(e) => {
+                respond_err(id.as_deref(), "list_sessions", &e);
+                true
+            }
+        },
+        Command::GetSession { id, thread } => {
+            let current = rpc.session.conversation_id.clone();
+            let cwd = rpc.session.cwd.clone();
+            let store = match rpc.session.store.as_ref() {
+                Some(store) => store.clone(),
+                None => match crate::core::threads::Store::open() {
+                    Ok(store) => store,
+                    Err(e) => {
+                        respond_err(id.as_deref(), "get_session", &e);
+                        return true;
+                    }
+                },
+            };
+            match get_session_data(&store, &cwd, current.as_deref(), thread.as_deref()) {
+                Ok(data) => respond(id.as_deref(), "get_session", data),
+                Err(e) => respond_err(id.as_deref(), "get_session", &e),
+            }
+            true
+        }
+        Command::GetMessages {
+            id,
+            thread,
+            limit,
+            before,
+        } => {
+            let current = rpc.session.conversation_id.clone();
+            let cwd = rpc.session.cwd.clone();
+            let store = match rpc.session.store.as_ref() {
+                Some(store) => store.clone(),
+                None => match crate::core::threads::Store::open() {
+                    Ok(store) => store,
+                    Err(e) => {
+                        respond_err(id.as_deref(), "get_messages", &e);
+                        return true;
+                    }
+                },
+            };
+            match get_messages_data(
+                &store,
+                &cwd,
+                current.as_deref(),
+                thread.as_deref(),
+                limit,
+                before.as_deref(),
+            ) {
+                Ok(data) => respond(id.as_deref(), "get_messages", data),
+                Err(e) => respond_err(id.as_deref(), "get_messages", &e),
             }
             true
         }
@@ -828,6 +1213,375 @@ fn switch_session(session: &mut Session, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn usage_value(usage: &crate::core::http::Usage) -> serde_json::Value {
+    serde_json::json!({
+        "input": usage.input,
+        "output": usage.output,
+        "cached": usage.cached,
+        "cached_write": usage.cached_write,
+    })
+}
+
+/// Resolve an optional explicit thread reference (full id or unambiguous
+/// prefix) or fall back to the RPC session's current thread.
+fn target_thread(
+    store: &crate::core::threads::Store,
+    cwd: &std::path::Path,
+    current: Option<&str>,
+    raw: Option<&str>,
+) -> Result<Option<String>, String> {
+    match raw {
+        Some(raw) => Ok(Some(crate::commands::threads::resolve_or_explain(
+            store, cwd, raw,
+        )?)),
+        None => Ok(current.map(str::to_string)),
+    }
+}
+
+fn session_summary_json(t: &crate::core::threads::ThreadSummary) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "id": t.id,
+        "cwd": t.cwd,
+        "model": t.model,
+        "turns": t.turns,
+        "turns_exact": t.turns_exact,
+        "last": t.last,
+        "preview": t.preview,
+    });
+    if let Some(name) = &t.name {
+        v["name"] = serde_json::json!(name);
+    }
+    v
+}
+
+fn list_sessions(
+    limit: usize,
+    ascending: bool,
+    cwd: Option<&str>,
+    search: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let store = crate::core::threads::Store::open()?;
+    Ok(list_sessions_data(&store, limit, ascending, cwd, search))
+}
+
+fn list_sessions_data(
+    store: &crate::core::threads::Store,
+    limit: usize,
+    ascending: bool,
+    cwd: Option<&str>,
+    search: Option<&str>,
+) -> serde_json::Value {
+    let mut rows = store.recent_threads(usize::MAX, cwd);
+    if let Some(search) = search {
+        let needle = search.to_lowercase();
+        rows.retain(|t| {
+            t.id.to_lowercase().contains(&needle)
+                || t.name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&needle))
+                || t.preview.to_lowercase().contains(&needle)
+                || t.cwd
+                    .as_deref()
+                    .is_some_and(|c| c.to_lowercase().contains(&needle))
+        });
+    }
+    if ascending {
+        rows.reverse();
+    }
+    rows.truncate(limit);
+    serde_json::json!({
+        "sessions": rows.iter().map(session_summary_json).collect::<Vec<_>>(),
+    })
+}
+
+fn get_session_data(
+    store: &crate::core::threads::Store,
+    cwd: &std::path::Path,
+    current: Option<&str>,
+    raw: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let id = target_thread(store, cwd, current, raw)?.ok_or("no session yet")?;
+    let turns = store.read_thread(&id)?;
+    if turns.is_empty() {
+        return Ok(serde_json::json!({
+            "id": id,
+            "name": crate::agent::names::thread_name(Some(&id)),
+            "cwd": null,
+            "model": null,
+            "created": null,
+            "updated": null,
+            "turns": 0,
+            "messages": 0,
+            "preview": "",
+            "usage": usage_value(&crate::core::http::Usage::default()),
+        }));
+    }
+    let chain = crate::core::threads::chain_indices(&turns, turns.len() - 1)?;
+    let mut usage = crate::core::http::Usage::default();
+    let mut message_count = 0usize;
+    let mut preview_prompt: Option<String> = None;
+    let mut last_response: Option<String> = None;
+    for &idx in &chain {
+        let turn = &turns[idx];
+        if let Some(u) = turn.usage {
+            usage.add(u.into());
+        }
+        message_count += turn.messages.len();
+        if !turn.prompt.is_empty() {
+            preview_prompt = Some(turn.prompt.clone());
+        }
+        if !turn.response.is_empty() {
+            last_response = Some(
+                turn.response
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            );
+        }
+    }
+    let first = chain.first().map(|&i| &turns[i]);
+    let last = chain.last().map(|&i| &turns[i]);
+    let model = last.map(|t| t.model.clone()).filter(|m| !m.is_empty());
+    let mut v = serde_json::json!({
+        "id": id,
+        "name": crate::agent::names::thread_name(Some(&id)),
+        "cwd": last.and_then(|t| t.cwd.clone()),
+        "model": model,
+        "created": first.map(|t| t.ts.clone()),
+        "updated": last.map(|t| t.ts.clone()),
+        "turns": chain.len(),
+        "messages": message_count,
+        "preview": preview_prompt.or(last_response).unwrap_or_default(),
+        "usage": usage_value(&usage),
+    });
+    if v["name"].is_null()
+        && let Some(obj) = v.as_object_mut()
+    {
+        obj.remove("name");
+    }
+    Ok(v)
+}
+
+fn attachments_json(attachments: &[crate::providers::Attachment]) -> serde_json::Value {
+    serde_json::to_value(
+        attachments
+            .iter()
+            .map(|a| a.without_payload())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or(serde_json::Value::Null)
+}
+
+fn message_json(
+    turn: &crate::core::threads::StoredTurn,
+    index: usize,
+    msg: &crate::providers::Msg,
+) -> serde_json::Value {
+    let mut v = match msg {
+        crate::providers::Msg::User { text, attachments } => {
+            let mut v = serde_json::json!({"role": "user", "text": text});
+            if !attachments.is_empty() {
+                v["attachments"] = attachments_json(attachments);
+            }
+            v
+        }
+        crate::providers::Msg::Assistant {
+            text,
+            tool_calls,
+            reasoning,
+            effort,
+            ..
+        } => {
+            let mut v = serde_json::json!({"role": "assistant", "text": text});
+            if !tool_calls.is_empty() {
+                v["tool_calls"] =
+                    serde_json::to_value(tool_calls).unwrap_or(serde_json::Value::Null);
+            }
+            if let Some(reasoning) = reasoning {
+                v["reasoning"] = serde_json::json!(reasoning);
+            }
+            if let Some(effort) = effort {
+                v["effort"] = serde_json::json!(effort);
+            }
+            v
+        }
+        crate::providers::Msg::ToolResult {
+            call_id,
+            name,
+            content,
+            error,
+            attachments,
+        } => {
+            let mut v = serde_json::json!({
+                "role": "tool",
+                "call_id": call_id,
+                "name": name,
+                "content": content,
+                "is_error": error.is_some(),
+            });
+            if let Some(error) = error {
+                v["error"] = serde_json::to_value(error).unwrap_or(serde_json::Value::Null);
+            }
+            if !attachments.is_empty() {
+                v["attachments"] = attachments_json(attachments);
+            }
+            v
+        }
+        crate::providers::Msg::Summary { text } => {
+            serde_json::json!({"role": "summary", "text": text})
+        }
+    };
+    v["id"] = serde_json::json!(format!("{}:{index}", turn.id));
+    v["turn"] = serde_json::json!(turn.id);
+    v["index"] = serde_json::json!(index);
+    v["created"] = serde_json::json!(turn.ts);
+    v
+}
+
+fn get_messages_data(
+    store: &crate::core::threads::Store,
+    cwd: &std::path::Path,
+    current: Option<&str>,
+    raw: Option<&str>,
+    limit: Option<usize>,
+    before: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let Some(id) = target_thread(store, cwd, current, raw)? else {
+        return Ok(serde_json::json!({
+            "thread": null,
+            "messages": [],
+            "has_more": false,
+            "total": 0,
+        }));
+    };
+    let turns = store.read_thread(&id)?;
+    let chain = if turns.is_empty() {
+        Vec::new()
+    } else {
+        crate::core::threads::chain_indices(&turns, turns.len() - 1)?
+    };
+    let mut all = Vec::new();
+    for &idx in &chain {
+        let turn = &turns[idx];
+        for (i, msg) in turn.messages.iter().enumerate() {
+            all.push(message_json(turn, i, msg));
+        }
+    }
+    let total = all.len();
+    let end = match before {
+        Some(cursor) => all
+            .iter()
+            .position(|m| m.get("id").and_then(|id| id.as_str()) == Some(cursor))
+            .ok_or_else(|| format!("unknown message cursor: {cursor}"))?,
+        None => total,
+    };
+    let slice = &all[..end];
+    let start = match limit {
+        Some(limit) if slice.len() > limit => slice.len() - limit,
+        _ => 0,
+    };
+    let mut v = serde_json::json!({
+        "thread": id,
+        "name": crate::agent::names::thread_name(Some(&id)),
+        "cwd": chain.last().and_then(|&i| turns[i].cwd.clone()),
+        "model": chain
+            .last()
+            .map(|&i| turns[i].model.clone())
+            .filter(|m| !m.is_empty()),
+        "messages": &slice[start..],
+        "has_more": start > 0,
+        "total": total,
+    });
+    if v["name"].is_null()
+        && let Some(obj) = v.as_object_mut()
+    {
+        obj.remove("name");
+    }
+    Ok(v)
+}
+
+fn model_row(
+    id: &str,
+    provider: &str,
+    model: &str,
+    kind: &str,
+    default: Option<&str>,
+    current: Option<&str>,
+    context_window: Option<u64>,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "id": id,
+        "provider": provider,
+        "model": model,
+        "kind": kind,
+        "default": default == Some(id) || default == Some(model),
+        "current": current == Some(id),
+    });
+    if let Some(window) = context_window {
+        v["context_window"] = serde_json::json!(window);
+    }
+    v
+}
+
+fn models_json(cfg: &crate::core::config::Config, current: Option<&str>) -> serde_json::Value {
+    let default = cfg.default_model.as_deref();
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (provider, p) in &cfg.providers {
+        for model in &p.models {
+            let id = format!("{provider}/{model}");
+            seen.insert(id.clone());
+            let window = cfg
+                .model_options
+                .get(&id)
+                .or_else(|| cfg.model_options.get(model))
+                .and_then(|opts| opts.get("context_window"))
+                .and_then(|raw| raw.parse::<u64>().ok());
+            rows.push(model_row(
+                &id, provider, model, &p.kind, default, current, window,
+            ));
+        }
+    }
+    if let Some(current) = current
+        && !seen.contains(current)
+    {
+        let (provider, model) = current.split_once('/').unwrap_or(("", current));
+        let kind = cfg
+            .providers
+            .get(provider)
+            .map(|p| p.kind.as_str())
+            .unwrap_or("unknown");
+        let window = cfg
+            .model_options
+            .get(current)
+            .or_else(|| cfg.model_options.get(model))
+            .and_then(|opts| opts.get("context_window"))
+            .and_then(|raw| raw.parse::<u64>().ok());
+        rows.push(model_row(
+            current,
+            provider,
+            model,
+            kind,
+            default,
+            Some(current),
+            window,
+        ));
+    }
+    serde_json::json!({
+        "models": rows,
+        "default": default,
+        "current": current,
+        "aliases": cfg.aliases,
+    })
+}
+
+fn list_models(current: &Option<String>) -> Result<serde_json::Value, String> {
+    let cfg = crate::core::config::load();
+    Ok(models_json(&cfg, current.as_deref()))
+}
+
 /// `get_tree`'s payload: every turn of the file with its depth and label,
 /// plus which indices form the active branch.
 fn tree_json(cid: &str) -> Result<serde_json::Value, String> {
@@ -867,13 +1621,16 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     let live = std::cell::RefCell::new(LiveRun {
         steer_queue: Vec::new(),
         pending_approval: None,
-        seq: 0,
         deferred: Vec::new(),
         prompts: Vec::new(),
+        seen_messages: rpc.seen_messages.clone(),
     });
+    let seq = rpc.event_seq.clone();
     // the wire callback: the same event shapes as --json (RoundEnd never
-    // reaches it — persistence, not stream)
-    let mut wire = |event: &serde_json::Value| emit(event);
+    // reaches it — persistence, not stream), stamped with this process's
+    // monotonic event seq/timestamp
+    let wire_seq = seq.clone();
+    let mut wire = move |event: &serde_json::Value| emit_stamped(wire_seq.as_ref(), event);
 
     // the steer callback the loop polls between rounds: drain what arrived
     // since the last poll, hand over the oldest steer if one is queued
@@ -889,12 +1646,12 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     };
 
     let unattended_allow = rpc.session.unattended_allow;
+    let ask_seq = seq.clone();
     let mut on_approval = |req: crate::agent::ApprovalRequest| -> crate::agent::ApprovalResponse {
         let (wire_id, answer_rx) = {
             let mut l = live.borrow_mut();
-            l.seq += 1;
-            let wire_id = format!("ap{}", l.seq);
-            emit(&approval_json(&wire_id, &req));
+            let wire_id = format!("ap{}", crate::core::db::ulid());
+            emit_stamped(ask_seq.as_ref(), &approval_json(&wire_id, &req));
             let (tx, answer_rx) = std::sync::mpsc::channel();
             l.pending_approval = Some(PendingApproval {
                 wire_id: wire_id.clone(),
@@ -938,11 +1695,14 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
         &mut on_steer,
     );
     if let Err(e) = result {
-        emit(&serde_json::json!({
-            "type": "error",
-            "thread": rpc.session.conversation_id,
-            "message": e,
-        }));
+        emit_stamped(
+            seq.as_ref(),
+            &serde_json::json!({
+                "type": "error",
+                "thread": rpc.session.conversation_id,
+                "message": e,
+            }),
+        );
     }
     // anything that arrived while the run was live waits for the idle loop
     drain_run_commands_shared(rx, &live);
@@ -958,12 +1718,15 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     crate::core::http::clear_interrupt();
     // the task settled: a client that asked for the thread id gets it
     if let Some(cid) = rpc.session.conversation_id.as_deref() {
-        emit(&serde_json::json!({
-            "type": "session",
-            "protocol": RPC_PROTOCOL,
-            "thread": cid,
-            "cwd": rpc.session.cwd.display().to_string(),
-        }));
+        emit_stamped(
+            seq.as_ref(),
+            &serde_json::json!({
+                "type": "session",
+                "protocol": RPC_PROTOCOL,
+                "thread": cid,
+                "cwd": rpc.session.cwd.display().to_string(),
+            }),
+        );
     }
 }
 
@@ -972,9 +1735,9 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
 struct LiveRun {
     steer_queue: Vec<QueuedMessage>,
     pending_approval: Option<PendingApproval>,
-    seq: u64,
     deferred: Vec<Command>,
     prompts: Vec<QueuedMessage>,
+    seen_messages: std::rc::Rc<std::cell::RefCell<SeenMap>>,
 }
 
 /// The shared drain: steer and interrupt act at once, approval answers
@@ -986,6 +1749,7 @@ fn drain_run_commands_shared(rx: &CmdRx, live: &std::cell::RefCell<LiveRun>) {
         match item {
             Ok(Command::Steer {
                 id,
+                message_id,
                 text,
                 attachments,
             }) => {
@@ -995,44 +1759,79 @@ fn drain_run_commands_shared(rx: &CmdRx, live: &std::cell::RefCell<LiveRun>) {
                 if text.trim().is_empty() {
                     respond_err(id.as_deref(), "steer", "the message is empty");
                 } else {
-                    respond(
-                        id.as_deref(),
+                    let data = serde_json::json!({"disposition": "queued"});
+                    let accepted = accept_message(
+                        &mut l.seen_messages.borrow_mut(),
                         "steer",
-                        serde_json::json!({"disposition": "queued"}),
+                        message_id.as_deref(),
+                        &text,
+                        &attachments,
+                        data,
                     );
-                    l.steer_queue.push(QueuedMessage { text, attachments });
+                    match accepted {
+                        Ok((data, fresh)) => {
+                            respond(id.as_deref(), "steer", data);
+                            if fresh {
+                                l.steer_queue.push(QueuedMessage { text, attachments });
+                            }
+                        }
+                        Err(e) => respond_err(id.as_deref(), "steer", &e),
+                    }
                 }
             }
             Ok(cmd @ (Command::Prompt { .. } | Command::FollowUp { .. })) => {
                 // a prompt sent mid-run behaves as a follow-up: the queue
                 // keeps arrival order across both. The response names the
                 // command the client actually sent.
-                let (id, text, attachments, name) = match cmd {
+                let (id, message_id, text, attachments, name) = match cmd {
                     Command::Prompt {
                         id,
+                        message_id,
                         text,
                         attachments,
-                    } => (id, text, attachments, "prompt"),
+                    } => (id, message_id, text, attachments, "prompt"),
                     Command::FollowUp {
                         id,
+                        message_id,
                         text,
                         attachments,
-                    } => (id, text, attachments, "follow_up"),
+                    } => (id, message_id, text, attachments, "follow_up"),
                     _ => unreachable!(),
                 };
                 if text.trim().is_empty() {
                     respond_err(id.as_deref(), name, "the message is empty");
                 } else {
-                    respond(
-                        id.as_deref(),
+                    let data = serde_json::json!({"disposition": "queued"});
+                    let accepted = accept_message(
+                        &mut l.seen_messages.borrow_mut(),
                         name,
-                        serde_json::json!({"disposition": "queued"}),
+                        message_id.as_deref(),
+                        &text,
+                        &attachments,
+                        data,
                     );
-                    l.prompts.push(QueuedMessage { text, attachments });
+                    match accepted {
+                        Ok((data, fresh)) => {
+                            respond(id.as_deref(), name, data);
+                            if fresh {
+                                l.prompts.push(QueuedMessage { text, attachments });
+                            }
+                        }
+                        Err(e) => respond_err(id.as_deref(), name, &e),
+                    }
                 }
             }
-            Ok(Command::Interrupt { .. }) | Ok(Command::Abort { .. }) => {
+            Ok(Command::Interrupt { id }) => {
                 crate::core::http::request_interrupt();
+                respond(
+                    id.as_deref(),
+                    "interrupt",
+                    serde_json::json!({"running": true}),
+                );
+            }
+            Ok(Command::Abort { id }) => {
+                crate::core::http::request_interrupt();
+                respond(id.as_deref(), "abort", serde_json::json!({"running": true}));
             }
             Ok(Command::ApprovalResponse {
                 id,
@@ -1185,5 +1984,415 @@ mod tests {
             command(r#"{"id":"3","type":"get_last_assistant_text"}"#),
             Command::GetLastAssistantText { .. }
         ));
+    }
+
+    #[test]
+    fn new_query_commands_parse_and_reject_bad_values() {
+        assert!(matches!(
+            command(
+                r#"{"type":"list_sessions","limit":10,"order":"asc","cwd":"/p","search":"fix"}"#
+            ),
+            Command::ListSessions {
+                limit: 10,
+                ascending: true,
+                cwd: Some(_),
+                search: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            command(r#"{"type":"get_session","thread":"th1"}"#),
+            Command::GetSession {
+                thread: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            command(r#"{"type":"get_messages","session":"th1","limit":5,"before":"t1:0"}"#),
+            Command::GetMessages {
+                thread: Some(_),
+                limit: Some(5),
+                before: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            command(r#"{"type":"list_models"}"#),
+            Command::ListModels { .. }
+        ));
+        assert!(matches!(
+            command(r#"{"type":"get_capabilities"}"#),
+            Command::GetCapabilities { .. }
+        ));
+        assert!(matches!(
+            command(r#"{"type":"prompt","message":"hi","message_id":"m1"}"#),
+            Command::Prompt {
+                message_id: Some(_),
+                ..
+            }
+        ));
+        assert!(error(r#"{"type":"list_sessions","limit":0}"#).contains("positive"));
+        assert!(error(r#"{"type":"list_sessions","order":"sideways"}"#).contains("order"));
+        assert!(error(r#"{"type":"get_messages","thread":7}"#).contains("thread"));
+    }
+
+    #[test]
+    fn capabilities_advertise_protocol_and_idempotency() {
+        let caps = capabilities_json();
+        assert_eq!(caps["protocol"], RPC_PROTOCOL);
+        let features = caps["features"].as_array().unwrap();
+        assert!(features.iter().any(|f| f == "idempotent-messages"));
+        assert!(features.iter().any(|f| f == "thread-writer-lock"));
+        assert!(
+            caps["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "get_messages")
+        );
+    }
+
+    #[test]
+    fn message_ids_replay_exact_acks_and_reject_conflicts() {
+        let mut seen = SeenMap::new();
+        let ack = serde_json::json!({"disposition": "started"});
+        let (first, fresh) =
+            accept_message(&mut seen, "prompt", Some("m1"), "fix it", &[], ack.clone()).unwrap();
+        assert!(fresh);
+        assert_eq!(first["message_id"], "m1");
+        assert_eq!(first["disposition"], "started");
+        let (again, fresh) =
+            accept_message(&mut seen, "prompt", Some("m1"), "fix it", &[], ack.clone()).unwrap();
+        assert!(!fresh);
+        assert_eq!(again, first);
+        assert!(
+            accept_message(
+                &mut seen,
+                "prompt",
+                Some("m1"),
+                "different",
+                &[],
+                ack.clone()
+            )
+            .unwrap_err()
+            .contains("already used")
+        );
+        assert!(
+            accept_message(&mut seen, "steer", Some("m1"), "fix it", &[], ack)
+                .unwrap_err()
+                .contains("already used")
+        );
+        // no message id means every command is fresh and unstamped
+        let (plain, fresh) = accept_message(
+            &mut seen,
+            "prompt",
+            None,
+            "fix it",
+            &[],
+            serde_json::json!({"disposition": "started"}),
+        )
+        .unwrap();
+        assert!(fresh);
+        assert!(plain.get("message_id").is_none());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_turn(
+        id: &str,
+        ts: &str,
+        cwd: &str,
+        model: &str,
+        prompt: &str,
+        response: &str,
+        usage: Option<crate::core::threads::TurnUsage>,
+        messages: Vec<crate::providers::Msg>,
+    ) -> crate::core::threads::StoredTurn {
+        crate::core::threads::StoredTurn {
+            v: crate::core::threads::THREAD_FORMAT_VERSION,
+            id: id.to_string(),
+            parent: None,
+            ts: ts.to_string(),
+            mode: "agent".to_string(),
+            model: model.to_string(),
+            cwd: Some(cwd.to_string()),
+            system: None,
+            prompt: prompt.to_string(),
+            response: response.to_string(),
+            reasoning: None,
+            usage,
+            duration_ms: None,
+            options: Vec::new(),
+            messages,
+        }
+    }
+
+    #[test]
+    fn get_messages_projects_tools_and_paginates_with_stable_ids() {
+        let dir = crate::core::testutil::scratch_path("rpc-messages");
+        let store = crate::core::threads::Store::open_path(&dir).unwrap();
+        let first = test_turn(
+            "t1",
+            "2026-01-01T00:00:00+00:00",
+            "/p",
+            "mock/m",
+            "hi",
+            "",
+            None,
+            vec![
+                crate::providers::Msg::user("hi"),
+                crate::providers::Msg::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![crate::providers::ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "ls"}),
+                    }],
+                    reasoning: Some("think".into()),
+                    reasoning_meta: None,
+                    effort: None,
+                },
+            ],
+        );
+        let second = test_turn(
+            "t2",
+            "2026-01-02T00:00:00+00:00",
+            "/p",
+            "mock/m",
+            "",
+            "done",
+            None,
+            vec![
+                crate::providers::Msg::ToolResult {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    content: "ok".into(),
+                    error: None,
+                    attachments: Vec::new(),
+                },
+                crate::providers::Msg::assistant("done"),
+            ],
+        );
+        store.append_turn(Some("th1"), &first).unwrap();
+        store.append_turn(Some("th1"), &second).unwrap();
+        let data = get_messages_data(
+            &store,
+            std::path::Path::new("/p"),
+            None,
+            Some("th1"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(data["total"], 4);
+        let messages = data["messages"].as_array().unwrap();
+        let ids: Vec<_> = messages.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["t1:0", "t1:1", "t2:0", "t2:1"]);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
+        assert_eq!(messages[1]["tool_calls"][0]["arguments"]["command"], "ls");
+        assert_eq!(messages[1]["reasoning"], "think");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["call_id"], "c1");
+        assert_eq!(messages[2]["is_error"], false);
+        assert_eq!(messages[3]["text"], "done");
+
+        let page = get_messages_data(
+            &store,
+            std::path::Path::new("/p"),
+            None,
+            Some("th1"),
+            Some(2),
+            None,
+        )
+        .unwrap();
+        let page_ids: Vec<_> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(page_ids, ["t2:0", "t2:1"]);
+        assert_eq!(page["has_more"], true);
+        let older = get_messages_data(
+            &store,
+            std::path::Path::new("/p"),
+            None,
+            Some("th1"),
+            Some(2),
+            Some("t2:1"),
+        )
+        .unwrap();
+        let older_ids: Vec<_> = older["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(older_ids, ["t1:1", "t2:0"]);
+        assert!(
+            get_messages_data(
+                &store,
+                std::path::Path::new("/p"),
+                None,
+                Some("th1"),
+                None,
+                Some("missing")
+            )
+            .unwrap_err()
+            .contains("unknown message cursor")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_sessions_filters_searches_orders_and_bounds() {
+        let dir = crate::core::testutil::scratch_path("rpc-sessions");
+        let store = crate::core::threads::Store::open_path(&dir).unwrap();
+        let one = test_turn(
+            "t1",
+            "2026-01-01T00:00:00+00:00",
+            "/p/a",
+            "mock/m",
+            "first",
+            "one",
+            None,
+            vec![crate::providers::Msg::user("first")],
+        );
+        let two = test_turn(
+            "t2",
+            "2026-01-02T00:00:00+00:00",
+            "/p/a",
+            "mock/m",
+            "",
+            "two",
+            None,
+            vec![crate::providers::Msg::assistant("two")],
+        );
+        let other = test_turn(
+            "t3",
+            "2026-01-03T00:00:00+00:00",
+            "/p/b",
+            "mock/n",
+            "other task",
+            "three",
+            None,
+            vec![crate::providers::Msg::user("other task")],
+        );
+        store.append_turn(Some("th_b"), &other).unwrap();
+        store.append_turn(Some("th_a"), &one).unwrap();
+        store.append_turn(Some("th_a"), &two).unwrap();
+
+        let all = list_sessions_data(&store, 50, false, None, None);
+        let ids: Vec<_> = all["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["th_b", "th_a"]);
+        let asc = list_sessions_data(&store, 1, true, None, None);
+        assert_eq!(asc["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(asc["sessions"][0]["id"], "th_a");
+        let scoped = list_sessions_data(&store, 50, false, Some("/p/a"), None);
+        assert_eq!(scoped["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["sessions"][0]["model"], "mock/m");
+        let searched = list_sessions_data(&store, 50, false, None, Some("OTHER"));
+        assert_eq!(searched["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(searched["sessions"][0]["id"], "th_b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_session_reports_active_branch_usage_and_timeline() {
+        let dir = crate::core::testutil::scratch_path("rpc-session");
+        let store = crate::core::threads::Store::open_path(&dir).unwrap();
+        let first = test_turn(
+            "t1",
+            "2026-01-01T00:00:00+00:00",
+            "/p/a",
+            "mock/m",
+            "first",
+            "one",
+            Some(crate::core::threads::TurnUsage {
+                input: 10,
+                output: 2,
+                cached: 1,
+                cached_write: 0,
+            }),
+            vec![
+                crate::providers::Msg::user("first"),
+                crate::providers::Msg::assistant("one"),
+            ],
+        );
+        let second = test_turn(
+            "t2",
+            "2026-01-02T00:00:00+00:00",
+            "/p/a",
+            "mock/m",
+            "",
+            "second",
+            Some(crate::core::threads::TurnUsage {
+                input: 5,
+                output: 1,
+                cached: 0,
+                cached_write: 2,
+            }),
+            vec![crate::providers::Msg::assistant("second")],
+        );
+        store.append_turn(Some("th1"), &first).unwrap();
+        store.append_turn(Some("th1"), &second).unwrap();
+        let info = get_session_data(&store, std::path::Path::new("/p"), None, Some("th1")).unwrap();
+        assert_eq!(info["id"], "th1");
+        assert_eq!(info["cwd"], "/p/a");
+        assert_eq!(info["model"], "mock/m");
+        assert_eq!(info["created"], "2026-01-01T00:00:00+00:00");
+        assert_eq!(info["updated"], "2026-01-02T00:00:00+00:00");
+        assert_eq!(info["turns"], 2);
+        assert_eq!(info["messages"], 3);
+        assert_eq!(info["preview"], "first");
+        assert_eq!(info["usage"]["input"], 15);
+        assert_eq!(info["usage"]["output"], 3);
+        assert_eq!(info["usage"]["cached"], 1);
+        assert_eq!(info["usage"]["cached_write"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_json_lists_configured_models_with_flags_and_window() {
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert(
+            "mock".to_string(),
+            crate::core::config::Provider {
+                kind: "openai-compat".into(),
+                base_url: "http://localhost/v1".into(),
+                api_key: None,
+                models: vec!["m1".into(), "m2".into()],
+            },
+        );
+        let mut options = std::collections::BTreeMap::new();
+        options.insert(
+            "mock/m2".to_string(),
+            std::collections::BTreeMap::from([(
+                "context_window".to_string(),
+                "128000".to_string(),
+            )]),
+        );
+        let cfg = crate::core::config::Config {
+            providers,
+            aliases: std::collections::BTreeMap::from([("fast".into(), "mock/m1".into())]),
+            default_model: Some("mock/m1".into()),
+            default_thinking: None,
+            model_options: options,
+        };
+        let data = models_json(&cfg, Some("mock/m2"));
+        let models = data["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["id"], "mock/m1");
+        assert_eq!(models[0]["default"], true);
+        assert_eq!(models[0]["current"], false);
+        assert_eq!(models[1]["current"], true);
+        assert_eq!(models[1]["context_window"], 128000);
+        assert_eq!(data["current"], "mock/m2");
+        assert_eq!(data["aliases"]["fast"], "mock/m1");
     }
 }
