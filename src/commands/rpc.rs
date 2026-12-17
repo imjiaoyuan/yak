@@ -229,6 +229,8 @@ struct Rpc {
 struct RpcEvents {
     seq: std::cell::Cell<u64>,
     journal: Option<Journal>,
+    /// one cached append handle for the active thread's journal
+    writer: Option<(String, crate::core::events::JournalWriter)>,
     active_thread: Option<String>,
     pending: Vec<serde_json::Value>,
     buffer_unthreaded: bool,
@@ -250,6 +252,7 @@ impl RpcEvents {
         RpcEvents {
             seq: std::cell::Cell::new(0),
             journal,
+            writer: None,
             active_thread: None,
             pending: Vec::new(),
             buffer_unthreaded,
@@ -267,13 +270,27 @@ impl RpcEvents {
     }
 
     fn append(&mut self, thread: &str, event: &serde_json::Value) {
-        let result = self
-            .journal
-            .as_ref()
-            .map(|journal| journal.append(thread, event));
-        if let Some(Err(e)) = result {
+        if !matches!(&self.writer, Some((id, _)) if id == thread) {
+            let opened = self.journal.as_ref().map(|journal| journal.writer(thread));
+            match opened {
+                None => self.writer = None,
+                Some(Ok(writer)) => self.writer = Some((thread.to_string(), writer)),
+                Some(Err(e)) => {
+                    eprintln!("Warning: event journal disabled: {e}");
+                    self.journal = None;
+                    self.writer = None;
+                    return;
+                }
+            }
+        }
+        let error = self
+            .writer
+            .as_mut()
+            .and_then(|(_, writer)| writer.append(event).err());
+        if let Some(e) = error {
             eprintln!("Warning: event journal disabled: {e}");
             self.journal = None;
+            self.writer = None;
         }
     }
 
