@@ -276,6 +276,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
             .clone()
             .unwrap_or_else(crate::core::db::ulid),
         conversation_id,
+        thread_lock: None,
         branch_parent: None,
         seed,
         thinking,
@@ -288,6 +289,10 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         last_turn: None,
     };
 
+    // a resumed or forked conversation has a writer identity now: claim it
+    // before any task can append a round; a fresh session locks its first
+    // persisted thread automatically
+    session.acquire_thread_lock()?;
     // a continued thread may already exceed its window: project it down
     // before the first request so the first turn does not have to
     if resumed {

@@ -138,6 +138,7 @@ fn failed_usage_fixture(
         .unwrap()
         .read_thread(session.conversation_id.as_deref().unwrap())
         .unwrap();
+    session.thread_lock = None;
     let _ = std::fs::remove_dir_all(dir);
     (session.usage, turns, events)
 }
@@ -200,6 +201,7 @@ fn persist_test_round(session: &mut Session, messages: &[Msg]) {
             cwd: &session.cwd,
             system: session.system.as_deref(),
         },
+        None,
         messages,
         None,
         "",
@@ -240,6 +242,7 @@ fn tight_session(seed: Vec<Msg>) -> Session {
         stream: true,
         store: None,
         conversation_id: None,
+        thread_lock: None,
         cache_key: "cache-test".to_string(),
         seed,
         context_marker: None,
@@ -414,6 +417,7 @@ fn assert_task_surfaces_match(fail: bool) {
             assert_eq!(actual, expected);
         }
         previous = Some(actual);
+        session.thread_lock = None;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -580,6 +584,7 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
         stream: true,
         store: Some(store),
         conversation_id: None,
+        thread_lock: None,
         context_marker: None,
         cache_key: "round-persist".to_string(),
         seed: Vec::new(),
@@ -619,6 +624,7 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
     // the rebuilt history is the exact wire conversation the seed now holds
     let rebuilt = rebuild_turns(&turns).expect("the chain holds");
     assert_eq!(rebuilt.messages, session.seed);
+    session.thread_lock = None;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -707,6 +713,7 @@ done
         stream: true,
         store: Some(threads::Store::open_path(&dir).unwrap()),
         conversation_id: None,
+        thread_lock: None,
         context_marker: None,
         cache_key: "round-context".to_string(),
         seed: Vec::new(),
@@ -819,6 +826,7 @@ fn a_branch_parent_is_consumed_once() {
             cwd: &dir,
             system: None,
         },
+        None,
         &[Msg::User {
             text: "two".into(),
             attachments: Vec::new(),
@@ -1044,6 +1052,7 @@ fn a_failed_round_persists_its_tool_rounds() {
         stream: true,
         store: Some(store),
         conversation_id: None,
+        thread_lock: None,
         cache_key: "cache-test".to_string(),
         seed: Vec::new(),
         branch_parent: None,
@@ -1124,6 +1133,7 @@ fn a_persist_failure_is_kept_visible() {
         stream: true,
         store: Some(store),
         conversation_id: None,
+        thread_lock: None,
         cache_key: "cache-test".to_string(),
         seed: Vec::new(),
         branch_parent: None,
@@ -1668,19 +1678,21 @@ fn json_events_name_every_update() {
         ),
         (
             AgentUpdate::ToolStart {
+                call_id: "call-1".into(),
                 name: "bash".into(),
                 preview: "$ ls".into(),
                 diff: None,
             },
-            json!({"type": "tool_start", "name": "bash", "preview": "$ ls"}),
+            json!({"type": "tool_start", "call_id": "call-1", "name": "bash", "preview": "$ ls"}),
         ),
         (
             AgentUpdate::ToolStart {
+                call_id: "call-2".into(),
                 name: "edit".into(),
                 preview: "src/x.rs".into(),
                 diff: Some("-a\n+b".into()),
             },
-            json!({"type": "tool_start", "name": "edit", "preview": "src/x.rs", "diff": "-a\n+b"}),
+            json!({"type": "tool_start", "call_id": "call-2", "name": "edit", "preview": "src/x.rs", "diff": "-a\n+b"}),
         ),
         (
             AgentUpdate::ToolLog("[exit 1]".into()),
@@ -1699,12 +1711,13 @@ fn json_events_name_every_update() {
         ),
         (
             AgentUpdate::ToolEnd {
+                call_id: "call-3".into(),
                 summary: "ok".into(),
                 is_error: false,
                 duration: std::time::Duration::from_millis(1500),
                 attachments: Vec::new(),
             },
-            json!({"type": "tool_end", "summary": "ok", "is_error": false, "durationMs": 1500}),
+            json!({"type": "tool_end", "call_id": "call-3", "summary": "ok", "is_error": false, "durationMs": 1500}),
         ),
         (
             AgentUpdate::TurnEnd {
@@ -1873,6 +1886,7 @@ fn extension_context_reports_whether_the_model_takes_images() {
 #[test]
 fn tool_end_json_names_attachments_without_their_bytes() {
     let event = crate::agent::session::persistence::event_json(&AgentUpdate::ToolEnd {
+        call_id: "call-shot".into(),
         summary: "shot".into(),
         is_error: false,
         duration: std::time::Duration::from_millis(10),

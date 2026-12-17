@@ -30,6 +30,8 @@ pub(super) fn persist_round(
     branch_parent: &mut Option<String>,
     persist_error: &mut Option<String>,
     identity: &TaskIdentity<'_>,
+    // preallocated turn id from `on_round_start`; None generates one here
+    turn_id: Option<&str>,
     messages: &[Msg],
     usage: Option<crate::core::http::Usage>,
     reasoning: &str,
@@ -87,7 +89,9 @@ pub(super) fn persist_round(
         .unwrap_or_default();
     let turn = StoredTurn {
         v: crate::core::threads::THREAD_FORMAT_VERSION,
-        id: crate::core::db::ulid(),
+        id: turn_id
+            .map(str::to_string)
+            .unwrap_or_else(crate::core::db::ulid),
         // the tree edge: Some only on the first round after a /tree jump —
         // the rounds after it extend the new branch linearly
         parent: branch_parent.take(),
@@ -134,11 +138,17 @@ pub(crate) fn event_json(u: &AgentUpdate) -> serde_json::Value {
             serde_json::json!({"type": "reasoning", "text": text})
         }
         AgentUpdate::ToolStart {
+            call_id,
             name,
             preview,
             diff,
         } => {
-            let mut v = serde_json::json!({"type": "tool_start", "name": name, "preview": preview});
+            let mut v = serde_json::json!({
+                "type": "tool_start",
+                "call_id": call_id,
+                "name": name,
+                "preview": preview
+            });
             if let Some(diff) = diff {
                 v["diff"] = serde_json::json!(diff);
             }
@@ -150,6 +160,7 @@ pub(crate) fn event_json(u: &AgentUpdate) -> serde_json::Value {
         }
         AgentUpdate::ToolReceiving => serde_json::json!({"type": "tool_receiving"}),
         AgentUpdate::ToolEnd {
+            call_id,
             summary,
             is_error,
             duration,
@@ -157,6 +168,7 @@ pub(crate) fn event_json(u: &AgentUpdate) -> serde_json::Value {
         } => {
             let mut event = serde_json::json!({
                 "type": "tool_end",
+                "call_id": call_id,
                 "summary": summary,
                 "is_error": is_error,
                 "durationMs": duration.as_millis() as u64

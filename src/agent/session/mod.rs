@@ -9,8 +9,42 @@ use crate::agent::{
     AgentOptions, AgentUpdate, ApprovalRequest, ApprovalResponse, RunCallbacks, RunRequest,
     run_agent,
 };
-use crate::core::threads::{self, StoredTurn};
+use crate::core::threads::{self, StoredTurn, ThreadLock};
 use crate::providers::{Msg, ResolvedModel};
+
+/// Metadata stamped onto RPC-mode events for the live round: the thread and
+/// the preallocated turn id every persisted round under it uses.
+#[derive(Default)]
+struct EventMeta {
+    thread: Option<String>,
+    turn: Option<String>,
+}
+
+/// Take the writer lock after the first persisted round created a thread;
+/// failure is reported loudly and recorded as a persistence problem rather
+/// than crashing the round that is already on disk.
+fn ensure_thread_lock(
+    store: Option<&threads::Store>,
+    conversation_id: Option<&str>,
+    thread_lock: &mut Option<ThreadLock>,
+    persist_error: &mut Option<String>,
+) {
+    if thread_lock.is_some() {
+        return;
+    }
+    let (Some(store), Some(cid)) = (store, conversation_id) else {
+        return;
+    };
+    match store.lock_thread(cid) {
+        Ok(lock) => *thread_lock = Some(lock),
+        Err(e) => {
+            if persist_error.is_none() {
+                *persist_error = Some(e.clone());
+            }
+            eprintln!("Warning: {e}");
+        }
+    }
+}
 
 /// The one builder for the [`AgentOptions`] both `run_task` paths share.
 /// It takes fields, not the session: a `&Session` borrow would live as
@@ -94,6 +128,9 @@ pub struct Session {
     /// store exists to write to
     pub store: Option<threads::Store>,
     pub conversation_id: Option<String>,
+    /// exclusive writer lock held for `conversation_id`, from open/resume or
+    /// the first persisted round; dropped on clear/switch/process exit
+    pub thread_lock: Option<ThreadLock>,
     /// opaque id sent as `prompt_cache_key` so a gateway keeps this
     /// conversation on one cache replica; distinct from `conversation_id`,
     /// which is a thread filename and only exists once a turn is persisted
@@ -175,12 +212,32 @@ impl Session {
     pub fn clear(&mut self) {
         self.seed.clear();
         self.conversation_id = None;
+        self.thread_lock = None;
         self.branch_parent = None;
         self.last_turn = None;
         self.usage = crate::core::http::Usage::default();
         self.last_usage = None;
         self.context_marker = None;
         self.refresh_extension_context();
+    }
+
+    /// Claim the writer lock for the current conversation. Returns Ok when
+    /// there is no store or no thread yet (a fresh first round locks itself
+    /// after persisting); a thread another live yak process is writing fails
+    /// loudly with that thread id.
+    pub fn acquire_thread_lock(&mut self) -> Result<(), String> {
+        if self.thread_lock.is_some() {
+            return Ok(());
+        }
+        let Some(store) = self.store.clone() else {
+            return Ok(());
+        };
+        let Some(cid) = self.conversation_id.clone() else {
+            return Ok(());
+        };
+        let lock = store.lock_thread(&cid)?;
+        self.thread_lock = Some(lock);
+        Ok(())
     }
 
     /// One occupancy projection for terminal extensions and RPC clients.
@@ -260,11 +317,23 @@ impl Session {
     /// Restore the active branch atomically; callers render before applying
     /// their context-size projection. A failed rebuild leaves this session intact.
     pub fn restore_thread(&mut self, cid: &str, turns: &[StoredTurn]) -> Result<(), String> {
+        let keep_lock = self.conversation_id.as_deref() == Some(cid) && self.thread_lock.is_some();
+        let next_lock = if keep_lock {
+            None
+        } else {
+            self.store
+                .as_ref()
+                .map(|store| store.lock_thread(cid))
+                .transpose()?
+        };
         let rebuilt = rebuild_turns(turns)?;
         self.seed = rebuilt.messages;
         self.system = rebuilt.system;
         self.usage = rebuilt.usage;
         self.conversation_id = Some(cid.to_string());
+        if !keep_lock {
+            self.thread_lock = next_lock;
+        }
         self.branch_parent = None;
         self.last_usage = None;
         self.context_marker = None;
@@ -425,6 +494,7 @@ impl Session {
                     name,
                     preview,
                     diff,
+                    ..
                 } => {
                     view.borrow_mut().tool_started();
                     streamed.set(false);
@@ -604,11 +674,13 @@ impl Session {
             attachments,
             RunCallbacks {
                 on_update: &mut on_update,
+                on_round_start: &mut || {},
                 on_round_end: &mut |_, _| {},
                 on_approval: &mut on_approval,
                 steer: &mut no_steering,
             },
             &mut |_| {},
+            None,
         );
         watcher.stop();
         // The input thread can observe one last key after core cleanup.
@@ -712,10 +784,17 @@ impl Session {
                 &mut self.branch_parent,
                 &mut self.persist_error,
                 &identity,
+                None,
                 &self.seed,
                 None,
                 "",
                 started,
+            );
+            ensure_thread_lock(
+                self.store.as_ref(),
+                self.conversation_id.as_deref(),
+                &mut self.thread_lock,
+                &mut self.persist_error,
             );
             let p = crate::theme::err();
             eprintln!(
@@ -744,7 +823,7 @@ impl Session {
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
         steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
     ) -> Result<(), String> {
-        self.run_task_streamed(prompt, attachments, wire, approval_sink, steer)
+        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, true)
             .map(|_| ())
     }
 
@@ -803,17 +882,37 @@ impl Session {
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
         steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, false)
+    }
+
+    fn run_task_streamed_impl(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        wire: &mut dyn FnMut(&serde_json::Value),
+        approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
+        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+        enrich_events: bool,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
         // No KeyWatcher: stdin and approval delivery belong to the caller.
         let wire = std::cell::RefCell::new(wire);
+        let event_meta = std::cell::RefCell::new(EventMeta::default());
         let cwd = self.cwd.clone();
         let mut reasoning = String::new();
         let mut on_update = |update: AgentUpdate| {
             if let AgentUpdate::ReasoningDelta(text) = &update {
                 reasoning.push_str(text);
             }
-            wire.borrow_mut()(&event_json(&update));
+            let mut event = event_json(&update);
+            if enrich_events {
+                let meta = event_meta.borrow();
+                event["thread"] = serde_json::json!(meta.thread);
+                event["turn"] = serde_json::json!(meta.turn);
+            }
+            wire.borrow_mut()(&event);
         };
         let mut on_session = |id: Option<&str>| {
+            event_meta.borrow_mut().thread = id.map(str::to_string);
             wire.borrow_mut()(&session_json(id, &cwd));
         };
         let result = self.run_task_core(
@@ -821,11 +920,13 @@ impl Session {
             attachments,
             RunCallbacks {
                 on_update: &mut on_update,
+                on_round_start: &mut || {},
                 on_round_end: &mut |_, _| {},
                 on_approval: approval_sink,
                 steer,
             },
             &mut on_session,
+            enrich_events.then_some(&event_meta),
         );
         match result {
             Ok(outcome) => {
@@ -854,6 +955,7 @@ impl Session {
         attachments: Vec<crate::providers::Attachment>,
         callbacks: RunCallbacks<'_>,
         on_session: &mut dyn FnMut(Option<&str>),
+        event_meta: Option<&std::cell::RefCell<EventMeta>>,
     ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
         // the declared hard dependencies are re-proven at every task
         // boundary: a `/reload` that broke or removed one, or a required
@@ -890,6 +992,7 @@ impl Session {
         );
         let RunCallbacks {
             on_update,
+            on_round_start: _,
             on_round_end: _, // run_task_core persists at its own round boundary
             on_approval,
             steer,
@@ -920,21 +1023,37 @@ impl Session {
             }
             on_update(update);
         };
+        let active_turn = std::cell::RefCell::new(None::<String>);
+        let mut on_round_start = || {
+            let id = crate::core::db::ulid();
+            *active_turn.borrow_mut() = Some(id.clone());
+            if let Some(meta) = event_meta {
+                meta.borrow_mut().turn = Some(id);
+            }
+        };
         let mut on_round_end =
             |messages: &[crate::providers::Msg], usage: Option<crate::core::http::Usage>| {
                 let created = self.conversation_id.is_none();
+                let turn_id = active_turn.borrow_mut().take();
                 let turn_id = persist_round(
                     self.store.as_ref(),
                     &mut self.conversation_id,
                     &mut self.branch_parent,
                     &mut self.persist_error,
                     &identity,
+                    turn_id.as_deref(),
                     messages,
                     usage,
                     &round_reasoning.borrow(),
                     round_started.get(),
                 );
                 self.last_turn = turn_id.clone();
+                ensure_thread_lock(
+                    self.store.as_ref(),
+                    self.conversation_id.as_deref(),
+                    &mut self.thread_lock,
+                    &mut self.persist_error,
+                );
                 if created && self.conversation_id.is_some() {
                     on_session(self.conversation_id.as_deref());
                 }
@@ -960,6 +1079,7 @@ impl Session {
             },
             RunCallbacks {
                 on_update: &mut record_update,
+                on_round_start: &mut on_round_start,
                 on_round_end: &mut on_round_end,
                 on_approval,
                 steer,
@@ -976,16 +1096,24 @@ impl Session {
                 Ok(outcome)
             }
             Err(failure) => {
+                let turn_id = active_turn.borrow_mut().take();
                 self.last_turn = persist_round(
                     self.store.as_ref(),
                     &mut self.conversation_id,
                     &mut self.branch_parent,
                     &mut self.persist_error,
                     &identity,
+                    turn_id.as_deref(),
                     &failure.history[failure.round_start.min(failure.history.len())..],
                     failure.usage,
                     &round_reasoning.borrow(),
                     round_started.get(),
+                );
+                ensure_thread_lock(
+                    self.store.as_ref(),
+                    self.conversation_id.as_deref(),
+                    &mut self.thread_lock,
+                    &mut self.persist_error,
                 );
                 self.context_marker = None;
                 self.seed = failure.history;
