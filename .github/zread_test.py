@@ -47,7 +47,7 @@ class ZreadTests(unittest.TestCase):
     def read(self, path, **window):
         args = {"path": str(path), "offset": 0, "limit": 0, **window}
         return subprocess.run([sys.executable, str(EXT)], input=json.dumps(args) + "\n",
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
 
     def test_a_window_names_its_lines_and_the_resume_offset(self):
         out = self.read(self.gz("a.gz", self.lines), limit=5)
@@ -85,6 +85,24 @@ class ZreadTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.splitlines(), ["s1", "s2", "", "[Showing lines 1-2 of ≥2. Use offset=3 to continue.]"])
 
+    @unittest.skipUnless(shutil.which("zstd") or shutil.which("zstdcat"), "needs the zstd CLI")
+    def test_the_zstd_cli_serves_when_the_stdlib_cannot(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("zread", EXT)
+        zread = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(zread)
+        path = self.root / "s.zst"
+        path.write_bytes(zstd_compress(b"c1\nc2\n"))
+        saved = sys.modules.get("compression.zstd")
+        sys.modules["compression.zstd"] = None  # makes `from compression.zstd import ...` fail
+        try:
+            stream, kind = zread.open_stream(str(path))
+            self.assertEqual(kind, "zstd")
+            self.assertEqual(zread.window(stream, str(path), 1, 10), (["c1", "c2"], True, 2))
+            stream.close()
+        finally:
+            sys.modules["compression.zstd"] = saved
+
     def test_a_long_line_is_capped_and_says_by_how_much(self):
         out = self.read(self.gz("long.gz", ["x" * 5000, "short"]))
         first = out.stdout.splitlines()[0]
@@ -103,7 +121,7 @@ class ZreadTests(unittest.TestCase):
         self.assertIn("no such file", out.stderr)
 
     def test_help_prints_the_usage(self):
-        out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True)
+        out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.assertEqual(out.returncode, 0)
         self.assertIn("zread", out.stdout)
 

@@ -699,7 +699,6 @@ pub(super) fn discover_in(
             };
             #[cfg(windows)]
             if !directory
-                && spec.is_none()
                 && !python
                 && manifest.as_ref().and_then(|m| m.command.as_ref()).is_none()
                 && path
@@ -708,7 +707,8 @@ pub(super) fn discover_in(
                     .is_some_and(|e| e.eq_ignore_ascii_case("py"))
             {
                 // Windows has no exec bit and .py is not a native executable
-                // suffix: run single-file Python extensions through the same
+                // suffix: single-file Python — a resident or a script tool
+                // without an interpreter of its own — runs through the same
                 // launcher as a directory main.py.
                 python = true;
             }

@@ -32,13 +32,16 @@ COMPRESS = {"gz", "bgz", "zst", "xz", "bz2", "lz4"}
 
 
 class CatStream:
-    """Decompressed bytes from a CLI decompressor; closing stops the child."""
+    """Decompressed bytes from a CLI decompressor; closing stops the child.
+    `<tool> -dc` is the portable form (Windows ships only the bare exe),
+    `<tool>cat` the Unix shorthand."""
 
-    def __init__(self, program, path):
-        if shutil.which(program) is None:
-            raise SystemExit(f"peek: `{program}` is not installed and this file needs it "
+    def __init__(self, path, tool):
+        argv = [tool, "-dc", path] if shutil.which(tool) else [tool + "cat", path]
+        if shutil.which(argv[0]) is None:
+            raise SystemExit(f"peek: `{tool}` is not installed and this file needs it "
                              "(zstd: the zstd package or Python 3.14+; lz4: the lz4 package)")
-        self.proc = subprocess.Popen([program, path], stdout=subprocess.PIPE)
+        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE)
 
     def readline(self):
         return self.proc.stdout.readline()
@@ -63,10 +66,10 @@ def open_stream(path):
         try:
             from compression.zstd import open as zstd_open  # Python 3.14+
         except ImportError:
-            return CatStream("zstdcat", path), "zstd"
+            return CatStream(path, "zstd"), "zstd"
         return zstd_open(path, "rb"), "zstd"
     if head[:4] == b"\x04\x22\x4d\x18":
-        return CatStream("lz4cat", path), "lz4"
+        return CatStream(path, "lz4"), "lz4"
     return open(path, "rb"), "plain"
 
 
@@ -373,6 +376,10 @@ def human(n):
 
 
 def main():
+    # the host speaks UTF-8 on all three pipes; a Windows pipe would otherwise
+    # default to the console codepage and choke on the first "—" or "≥"
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     if "-h" in sys.argv or "--help" in sys.argv:
         print(__doc__.strip())
         return

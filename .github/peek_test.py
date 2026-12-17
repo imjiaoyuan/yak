@@ -24,7 +24,7 @@ class PeekTests(unittest.TestCase):
 
     def peek(self, path):
         return subprocess.run([sys.executable, str(EXT)], input=json.dumps({"path": str(path)}) + "\n",
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
 
     def test_a_compressed_table_reports_columns_types_and_head(self):
         path = self.root / "x.tsv.gz"
@@ -95,7 +95,7 @@ class PeekTests(unittest.TestCase):
         self.assertIn("no such file", out.stderr)
 
     def test_help_prints_the_usage(self):
-        out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True)
+        out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.assertEqual(out.returncode, 0)
         self.assertIn("peek", out.stdout)
 

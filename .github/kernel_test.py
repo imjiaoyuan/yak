@@ -26,7 +26,7 @@ class Resident:
 
     def __init__(self, user_dir, cwd):
         self.proc = subprocess.Popen([sys.executable, str(EXT)], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         self.lines = queue.Queue()
         threading.Thread(target=lambda: [self.lines.put(line) for line in self.proc.stdout], daemon=True).start()
         self.send({"id": 1, "type": "initialize", "v": 1,
@@ -133,7 +133,7 @@ class KernelTests(unittest.TestCase):
         run = json.dumps({"id": 2, "type": "call_tool", "v": 1, "name": "kernel_run",
                           "args": {"code": "import os; open('pid', 'w').write(str(os.getpid()))"}, "context": {}}) + "\n"
         proc = subprocess.run([sys.executable, str(EXT)], input=init + run, cwd=self.root,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         pid = int((self.root / "pid").read_text())
         time.sleep(0.3)

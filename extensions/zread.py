@@ -46,6 +46,15 @@ def need(program):
                          "(zstd: install the zstd package or use Python 3.14+; lz4: the lz4 package)")
 
 
+def cat_argv(path, tool):
+    """`<tool> -dc` is the portable decompress-to-stdout form (Windows ships
+    only the bare exe); `<tool>cat` is the Unix shorthand."""
+    if shutil.which(tool):
+        return [tool, "-dc", path]
+    need(tool + "cat")
+    return [tool + "cat", path]
+
+
 def open_stream(path):
     """(stream, kind) chosen by magic bytes, never by the name; anything
     else is refused with the tool that does read it."""
@@ -61,12 +70,10 @@ def open_stream(path):
         try:
             from compression.zstd import open as zstd_open  # Python 3.14+
         except ImportError:
-            need("zstdcat")
-            return CatStream(["zstdcat", path]), "zstd"
+            return CatStream(cat_argv(path, "zstd")), "zstd"
         return zstd_open(path, "rb"), "zstd"
     if head[:4] == b"\x04\x22\x4d\x18":
-        need("lz4cat")
-        return CatStream(["lz4cat", path]), "lz4"
+        return CatStream(cat_argv(path, "lz4")), "lz4"
     raise SystemExit(f"{path}: not a compressed file — plain text goes to `read`, "
                      "other binary formats to `peek` or bash")
 
@@ -101,6 +108,10 @@ def window(stream, path, offset, limit):
 
 
 def main():
+    # the host speaks UTF-8 on all three pipes; a Windows pipe would otherwise
+    # default to the console codepage and choke on the first "—" or "≥"
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     if "-h" in sys.argv or "--help" in sys.argv:
         print(__doc__.strip())
         return
