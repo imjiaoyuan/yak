@@ -784,6 +784,7 @@ const RPC_EVENTS: &[&str] = &[
     "compacting",
     "compact_stalled",
     "stream_recovered",
+    "stream_continued",
     "tool_results_pruned",
     "approval_request",
     "result",

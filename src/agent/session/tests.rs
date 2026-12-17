@@ -109,7 +109,7 @@ fn failed_usage_fixture(
         } else {
             format!("{partial}data: {{\"error\":{{\"message\":\"failed\"}}}}\n\n")
         }];
-        if recover && !with_partial {
+        if recover {
             bodies.push("data: {\"choices\":[{\"delta\":{\"content\":\"rest\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n".into());
         }
         for body in bodies {
@@ -130,7 +130,9 @@ fn failed_usage_fixture(
         &mut |_| ApprovalResponse::Deny,
         &mut || None,
     );
-    assert_eq!(result.is_ok(), recover && !with_partial);
+    // a recoverable stream succeeds whether it was resent (nothing visible)
+    // or continued from its partial answer
+    assert_eq!(result.is_ok(), recover);
     server.join().unwrap();
     let turns = session
         .store
@@ -158,19 +160,30 @@ fn failed_round_usage_reaches_the_session_thread_and_json_once() {
     assert_eq!(events.last().unwrap()["text"], "partial");
 }
 
+/// A stream dropped after answer text began is saved as its own round, its
+/// reported usage counted once, and the task continues from the partial
+/// answer: the `--json` stream carries the continuation and the final text
+/// is the whole answer.
 #[test]
-fn a_dropped_partial_round_is_saved_and_counted_once() {
+fn a_dropped_partial_round_is_saved_once_and_the_task_continues() {
     let (usage, turns, events) = failed_usage_fixture(true, true);
-    assert_eq!((usage.input, usage.output), (40, 5));
-    assert_eq!(turns.len(), 1);
+    assert_eq!((usage.input, usage.output), (90, 12));
+    assert_eq!(turns.len(), 2);
     assert_eq!(rebuild_turns(&turns).unwrap().usage, usage);
     assert_eq!(
         events
             .iter()
             .filter(|event| event["type"] == "turn_end")
             .count(),
-        1
+        2
     );
+    let continued: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "stream_continued")
+        .collect();
+    assert_eq!(continued.len(), 1);
+    assert_eq!(continued[0]["chars"], 7);
+    assert_eq!(events.last().unwrap()["text"], "partialrest");
 }
 
 #[test]

@@ -633,6 +633,26 @@ impl Session {
                     }
                     view.borrow_mut().resume_wait();
                 }
+                AgentUpdate::StreamContinued { chars, error } => {
+                    view.borrow_mut().pause();
+                    let p = crate::theme::err();
+                    // the cut landed after answer text began: that text is
+                    // kept and the next round continues from it
+                    if crate::providers::is_truncation(&error) {
+                        eprintln!(
+                            "{}! {error}; partial answer kept ({chars} chars), continuing{}",
+                            p.red, p.reset
+                        );
+                    } else {
+                        eprintln!(
+                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}",
+                            p.dim,
+                            crate::theme::NOTICE,
+                            p.reset
+                        );
+                    }
+                    view.borrow_mut().resume_wait();
+                }
                 AgentUpdate::ToolResultsPruned { count: _ } => {
                     // settle the row and stay quiet: like auto-compaction
                     // itself, this is maintenance the session does on its
