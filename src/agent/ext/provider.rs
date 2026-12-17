@@ -371,12 +371,16 @@ impl ProviderBackend for ExtProviderBackend {
         input: &PromptInput,
         stream: bool,
         extra_headers: &[(String, String)],
+        stale: bool,
     ) -> Result<PreparedResponse, String> {
-        let params = json!({
+        let mut params = json!({
             "provider": provider_object(model, extra_headers)?,
             "cache_key": input.cache_key,
             "stream": stream,
         });
+        if stale {
+            params["stale"] = json!(true);
+        }
         let result = self.ext.provider_call("prepare", params, PREPARE_TIMEOUT)?;
         let mut prepared = parse_prepared_response(&result)?;
         prepared.headers = merge_headers(prepared.headers, extra_headers);
