@@ -4,6 +4,7 @@ config.json, runs one-shot agent tasks, then exercises the extension host
 (a user extension registering a tool).
 Exit code is nonzero on any assertion failure."""
 
+import gzip
 import http.server
 import json
 import os
@@ -179,6 +180,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         {"index": 0, "id": "call_wt", "type": "function",
                          "function": {"name": "subagent",
                                       "arguments": args}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            self.sse(chunks)
+            return
+        # zread/peek lane, gated by a flag: earlier lanes leave their own
+        # tools mounted, and their handlers would otherwise answer first
+        if seen.get("data_lane") and body.get("model") == "m-wc":
+            name = seen.get("data_tool")
+            call_args = {
+                "zread": {"path": seen.get("zread_path"), "offset": 0, "limit": 2},
+                "peek": {"path": seen.get("peek_path")},
+            }[name]
+            messages = body.get("messages", [])
+            if any(m.get("role") == "tool" for m in messages):
+                seen[name + "_result"] = messages
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": {
+                        "zread": "paged", "peek": "peeked"}[name]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "call_" + name, "type": "function",
+                         "function": {"name": name, "arguments": json.dumps(call_args)}}]}}]},
                     {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
                 ]
             self.sse(chunks)
@@ -1301,6 +1327,41 @@ def main():
         tool_msgs = [m for m in round2 if m.get("role") == "tool"]
         assert tool_msgs and "hello dev" in tool_msgs[0].get("content", ""), \
             f"rust tool result missing: {json.dumps(round2)[-300:]!r}"
+
+    # zread/peek lane: the shipped compressed-text pager and data-file
+    # summarizer, copied as-is into the isolated home and called once each
+    # through the host's script-tool path (JSON arguments on stdin)
+    ex = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extensions")
+    for name in ("zread", "peek"):
+        shutil.copy(os.path.join(ex, name + ".py"), os.path.join(user, "extensions", name + ".py"))
+    with gzip.open(os.path.join(work, "lines.gz"), "wt") as f:
+        f.write("alpha\nbeta\ngamma\n")
+    seen["zread_path"] = os.path.join(work, "lines.gz")
+    seen["data_lane"] = True
+    seen["data_tool"] = "zread"
+    z = run([binary, "--no-session", "-m", "mock-wc/m-wc",
+             "page the file"], env, cwd=work, stdin=subprocess.DEVNULL)
+    assert z.returncode == 0, f"zread agent rc={z.returncode} err={z.stderr[-800:]}"
+    assert "zread" in (seen.get("tools") or []), f"zread not mounted: {seen.get('tools')}"
+    tool_msgs = [m for m in seen.get("zread_result") or [] if m.get("role") == "tool"]
+    assert tool_msgs and "alpha\nbeta" in tool_msgs[0].get("content", "") \
+        and "Use offset=3" in tool_msgs[0].get("content", ""), \
+        f"zread result missing: {json.dumps(seen.get('zread_result'))[-300:]!r}"
+    assert "paged" in z.stdout + z.stderr, f"final answer missing: {(z.stdout + z.stderr)[-300:]!r}"
+    with gzip.open(os.path.join(work, "x.tsv.gz"), "wt") as f:
+        f.write("a\tb\n1\t2\n")
+    seen["peek_path"] = os.path.join(work, "x.tsv.gz")
+    seen["data_tool"] = "peek"
+    k = run([binary, "--no-session", "-m", "mock-wc/m-wc",
+             "summarize the file"], env, cwd=work, stdin=subprocess.DEVNULL)
+    assert k.returncode == 0, f"peek agent rc={k.returncode} err={k.stderr[-800:]}"
+    assert "peek" in (seen.get("tools") or []), f"peek not mounted: {seen.get('tools')}"
+    tool_msgs = [m for m in seen.get("peek_result") or [] if m.get("role") == "tool"]
+    assert tool_msgs and "2 columns" in tool_msgs[0].get("content", ""), \
+        f"peek result missing: {json.dumps(seen.get('peek_result'))[-300:]!r}"
+    assert "peeked" in k.stdout + k.stderr, f"final answer missing: {(k.stdout + k.stderr)[-300:]!r}"
+
+    seen["data_lane"] = False
 
     # the reference-template lane: the node template in extensions speaks the
     # protocol natively (initialize -> advertised tools), so the reference-style
