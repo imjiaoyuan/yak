@@ -93,7 +93,9 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | Relative path | Owner / purpose |
 |---|---|
 | `threads/<ulid>.jsonl` | conversation transcript |
+| `threads/<ulid>.lock` | live writer lock (empty advisory sidecar) |
 | `threads/thread-names.json` | session display names |
+| `events/<ulid>.jsonl` | RPC event journal for replay |
 | `config.json`, `auth.json` | settings and OAuth credentials |
 | `history.jsonl` | REPL history |
 | `extensions/blacklist/blacklist` | command ask-list, owned by the `blacklist` plugin (a legacy root `blacklist` is migrated there; a project `.yak/blacklist` is read in place) |
