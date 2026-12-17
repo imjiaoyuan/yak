@@ -534,6 +534,26 @@ pub(crate) fn replay_reasoning(m: &ResolvedModel) -> bool {
 pub(crate) fn dispatch(
     req: HttpRequest,
     stream: bool,
+    feed: impl FnMut(
+        &str,
+        &Value,
+        &mut Option<Usage>,
+        &mut StopReason,
+        &mut dyn FnMut(Event),
+    ) -> Result<(), String>,
+    complete: impl Fn(&Value, &mut dyn FnMut(Event)),
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    dispatch_with_terminal(&req, stream, &|_, _| false, feed, complete, on_event)
+}
+
+/// [`dispatch`] with a protocol-specific completion marker: a chunk for which
+/// `terminal` returns true means the answer is complete even if the
+/// connection then drops before `[DONE]`.
+pub(crate) fn dispatch_with_terminal(
+    req: &HttpRequest,
+    stream: bool,
+    terminal: &dyn Fn(&str, &Value) -> bool,
     mut feed: impl FnMut(
         &str,
         &Value,
@@ -547,7 +567,7 @@ pub(crate) fn dispatch(
     if stream {
         let mut usage: Option<Usage> = None;
         let mut stop = StopReason::default();
-        stream_events(&req, |event_type, chunk| {
+        stream_events_with_terminal(req, terminal, |event_type, chunk| {
             let result = feed(event_type, chunk, &mut usage, &mut stop, on_event);
             if let Some(usage) = usage {
                 on_event(Event::Usage(usage));
@@ -557,7 +577,7 @@ pub(crate) fn dispatch(
         on_event(Event::Done { usage, stop });
         Ok(())
     } else {
-        let value = complete_json(&req)?;
+        let value = complete_json(req)?;
         complete(&value, on_event);
         Ok(())
     }
@@ -685,7 +705,9 @@ pub fn is_truncation(error: &str) -> bool {
 /// `message_stop` for anthropic, or a terminal Responses event —
 /// is a truncation, not a success: the
 /// answer half-arrived and must surface as an error instead of being
-/// logged as a finished turn.
+/// logged as a finished turn. Adapters go through `dispatch_with_terminal`
+/// with their own completion marker; this marker-less form serves tests.
+#[cfg(test)]
 pub fn stream_events(
     req: &HttpRequest,
     on_value: impl FnMut(&str, &Value) -> Result<(), String>,
@@ -763,7 +785,14 @@ pub(crate) fn stream_events_with_terminal(
         // is not an SSE end marker: trailing usage must still be consumed.
         stop_reading || stream_error.is_some()
     });
-    result.map_err(|e| e.to_string())?;
+    match result {
+        Ok(()) => {}
+        // The provider already said the answer is complete (a finish marker
+        // or [DONE]): a connection dropped after that cost only trailing
+        // usage or keepalive bytes, not the answer, so it is not a failure.
+        Err(e) if saw_done && e.status == 0 && e.message.starts_with("stream") => {}
+        Err(e) => return Err(e.to_string()),
+    }
     match stream_error {
         Some(err) => Err(err),
         None if !saw_done => Err(TRUNCATED_STREAM.to_string()),
