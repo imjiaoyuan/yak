@@ -704,8 +704,18 @@ impl Ext {
                         return Err(format!("extension '{}' is not running", self.name));
                     }
                     if Instant::now() >= deadline {
-                        crate::core::sync::lock(&handles.pending).remove(&id);
-                        self.retire_conn();
+                        let other_waiting = {
+                            let mut pending = crate::core::sync::lock(&handles.pending);
+                            pending.remove(&id);
+                            !pending.is_empty()
+                        };
+                        if other_waiting {
+                            // another request still owns the resident: cancel
+                            // only this stream instead of killing the process
+                            let _ = handles.writer.send(interrupt_frame(id));
+                        } else {
+                            self.retire_conn();
+                        }
                         return Err(format!(
                             "extension '{}' timed out after {}s",
                             self.name,
