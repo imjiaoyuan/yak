@@ -4,7 +4,6 @@
 //! `windows-sys` crate is added.
 
 use std::ffi::c_void;
-use std::io::{BufRead, Write};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -199,63 +198,6 @@ fn console_input_handle() -> Option<*mut c_void> {
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     let invalid = h.is_null() || h as usize == usize::MAX;
     (!invalid).then_some(h)
-}
-
-/// Prompt on stderr with console echo disabled. If the console cannot be
-/// configured, the existing platform behavior is preserved: visible input.
-pub fn read_hidden(prompt: &str) -> std::io::Result<String> {
-    eprint!("{prompt}");
-    std::io::stderr().flush()?;
-
-    if let Some(handle) = console_input_handle() {
-        let mut saved_mode = 0;
-        if unsafe { GetConsoleMode(handle, &mut saved_mode) } != 0 {
-            let quiet_mode = saved_mode & !ENABLE_ECHO_INPUT;
-            if unsafe { SetConsoleMode(handle, quiet_mode) } != 0 {
-                let line = read_console_line(handle);
-                let _ = unsafe { SetConsoleMode(handle, saved_mode) };
-                if let Some(line) = line {
-                    eprintln!();
-                    if line.trim() == "\u{1b}" {
-                        return Err(std::io::ErrorKind::Interrupted.into());
-                    }
-                    return Ok(line);
-                }
-            }
-        }
-    }
-
-    // Visible fallback, matching the pre-platform behavior.
-    let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line)? == 0 {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
-    }
-    if line.trim() == "\u{1b}" {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
-}
-
-fn read_console_line(handle: *mut c_void) -> Option<String> {
-    let mut units = [0u16; 4096];
-    let mut read = 0u32;
-    let ok = unsafe {
-        ReadConsoleW(
-            handle,
-            units.as_mut_ptr(),
-            units.len() as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 || read == 0 {
-        return None;
-    }
-    let end = units[..read as usize]
-        .iter()
-        .position(|u| *u == b'\r' as u16 || *u == b'\n' as u16)
-        .unwrap_or(read as usize);
-    Some(String::from_utf16_lossy(&units[..end]))
 }
 
 pub fn term_size() -> TermSize {

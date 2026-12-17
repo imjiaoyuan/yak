@@ -30,7 +30,7 @@ fn initialize_provider_meta_matches_sidecar_and_validates_fields() {
     let declared = vec!["x".to_string()];
     let parsed = super::provider::parse_provider_meta(
         &json!({"providers": [{
-            "kind": "x", "wire": "responses", "auth": "oauth",
+            "kind": "x", "wire": "responses",
             "options": {"strict_null_tools": true, "force_stream": "true"}
         }]}),
         &declared,
@@ -39,7 +39,6 @@ fn initialize_provider_meta_matches_sidecar_and_validates_fields() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].kind, "x");
     assert_eq!(parsed[0].wire, ProviderWire::Responses);
-    assert_eq!(parsed[0].auth, ProviderAuth::OAuth);
     assert!(
         parsed[0]
             .options
@@ -143,7 +142,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *initialize*)
-      printf '{"id":%s,"result":{"providers":[{"kind":"fake","wire":"native","auth":"api_key"}]}}\n' "$id"
+      printf '{"id":%s,"result":{"providers":[{"kind":"fake","wire":"native"}]}}\n' "$id"
       ;;
     *'"action":"stream"'*)
       printf '{"type":"provider_event","v":1,"id":%s,"event":{"type":"text","text":"hello"}}\n' "$id"
@@ -236,29 +235,17 @@ done
 
 #[cfg(unix)]
 #[test]
-fn provider_host_parses_models_login_and_logout_actions() {
+fn provider_host_parses_models_action() {
     let dir = crate::core::testutil::scratch_dir("ext-provider-actions");
     let body = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *initialize*)
-      printf '{"id":%s,"result":{"providers":[{"kind":"fake","wire":"responses","auth":"oauth","options":{"strict_null_tools":"true"}}]}}\n' "$id"
+      printf '{"id":%s,"result":{"providers":[{"kind":"fake","wire":"native"}]}}\n' "$id"
       ;;
     *'"action":"models"'*)
       printf '{"id":%s,"result":{"url":"http://127.0.0.1:9/models","models":[{"id":"m1","context_window":111},{"id":"m2"}]}}\n' "$id"
-      ;;
-    *'"action":"model_info"'*)
-      printf '{"id":%s,"result":{"context_window":5000}}\n' "$id"
-      ;;
-    *'"action":"presets"'*)
-      printf '{"id":%s,"result":{"presets":[{"id":"fake","kind":"fake","base_url":"http://localhost","env":"FAKE_KEY"}]}}\n' "$id"
-      ;;
-    *'"action":"login_start"'*)
-      printf '{"id":%s,"result":{"login_id":"L1","url":"http://auth/start","redirect_uri":"http://127.0.0.1:1455/auth/callback","auth_file":"/tmp/auth.json"}}\n' "$id"
-      ;;
-    *'"action":"login_poll"'*|*'"action":"login_callback"'*)
-      printf '{"id":%s,"result":{"status":"done"}}\n' "$id"
       ;;
     *shutdown*) break ;;
     *) printf '{"id":%s,"result":null}\n' "$id" ;;
@@ -278,8 +265,6 @@ done
         exts: vec![ext],
         script_tools: Vec::new(),
     };
-    let meta = host.provider_meta("fake").unwrap().unwrap();
-    assert_eq!(meta.auth, ProviderAuth::OAuth);
     let provider = crate::core::config::Provider {
         kind: "fake".into(),
         base_url: "http://localhost".into(),
@@ -302,44 +287,5 @@ done
     );
     assert_eq!(found.models[0].context_window, Some(111));
     assert_eq!(found.models[1].context_window, None);
-    let presets = host.provider_presets().unwrap();
-    assert_eq!(presets.len(), 1);
-    assert_eq!(presets[0].id, "fake");
-    assert_eq!(presets[0].env, "FAKE_KEY");
-    let mut model = ResolvedModel {
-        provider_name: "acct".into(),
-        kind: "fake".into(),
-        base_url: "http://localhost".into(),
-        api_key: Some("key".into()),
-        model_id: "m1".into(),
-        backend: None,
-        context_window: None,
-        options: vec![],
-    };
-    host.attach_model_provider(&mut model).unwrap();
-    assert_eq!(model.context_window, Some(5000));
-    assert!(
-        model
-            .options
-            .contains(&("strict_null_tools".to_string(), "true".to_string()))
-    );
-    let login = host
-        .provider_login_start("acct", &provider, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(login.url(), "http://auth/start");
-    assert_eq!(
-        login.redirect_uri(),
-        Some("http://127.0.0.1:1455/auth/callback")
-    );
-    assert_eq!(login.auth_file(), Some("/tmp/auth.json"));
-    assert!(login.poll().unwrap());
-    assert!(
-        login
-            .callback("http://127.0.0.1:1455/auth/callback?code=x")
-            .unwrap()
-    );
-    login.cancel();
-    assert!(host.provider_logout("acct", &provider).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

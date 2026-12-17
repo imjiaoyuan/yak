@@ -343,7 +343,7 @@ pub fn resolve_run_model(
         .or(stored_default);
     let Some(query) = query else {
         return Err(
-            "No default model configured. Run `yak` and use /login (or edit config.json), or pass -m."
+            "No default model configured. Run `yak` and use /model (or edit config.json), or pass -m."
                 .to_string(),
         );
     };

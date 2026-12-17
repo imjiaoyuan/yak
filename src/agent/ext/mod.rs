@@ -97,19 +97,11 @@ pub struct SkillMeta {
 /// OpenAI Responses codec builds, sends and decodes the request.
 pub use crate::providers::ProviderWire;
 
-/// How a provider plugin authenticates its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderAuth {
-    ApiKey,
-    OAuth,
-}
-
 /// One provider kind advertised by an extension's `initialize` reply.
 #[derive(Clone, Debug)]
 pub struct ProviderMeta {
     pub kind: String,
     pub wire: ProviderWire,
-    pub auth: ProviderAuth,
     /// plugin default request options (lower precedence than config/model/CLI
     /// options); e.g. a Responses wire can declare force_stream/strict rules
     pub options: Vec<(String, String)>,
@@ -2738,7 +2730,6 @@ mod script;
 
 use manifest::{Discovered, LazyDecl, apply_env_filter, explicit_launch, file_fingerprint_with};
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
-pub use provider::ProviderLogin;
 pub use roots::discover_dirs;
 
 #[cfg(test)]

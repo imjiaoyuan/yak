@@ -1,6 +1,5 @@
 //! Provider-plugin capability: discovery metadata, request preparation,
-//! normalized native-wire streaming and provider lifecycle actions (models,
-//! login, logout).
+//! normalized native-wire streaming and model discovery.
 
 use super::*;
 use crate::core::config::Provider;
@@ -61,16 +60,6 @@ pub(super) fn parse_provider_meta(
                 ));
             }
         };
-        let auth = match object.get("auth") {
-            None | Some(Value::Null) => ProviderAuth::ApiKey,
-            Some(Value::String(auth)) if auth == "api_key" => ProviderAuth::ApiKey,
-            Some(Value::String(auth)) if auth == "oauth" => ProviderAuth::OAuth,
-            Some(other) => {
-                return Err(format!(
-                    "provider '{kind}' has invalid \"auth\" {other}; want \"api_key\" or \"oauth\""
-                ));
-            }
-        };
         let mut options = Vec::new();
         match object.get("options") {
             None | Some(Value::Null) => {}
@@ -101,7 +90,6 @@ pub(super) fn parse_provider_meta(
         providers.push(ProviderMeta {
             kind,
             wire,
-            auth,
             options,
         });
     }
@@ -505,82 +493,6 @@ pub struct ProviderModels {
     pub models: Vec<ProviderModel>,
 }
 
-/// One `/login` preset contributed by a provider plugin.
-pub struct ProviderPreset {
-    pub id: String,
-    pub kind: String,
-    pub base_url: String,
-    pub env: String,
-}
-
-/// One in-progress provider plugin login. Dropping it does not cancel the
-/// plugin-side listener; call [`ProviderLogin::cancel`] on every abandoned
-/// path so the loopback port is released.
-pub struct ProviderLogin {
-    ext: Arc<Ext>,
-    login_id: String,
-    url: String,
-    redirect_uri: Option<String>,
-    auth_file: Option<String>,
-}
-
-fn login_status(value: &Value) -> Result<bool, String> {
-    match value.get("status").and_then(Value::as_str) {
-        Some("pending") => Ok(false),
-        Some("done") => Ok(true),
-        Some(other) => Err(format!(
-            "provider login status must be \"pending\" or \"done\", got '{other}'"
-        )),
-        None => Err("provider login reply is missing \"status\"".to_string()),
-    }
-}
-
-impl ProviderLogin {
-    /// The authorization URL the plugin built for this login attempt.
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    /// The loopback redirect URI the plugin is listening on, when reported.
-    pub fn redirect_uri(&self) -> Option<&str> {
-        self.redirect_uri.as_deref()
-    }
-
-    /// The credential file the plugin writes, when reported.
-    pub fn auth_file(&self) -> Option<&str> {
-        self.auth_file.as_deref()
-    }
-
-    /// Poll for a browser callback; `Ok(true)` means the token was saved.
-    pub fn poll(&self) -> Result<bool, String> {
-        let result = self.ext.provider_call(
-            "login_poll",
-            json!({"login_id": self.login_id}),
-            ACTION_TIMEOUT,
-        )?;
-        login_status(&result)
-    }
-
-    /// Complete from a pasted callback URL; `Ok(true)` means the token was saved.
-    pub fn callback(&self, url: &str) -> Result<bool, String> {
-        let result = self.ext.provider_call(
-            "login_callback",
-            json!({"login_id": self.login_id, "url": url}),
-            ACTION_TIMEOUT,
-        )?;
-        login_status(&result)
-    }
-
-    /// Tell the plugin to close its callback listener and drop login state.
-    pub fn cancel(&self) {
-        let _ = self.ext.provider_call(
-            "login_cancel",
-            json!({"login_id": self.login_id}),
-            ACTION_TIMEOUT,
-        );
-    }
-}
-
 impl Extensions {
     fn provider_entry(&self, kind: &str) -> Result<Option<(Arc<Ext>, ProviderMeta)>, String> {
         let mut found: Option<(Arc<Ext>, ProviderMeta)> = None;
@@ -614,33 +526,6 @@ impl Extensions {
             found = Some((Arc::clone(ext), meta.clone()));
         }
         Ok(found)
-    }
-
-    /// Provider metadata for a configured kind, if an installed plugin owns it.
-    pub fn provider_meta(&self, kind: &str) -> Result<Option<ProviderMeta>, String> {
-        Ok(self.provider_entry(kind)?.map(|(_, meta)| meta))
-    }
-
-    /// All advertised provider kinds and their auth mode, sorted by kind.
-    pub fn provider_kinds(&self) -> Result<Vec<(String, ProviderAuth)>, String> {
-        let mut out: Vec<(String, ProviderAuth)> = Vec::new();
-        for ext in &self.exts {
-            let state = crate::core::sync::lock(&ext.state);
-            let Ok(state) = &*state else {
-                continue;
-            };
-            for meta in &state.providers {
-                if out.iter().any(|(kind, _)| kind == &meta.kind) {
-                    return Err(format!(
-                        "provider kind '{}' is registered by more than one extension",
-                        meta.kind
-                    ));
-                }
-                out.push((meta.kind.clone(), meta.auth));
-            }
-        }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
     }
 
     /// Attach the matching provider plugin backend to a resolved model,
@@ -687,65 +572,6 @@ impl Extensions {
             wire: meta.wire,
         }));
         Ok(())
-    }
-
-    /// Provider presets contributed by installed provider plugins.
-    pub fn provider_presets(&self) -> Result<Vec<ProviderPreset>, String> {
-        let mut out = Vec::new();
-        for ext in &self.exts {
-            let has_providers = {
-                let state = crate::core::sync::lock(&ext.state);
-                state
-                    .as_ref()
-                    .ok()
-                    .is_some_and(|state| !state.providers.is_empty())
-            };
-            if !has_providers {
-                continue;
-            }
-            let result = ext.provider_call("presets", json!({}), ACTION_TIMEOUT)?;
-            let list = result
-                .get("presets")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    format!(
-                        "provider plugin '{}' presets result needs a \"presets\" list",
-                        ext.name
-                    )
-                })?;
-            for item in list {
-                let object = item.as_object().ok_or_else(|| {
-                    format!(
-                        "provider plugin '{}' preset entries must be objects",
-                        ext.name
-                    )
-                })?;
-                let text = |field: &str| -> Result<String, String> {
-                    object
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.trim().is_empty())
-                        .map(str::to_string)
-                        .ok_or_else(|| {
-                            format!(
-                                "provider plugin '{}' preset needs a nonempty \"{field}\" string",
-                                ext.name
-                            )
-                        })
-                };
-                out.push(ProviderPreset {
-                    id: text("id")?,
-                    kind: text("kind")?,
-                    base_url: text("base_url")?,
-                    env: object
-                        .get("env")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                });
-            }
-        }
-        Ok(out)
     }
 
     /// Discover models through a plugin provider. `Ok(None)` means no plugin
@@ -806,77 +632,5 @@ impl Extensions {
             Some(_) => return Err("provider models \"url\" must be a string".to_string()),
         };
         Ok(Some(ProviderModels { url, models }))
-    }
-
-    /// Begin an interactive OAuth provider login through its plugin.
-    /// `Ok(None)` means no plugin owns the kind.
-    pub fn provider_login_start(
-        &self,
-        name: &str,
-        provider: &Provider,
-        api_key: Option<&str>,
-    ) -> Result<Option<ProviderLogin>, String> {
-        let Some((ext, _)) = self.provider_entry(&provider.kind)? else {
-            return Ok(None);
-        };
-        let result = ext.provider_call(
-            "login_start",
-            json!({"provider": provider_payload(name, provider, api_key)}),
-            ACTION_TIMEOUT,
-        )?;
-        let object = result
-            .as_object()
-            .ok_or("provider login_start result must be an object")?;
-        let login_id = object
-            .get("login_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or("provider login_start result needs a nonempty \"login_id\"")?
-            .to_string();
-        let url = object
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-            .ok_or("provider login_start result needs a nonempty \"url\"")?
-            .to_string();
-        let redirect_uri = match object.get("redirect_uri") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
-            Some(_) => {
-                return Err(
-                    "provider login_start \"redirect_uri\" must be a nonempty string".to_string(),
-                );
-            }
-        };
-        let auth_file = match object.get("auth_file") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
-            Some(_) => {
-                return Err(
-                    "provider login_start \"auth_file\" must be a nonempty string".to_string(),
-                );
-            }
-        };
-        Ok(Some(ProviderLogin {
-            ext,
-            login_id,
-            url,
-            redirect_uri,
-            auth_file,
-        }))
-    }
-
-    /// Remove credentials owned by the provider plugin for `name`.
-    /// `Ok(false)` means no plugin owns the kind.
-    pub fn provider_logout(&self, name: &str, provider: &Provider) -> Result<bool, String> {
-        let Some((ext, _)) = self.provider_entry(&provider.kind)? else {
-            return Ok(false);
-        };
-        let _ = ext.provider_call(
-            "logout",
-            json!({"provider": provider_payload(name, provider, None)}),
-            ACTION_TIMEOUT,
-        )?;
-        Ok(true)
     }
 }

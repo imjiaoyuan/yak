@@ -99,7 +99,7 @@ pub struct ToolFilter {
 /// Everything one agent task needs; the interactive REPL reuses this across
 /// tasks, evolving `seed`/`conversation_id` as it goes.
 pub struct Session {
-    /// The active model. None until `/login` or `/model` sets one: a fresh
+    /// The active model. None until `/model` sets one: a fresh
     /// install has no stored default, and the REPL still has to open so those
     /// commands are reachable. `run_task` fails loudly while it is None.
     pub model: Option<ResolvedModel>,
@@ -389,13 +389,9 @@ impl Session {
         if self.json {
             return self.run_task_json(prompt, attachments);
         }
-        // no model yet: /login and /model configure one, but a task cannot
-        // run without it
+        // no model yet: /model configures one, but a task cannot run without it
         let Some(model) = self.model.as_ref() else {
-            return Err(
-                "No model configured. Run /login to add a provider, then /model to pick one."
-                    .to_string(),
-            );
+            return Err("No model configured. Use /model to pick one.".to_string());
         };
         let model_id = model.model_id.clone();
         // the shared TaskView owns the answer stream, spinner, thinking
@@ -713,10 +709,7 @@ impl Session {
     /// unfolded one.
     pub fn compact_manual(&mut self, focus: Option<&str>) -> Result<(), String> {
         let Some(model) = self.model.as_ref() else {
-            return Err(
-                "No model configured. Run /login to add a provider, then /model to pick one."
-                    .to_string(),
-            );
+            return Err("No model configured. Use /model to pick one.".to_string());
         };
         if self.seed.is_empty() {
             return Err("nothing to compact (session too small)".to_string());
@@ -970,9 +963,7 @@ impl Session {
         }
         let Some(model) = self.model.as_ref() else {
             return Err(TaskFailure {
-                message:
-                    "No model configured. Run /login to add a provider, then /model to pick one."
-                        .into(),
+                message: "No model configured. Use /model to pick one.".into(),
                 text: String::new(),
             });
         };

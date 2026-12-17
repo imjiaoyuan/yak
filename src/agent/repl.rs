@@ -3,7 +3,7 @@
 
 use crate::agent::session::Session;
 use crate::core::threads::StoredTurn;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 
 pub fn repl(
     mut session: crate::agent::session::Session,
@@ -325,7 +325,7 @@ fn repl_help(session: &Session) -> String {
         "keys      enter submit · ctrl+j, alt+enter or \\ at end = newline · tab complete · ctrl+g editor",
     );
     h.push_str("\n           ↑/↓ history (or move between lines) · ctrl+o this help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
-    h.push_str("\ncommands   /model /thinking /login /logout /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all\n");
+    h.push_str("\ncommands   /model /thinking /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all\n");
     h.push_str(&info_rows(session, "    ", true));
     let model = match &session.thinking {
         Some(level) => format!("{} {level}", model_label(session)),
@@ -420,7 +420,7 @@ fn info_rows(session: &Session, pad: &str, full: bool) -> String {
 fn model_label(session: &Session) -> String {
     match &session.model {
         Some(m) => m.qualified_id(),
-        None => "(no model — /login or /model)".to_string(),
+        None => "(no model — /model)".to_string(),
     }
 }
 
@@ -448,8 +448,7 @@ fn compact_surface(names: &[String]) -> String {
 }
 
 const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/clear", "/exit", "/model", "/login", "/logout", "/resume", "/tree", "/export",
-    "/reload",
+    "/help", "/clear", "/exit", "/model", "/resume", "/tree", "/export", "/reload",
 ];
 
 /// Whether the line opens with a path rather than a command name. The first
@@ -906,8 +905,6 @@ fn repl_command(
             // one command per line, scannable while the picker is open
             for line in [
                 "/model         switch model and thinking effort, saved as the global default",
-                "/login         add a provider (or /login NAME to skip the list)",
-                "/logout        remove one",
                 "/resume [ID]   load a past session (id/prefix, or pick)",
                 "/tree          jump between branches of this session",
                 "/export [PATH] write this conversation to markdown",
@@ -978,88 +975,6 @@ fn repl_command(
             // Save the global default; directory memory belongs to extensions.
             if let Err(e) = crate::core::config::try_set_default_model(&choice.model) {
                 eprintln!("Warning: could not save the default: {e}");
-            }
-        }
-        "/login" => {
-            if !std::io::stdin().is_terminal() {
-                eprintln!(
-                    "{}/login needs a terminal{}",
-                    crate::theme::err().dim,
-                    crate::theme::err().reset
-                );
-                return false;
-            }
-            match crate::commands::login::wizard(
-                &session.extensions,
-                (!arg.is_empty()).then_some(arg),
-            ) {
-                Ok(()) => {
-                    // the wizard writes the picked model as the stored
-                    // default: adopt it into the live session when none is
-                    // resolved yet, so a first-run /login flows straight
-                    // into talking. A session that already runs a model
-                    // keeps it — adding a provider must not switch the
-                    // running conversation.
-                    let mut adopted = false;
-                    if session.model.is_none() {
-                        let cfg = crate::core::config::load();
-                        if let Some(q) = cfg.default_model.clone()
-                            && let Ok(mut m) = crate::providers::resolve_model_by_id(&q)
-                        {
-                            match session.extensions.attach_model_provider(&mut m) {
-                                Ok(()) => {
-                                    session.extensions.set_model(Some(m.clone()));
-                                    session.model = Some(m);
-                                    session.rebuild_tools();
-                                    adopted = true;
-                                    eprintln!(
-                                        "{}model → {}{}",
-                                        crate::theme::err().dim,
-                                        model_label(session),
-                                        crate::theme::err().reset
-                                    );
-                                }
-                                Err(e) => eprintln!("Error: {e}"),
-                            }
-                        }
-                    }
-                    if !adopted {
-                        eprintln!(
-                            "{}run /model to pick its models{}",
-                            crate::theme::err().dim,
-                            crate::theme::err().reset
-                        );
-                    }
-                }
-                Err(e) => eprintln!("Error: {e}"),
-            }
-        }
-        "/logout" => {
-            if !std::io::stdin().is_terminal() {
-                eprintln!(
-                    "{}/logout needs a terminal{}",
-                    crate::theme::err().dim,
-                    crate::theme::err().reset
-                );
-                return false;
-            }
-            if let Err(e) = crate::commands::login::logout_picker(&session.extensions) {
-                eprintln!("Error: {e}");
-            }
-            // Drop the resolved model and its credentials with the provider.
-            // Otherwise a subsequent /login keeps this stale model id/key
-            // instead of adopting the wizard's newly selected default.
-            if let Some(qualified) = session.model.as_ref().map(|m| m.qualified_id())
-                && crate::providers::resolve_model_by_id(&qualified).is_err()
-            {
-                session.model = None;
-                session.extensions.set_model(None);
-                session.rebuild_tools();
-                eprintln!(
-                    "{}current model {qualified} no longer resolves — run /model{}",
-                    crate::theme::err().dim,
-                    crate::theme::err().reset
-                );
             }
         }
         "/clear" => {
@@ -1516,8 +1431,7 @@ mod tests {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
         for kept in [
-            "model", "login", "logout", "resume", "clear", "reload", "tree", "export", "help",
-            "exit",
+            "model", "resume", "clear", "reload", "tree", "export", "help", "exit",
         ] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }

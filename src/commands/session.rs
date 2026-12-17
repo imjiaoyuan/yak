@@ -144,9 +144,9 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     }
 
     // model resolution: -m > YAK_MODEL > session's model > the default. A
-    // bare interactive start with none of those still opens the REPL: /login
-    // and /model live there, and failing here would dead-end a fresh install
-    // before it could configure a provider.
+    // bare interactive start with none of those still opens the REPL: /model
+    // lives there, and failing here would dead-end a fresh install before it
+    // could pick a provider/model.
     let mut model = match crate::providers::resolve_run_model(args, conv_model.clone(), &config) {
         Ok(m) => Some(m),
         Err(e) => {
@@ -158,7 +158,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
                 return Err(e);
             }
             eprintln!(
-                "{}no model configured — use /login to add a provider, then /model{}",
+                "{}no model configured — use /model to pick one{}",
                 crate::theme::err().dim,
                 crate::theme::err().reset
             );

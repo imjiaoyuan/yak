@@ -60,12 +60,6 @@ pub fn assume_focused() {
     FOCUS_KNOWN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Hidden input, backed by the platform console implementation. Falling back
-/// to visible input is preserved as a non-platform I/O mode.
-pub fn read_hidden(prompt: &str) -> std::io::Result<String> {
-    crate::platform::read_hidden(prompt)
-}
-
 /// Double ctrl-c exits: the first press clears the line, a second press
 /// within two seconds asks the caller to exit. Shared by every REPL.
 pub struct DoubleInterrupt(Option<std::time::Instant>);

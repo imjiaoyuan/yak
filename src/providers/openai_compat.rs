@@ -487,26 +487,23 @@ mod tests {
 
     #[test]
     fn compatible_providers_leave_output_limits_to_the_server() {
-        for entry in crate::providers::catalog::all()
-            .iter()
-            .filter(|e| e.kind == "openai-compat")
-        {
+        for url in [
+            "https://api.openai.com/v1",
+            "https://api.z.ai/api/coding/paas/v4",
+            "https://api.moonshot.ai/v1",
+            "https://api.kimi.com/coding/v1",
+            "https://api.deepseek.com",
+            "https://api.x.ai/v1",
+            "https://opencode.ai/inference/openai/v1",
+            "https://custom.example/v1",
+        ] {
             let mut m = model("openai-compat");
-            m.base_url = entry.base_url.into();
-            m.provider_name = entry.id.into();
+            m.base_url = url.into();
             let body = build_body(&m, &input(&[], &[]), true).unwrap();
-            assert!(body.get("max_tokens").is_none(), "{}: {body}", entry.id);
-            assert!(
-                body.get("max_completion_tokens").is_none(),
-                "{}: {body}",
-                entry.id
-            );
-            assert!(body.get("thinking").is_none(), "{}: {body}", entry.id);
-            assert!(
-                body.get("reasoning_effort").is_none(),
-                "{}: {body}",
-                entry.id
-            );
+            assert!(body.get("max_tokens").is_none(), "{url}: {body}");
+            assert!(body.get("max_completion_tokens").is_none(), "{url}: {body}");
+            assert!(body.get("thinking").is_none(), "{url}: {body}");
+            assert!(body.get("reasoning_effort").is_none(), "{url}: {body}");
         }
     }
 
@@ -900,20 +897,21 @@ mod tests {
         let mut i = input(&[], &[]);
         i.cache_key = Some("01HZ-conversation");
         let mut m = model("openai-compat");
-        for entry in crate::providers::catalog::all()
-            .iter()
-            .filter(|e| e.kind == "openai-compat")
-        {
-            m.base_url = entry.base_url.into();
+        for (url, keyed) in [
+            ("https://api.openai.com/v1", true),
+            ("https://api.deepseek.com", false),
+            ("https://api.z.ai/api/coding/paas/v4", false),
+            ("https://api.moonshot.ai/v1", false),
+            ("https://api.kimi.com/coding/v1", false),
+            ("https://api.x.ai/v1", false),
+            ("https://opencode.ai/inference/openai/v1", false),
+        ] {
+            m.base_url = url.into();
             let body = build_body(&m, &i, true).unwrap();
-            if entry.id == "openai" {
+            if keyed {
                 assert_eq!(body["prompt_cache_key"], "01HZ-conversation");
             } else {
-                assert!(
-                    body.get("prompt_cache_key").is_none(),
-                    "{}: {body}",
-                    entry.id
-                );
+                assert!(body.get("prompt_cache_key").is_none(), "{url}: {body}");
             }
         }
         m.base_url = "https://api.openai.com/v1".into();

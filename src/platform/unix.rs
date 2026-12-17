@@ -3,7 +3,7 @@
 //! The layout differences live in `termios_impl`; the behavioral differences
 //! stay in `linux.rs` / `macos.rs`.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::os::unix::io::AsRawFd;
 
 use super::{RawByte, TermSize};
@@ -52,10 +52,6 @@ mod termios_impl {
         b[1] &= !ICRNL_LOW;
         b[22] = vtime;
         b[23] = vmin;
-    }
-
-    pub fn echo_off(b: &mut Buf) {
-        b[12] &= !0o10; // ECHO in c_lflag
     }
 }
 
@@ -106,13 +102,9 @@ mod termios_impl {
         b.c_cc[17] = vtime;
         b.c_cc[16] = vmin;
     }
-
-    pub fn echo_off(b: &mut Buf) {
-        b.c_lflag &= !0x8; // ECHO
-    }
 }
 
-use termios_impl::{Buf, echo_off, ptr, rawify, zeroed};
+use termios_impl::{Buf, ptr, rawify, zeroed};
 
 #[cfg(target_os = "linux")]
 const TIOCGWINSZ: u64 = 0x5413;
@@ -188,98 +180,6 @@ impl Drop for RawTerm {
             let _ = unsafe { ffi::tcsetattr(self.fd, 0, ptr(&mut self.saved)) };
         }
     }
-}
-
-/// Prompt on stderr with terminal echo disabled. If the terminal cannot be
-/// configured, the existing platform behavior is preserved: visible input.
-pub fn read_hidden(prompt: &str) -> std::io::Result<String> {
-    eprint!("{prompt}");
-    std::io::stderr().flush()?;
-
-    struct EchoGuard {
-        saved: Buf,
-    }
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            let _ = unsafe { ffi::tcsetattr(0, 0, ptr(&mut self.saved)) };
-        }
-    }
-
-    let mut saved = zeroed();
-    let ok = unsafe { ffi::tcgetattr(0, ptr(&mut saved)) } == 0;
-    if ok {
-        let _guard = EchoGuard { saved };
-        let mut quiet = _guard.saved;
-        echo_off(&mut quiet);
-        let _ = unsafe { ffi::tcsetattr(0, 0, ptr(&mut quiet)) };
-        // Raw bytes so a lone ESC (cancel) is distinguishable from the escape
-        // sequences an interactive keypad sends — cooked mode would swallow it
-        // into a failed \x1b[… read. RawTerm disables ISIG, so handle ctrl+c
-        // explicitly. Keep UTF-8 as bytes until the line is complete.
-        let mut line = Vec::new();
-        match RawTerm::acquire(1, 0) {
-            Some(mut term) => {
-                let mut esc = false;
-                loop {
-                    let b = match term.next_byte() {
-                        RawByte::Key(b) => b,
-                        RawByte::Timeout if esc => {
-                            eprintln!();
-                            return Err(std::io::ErrorKind::Interrupted.into());
-                        }
-                        RawByte::Timeout => continue,
-                    };
-                    match b {
-                        b'\r' | b'\n' => break,
-                        // a keypad sequence (ESC [ … / ESC O …) arrives as
-                        // ordinary bytes; keep line empty for its duration so
-                        // the lone-ESC rule below stays a prefix test
-                        0x03 => {
-                            eprintln!();
-                            return Err(std::io::ErrorKind::Interrupted.into());
-                        }
-                        0x1b => esc = true,
-                        b'[' | b'O' if esc => esc = false,
-                        0x08 | 0x7f => crate::core::text::pop_utf8_char(&mut line),
-                        b if b >= 0x20 => {
-                            esc = false;
-                            line.push(b);
-                        }
-                        _ => {}
-                    }
-                }
-                if esc {
-                    eprintln!();
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                eprintln!();
-                return String::from_utf8(line)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-            }
-            None => {
-                // no raw terminal: read a line the cooked way
-                let mut line = String::new();
-                if std::io::stdin().lock().read_line(&mut line)? == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                eprintln!();
-                if line.trim() == "\u{1b}" {
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                return Ok(line.trim_end_matches(['\r', '\n']).to_string());
-            }
-        }
-    }
-
-    // Visible fallback, matching the pre-platform behavior.
-    let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line)? == 0 {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
-    }
-    if line.trim() == "\u{1b}" {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 pub fn term_size() -> TermSize {

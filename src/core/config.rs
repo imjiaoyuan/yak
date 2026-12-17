@@ -323,25 +323,13 @@ fn write_root(root: &serde_json::Value) -> std::io::Result<()> {
 
 // model aliases — the hand-edited "aliases" object in config.json
 
-pub fn save(config: &Config) -> std::io::Result<()> {
-    crate::core::fsx::create_private_dir_all(&user_dir())?;
-    // merge into the existing file so hand-added keys ("agent" etc.) survive
-    let mut root = read_root()?;
-    let providers = serde_json::to_value(&config.providers).expect("providers serialize");
-    if let Some(map) = root.as_object_mut() {
-        map.insert("providers".to_string(), providers);
-    }
-    write_root(&root)
-}
-
 // the default model — the "models" object in config.json:
 // {"default": "provider/model", "thinking": "high"}. One default serves
 // every mode (prompt/agent); -m and YAK_MODEL override per run. Both ride
 // `Config` (resolved at `load`) so resolution never re-reads the file.
 
-/// The same read off an explicit root: the edit paths (`clear_default_for`)
-/// work on a fresh read, not on a `Config`; `load` calls it on the parsed
-/// `models` object.
+/// The same read off an explicit root: `load` calls it on the parsed `models`
+/// object.
 fn default_model_from(models: &serde_json::Value) -> Option<&str> {
     models.get("default").and_then(|m| m.as_str())
 }
@@ -376,39 +364,6 @@ fn set_default_thinking_in(value: &mut serde_json::Value, thinking: Option<&str>
         None => {
             map.remove("thinking");
         }
-    }
-}
-
-/// Clear the default (and its thinking) when it points at `provider` —
-/// used when the provider is removed, so the dangling entry cannot block
-/// the first-provider auto-default. Returns Ok(true) when something was
-/// cleared; the write error is surfaced instead of silently dropping it.
-pub fn clear_default_for(provider: &str) -> std::io::Result<bool> {
-    let mut cleared = false;
-    edit_mode_default(|root| {
-        cleared = clear_default_for_in(root, provider);
-    })?;
-    Ok(cleared)
-}
-
-/// The pure edit: drop the default/thinking entries when they point at
-/// `provider`. Returns true when anything was removed.
-fn clear_default_for_in(root: &mut serde_json::Value, provider: &str) -> bool {
-    let prefix = format!("{provider}/");
-    let default = root
-        .get("models")
-        .and_then(|m| m.get("default"))
-        .and_then(|m| m.as_str());
-    if default.is_some_and(|m| m.starts_with(&prefix)) {
-        if let Some(models) = root.as_object_mut().and_then(|m| m.get_mut("models"))
-            && let Some(map) = models.as_object_mut()
-        {
-            map.remove("default");
-            map.remove("thinking");
-        }
-        true
-    } else {
-        false
     }
 }
 
@@ -629,20 +584,6 @@ mod default_model_tests {
             Some("20000"),
             "a bare token count is as legal as a quoted one"
         );
-    }
-
-    #[test]
-    fn clear_default_for_removes_only_a_default_pointing_at_the_provider() {
-        let mut v = json!({"models": {"default": "p/m", "thinking": "high"}});
-        assert!(clear_default_for_in(&mut v, "p"));
-        assert!(v["models"].get("default").is_none());
-        assert!(v["models"].get("thinking").is_none());
-
-        // a default aimed at another provider is left alone
-        let mut other = json!({"models": {"default": "q/m", "thinking": "medium"}});
-        assert!(!clear_default_for_in(&mut other, "p"));
-        assert_eq!(other["models"]["default"], json!("q/m"));
-        assert_eq!(other["models"]["thinking"], json!("medium"));
     }
 
     #[test]
