@@ -500,7 +500,7 @@ def assert_example_handshake(name, out):
     result = obj.get("result")
     assert obj.get("id") == 1 and isinstance(result, dict), \
         f"{name} handshake is malformed: {lines[0][:200]!r}"
-    assert any(k in result for k in ("tools", "commands", "events")), \
+    assert any(k in result for k in ("tools", "commands", "events", "providers")), \
         f"{name} advertises nothing: {result!r}"
 
 
@@ -977,6 +977,10 @@ def check_codex(binary):
             user = os.path.join(tmp, "user")
             work = os.path.join(tmp, "work")
             os.makedirs(os.path.join(user, "extensions"))
+            shutil.copytree(
+                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extensions", "providers"),
+                os.path.join(user, "extensions", "providers"),
+            )
             os.makedirs(work)
             fake_log = os.path.join(tmp, "echo.log")
             echo_body = ECHO_EXT.replace('log = os.environ["ECHO_LOG"]', 'log = os.environ["ECHO_LOG"]\nassert os.environ["YAK_BIN"] == os.environ["YAK_EXPECT_BIN"]')

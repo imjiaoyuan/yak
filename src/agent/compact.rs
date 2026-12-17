@@ -6,6 +6,95 @@ use crate::core::http::{Event, Usage};
 use crate::providers::Msg;
 use crate::providers::PromptInput;
 
+/// Room kept free below a model's window before automatic compaction.
+/// `agent.compact_buffer` accepts either an integer token count or a
+/// percentage string (`"15%"`, up to two decimals, 1..99%).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactBuffer {
+    /// Hundredths of a percent of the window (1500 = 15%).
+    Percent(u32),
+    Tokens(u64),
+}
+
+impl CompactBuffer {
+    /// Parse the `agent.compact_buffer` JSON value. Numbers are token counts;
+    /// strings are percentages such as `"15%"` or `"12.5%"`.
+    pub fn from_value(value: &serde_json::Value) -> Result<CompactBuffer, String> {
+        use serde_json::Value;
+        match value {
+            Value::Number(n) => match n.as_u64() {
+                Some(tokens) if tokens > 0 => Ok(CompactBuffer::Tokens(tokens)),
+                _ => Err("must be a positive integer token count or a percentage string".into()),
+            },
+            Value::String(raw) => {
+                let text = raw.trim();
+                let Some(number) = text.strip_suffix('%').map(str::trim) else {
+                    return Err("must be a positive integer token count or a percentage string like \"15%\"".into());
+                };
+                let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+                if whole.is_empty()
+                    || !whole.bytes().all(|b| b.is_ascii_digit())
+                    || frac.len() > 2
+                    || !frac.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(format!(
+                        "invalid percentage '{raw}' (use 1-99%, at most two decimals)"
+                    ));
+                }
+                let whole: u32 = whole
+                    .parse()
+                    .map_err(|_| format!("invalid percentage '{raw}'"))?;
+                let frac: u32 = if frac.is_empty() {
+                    0
+                } else if frac.len() == 1 {
+                    frac.parse::<u32>().unwrap_or(0) * 10
+                } else {
+                    frac.parse::<u32>().unwrap_or(0)
+                };
+                let bp = whole
+                    .checked_mul(100)
+                    .and_then(|v| v.checked_add(frac))
+                    .ok_or_else(|| format!("invalid percentage '{raw}'"))?;
+                if !(100..=9900).contains(&bp) {
+                    return Err(format!(
+                        "invalid percentage '{raw}' (use 1-99%, at most two decimals)"
+                    ));
+                }
+                Ok(CompactBuffer::Percent(bp))
+            }
+            _ => Err("must be a positive integer token count or a percentage string".into()),
+        }
+    }
+
+    /// Tokens reserved below the window for this configured buffer. A token
+    /// count at least as large as the window is ignored (default applies).
+    fn reserve(self, window: u64) -> u64 {
+        match self {
+            CompactBuffer::Percent(bp) => window.saturating_mul(u64::from(bp)) / 10_000,
+            CompactBuffer::Tokens(tokens) if tokens < window => tokens,
+            CompactBuffer::Tokens(_) => default_reserve(window),
+        }
+    }
+}
+
+/// Default percentage of the window kept as room for the next reply and the
+/// summarizer request.
+pub const RESERVE_SHARE_PERCENT: u64 = 15;
+/// Default minimum reserve for windows at least twice this size.
+pub const RESERVE_MIN_WINDOW: u64 = 32_768;
+/// Default minimum reserve for larger windows (below 32k the 15% share is
+/// used by itself, matching the shared OpenCode/DSH-shaped policy).
+pub const RESERVE_TOKENS: u64 = 16_384;
+
+fn default_reserve(window: u64) -> u64 {
+    let share = window.saturating_mul(RESERVE_SHARE_PERCENT) / 100;
+    if window >= RESERVE_MIN_WINDOW {
+        share.max(RESERVE_TOKENS)
+    } else {
+        share
+    }
+}
+
 #[derive(Clone)]
 pub struct CompactConfig {
     /// The auto-compaction trigger in tokens (`agent.compact_at_tokens`).
@@ -18,6 +107,13 @@ pub struct CompactConfig {
     pub trigger_tokens: Option<u64>,
     /// The tail compaction keeps (20k by default).
     pub keep_recent_tokens: u64,
+    /// `agent.compact_buffer`: percentage or token buffer below the window;
+    /// `None` uses the default 15% / 16k policy.
+    pub buffer: Option<CompactBuffer>,
+    /// Precompute the built-in summary shortly before the trigger while the
+    /// main request keeps going (`agent.background_compaction`). Off by
+    /// default in direct `CompactConfig::default` (tests); settings default it on.
+    pub background: bool,
 }
 
 impl Default for CompactConfig {
@@ -25,6 +121,8 @@ impl Default for CompactConfig {
         CompactConfig {
             trigger_tokens: None,
             keep_recent_tokens: 20_000,
+            buffer: None,
+            background: false,
         }
     }
 }
@@ -39,6 +137,10 @@ impl CompactConfig {
     /// cut can always be found once pressure is real, small enough that the
     /// kept tail does not crowd out the summary that replaces everything before
     /// it.
+    pub fn effective_trigger(&self, window: Option<u64>) -> u64 {
+        effective_trigger(self.trigger_tokens, self.buffer, window)
+    }
+
     pub fn effective_keep_recent(&self, trigger: u64) -> u64 {
         if trigger == 0 {
             // nothing to scale against: keep what the config asks for
@@ -119,30 +221,110 @@ pub fn should_compact(estimate: u64, trigger: u64) -> bool {
     trigger > 0 && estimate >= trigger
 }
 
-/// The room every auto-compaction leaves below the model's real window for the
-/// next answer and the summarizer call itself — the reserve
-/// (the compaction module).
-pub const RESERVE_TOKENS: u64 = 16_384;
-
 /// The auto-compaction trigger. Unconfigured (`None`) with a known window
 /// means `window - reserve` — auto-compaction is on by default, anchored to
-/// the window, never to a running count. Unconfigured with an unknown window
-/// (or one that cannot fit the reserve) turns it off: no invented fallback
-/// threshold. An explicit `Some(0)` also turns it off. A configured value can
-/// only tighten: it is capped at `window - reserve` when the window is known,
-/// and ignored (off) when it is not — a number larger than the window is not
-/// a trigger the run could ever usefully cross.
-pub fn effective_trigger(configured: Option<u64>, window: Option<u64>) -> u64 {
-    let ceiling = window.map(|w| w.saturating_sub(RESERVE_TOKENS));
-    match (configured, ceiling) {
-        // off is off, whatever the window says
-        (Some(0), _) => 0,
-        // no window to anchor to: this side never invents a threshold
-        (_, None) | (None, Some(0)) => 0,
-        // unconfigured with a window that has room: on by default
-        (None, Some(c)) => c,
-        // a configured value can only tighten below the ceiling
-        (Some(n), Some(c)) => n.min(c),
+/// the window, never to a running count. The default reserve is 15% of the
+/// window, at least 16k for windows >= 32k; `agent.compact_buffer` overrides
+/// it with a token count or percentage. An unknown window (or one whose
+/// reserve leaves no room) turns it off: no invented fallback threshold. An
+/// explicit `Some(0)` also turns it off. A configured trigger can only
+/// tighten below the ceiling.
+pub fn effective_trigger(
+    configured: Option<u64>,
+    buffer: Option<CompactBuffer>,
+    window: Option<u64>,
+) -> u64 {
+    let Some(window) = window else {
+        return 0;
+    };
+    let reserve = match buffer {
+        Some(buffer) => buffer.reserve(window),
+        None => default_reserve(window),
+    };
+    let ceiling = window.saturating_sub(reserve);
+    if ceiling == 0 {
+        return 0;
+    }
+    match configured {
+        Some(0) => 0,
+        Some(n) => n.min(ceiling),
+        None => ceiling,
+    }
+}
+
+/// Fingerprint of the summarizer-visible prefix, used to verify a
+/// background summary still describes the untouched history prefix.
+pub(crate) fn prefix_fingerprint(prefix: &[Msg]) -> [u8; 32] {
+    crate::core::sha256::digest(serialize_prefix(prefix).as_bytes())
+}
+
+fn strip_attachments(mut message: Msg) -> Msg {
+    match &mut message {
+        Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => {
+            attachments.clear();
+        }
+        Msg::Assistant { .. } | Msg::Summary { .. } => {}
+    }
+    message
+}
+
+/// A summary computed on a worker thread before the trigger is crossed. The
+/// live loop keeps working while the summarizer streams; when compaction is
+/// due and the history prefix still matches, the prepared summary is applied
+/// instead of blocking the next round. If the run ends or the prefix changed
+/// the result is simply dropped.
+pub struct BackgroundSummary {
+    cut: usize,
+    fingerprint: [u8; 32],
+    receiver: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+impl BackgroundSummary {
+    pub fn start(
+        model: &crate::providers::ResolvedModel,
+        history: &[Msg],
+        cut: usize,
+    ) -> Option<Self> {
+        if cut == 0 || cut > history.len() {
+            return None;
+        }
+        let fingerprint = prefix_fingerprint(&history[..cut]);
+        let owned: Vec<Msg> = history[..cut]
+            .iter()
+            .cloned()
+            .map(strip_attachments)
+            .collect();
+        let model = model.clone();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = summarize(&model, &owned, None);
+            let _ = tx.send(result);
+        });
+        Some(BackgroundSummary {
+            cut,
+            fingerprint,
+            receiver,
+        })
+    }
+
+    /// Whether the current history still begins with the summarized prefix.
+    pub fn matches(&self, history: &[Msg]) -> bool {
+        self.cut <= history.len() && prefix_fingerprint(&history[..self.cut]) == self.fingerprint
+    }
+
+    /// Non-blocking result poll; `None` means the worker is still running.
+    pub fn try_take(&mut self) -> Option<Result<String, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                "background summarizer exited without a result".to_string(),
+            )),
+        }
+    }
+
+    pub fn cut(&self) -> usize {
+        self.cut
     }
 }
 
@@ -555,6 +737,8 @@ mod tests {
         let cfg = CompactConfig {
             trigger_tokens: Some(100_000),
             keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
         };
         let trigger = cfg.trigger_tokens.unwrap_or(0);
         assert!(
@@ -799,12 +983,16 @@ mod tests {
         let small = CompactConfig {
             trigger_tokens: Some(12_000),
             keep_recent_tokens: 32_000,
+            buffer: None,
+            background: false,
         };
         assert_eq!(small.effective_keep_recent(12_000), 6_000);
         // a small configured value is left alone
         let tiny = CompactConfig {
             trigger_tokens: Some(16_000),
             keep_recent_tokens: 1_000,
+            buffer: None,
+            background: false,
         };
         assert_eq!(tiny.effective_keep_recent(16_000), 1_000);
         // OFF keeps what the config asks for: there is no trigger to scale to
@@ -815,6 +1003,29 @@ mod tests {
         assert!(find_cut(&history, small.effective_keep_recent(12_000)).is_some());
         // and the unclamped 32k would not have found that cut
         assert_eq!(find_cut(&history, 32_000), None);
+    }
+
+    #[test]
+    fn background_summary_matches_only_an_unchanged_prefix() {
+        let history = vec![Msg::user("hello"), Msg::assistant("world")];
+        let (_tx, receiver) = std::sync::mpsc::channel();
+        let mut bg = BackgroundSummary {
+            cut: 1,
+            fingerprint: prefix_fingerprint(&history[..1]),
+            receiver,
+        };
+        assert_eq!(bg.cut(), 1);
+        assert!(bg.matches(&history));
+        assert!(bg.try_take().is_none());
+        let mut changed = history.clone();
+        if let Msg::User { text, .. } = &mut changed[0] {
+            *text = "changed".into();
+        }
+        assert!(!bg.matches(&changed));
+        let mut extended = history.clone();
+        extended.push(Msg::assistant("more"));
+        assert!(bg.matches(&extended));
+        drop(history);
     }
 
     #[test]
@@ -830,27 +1041,72 @@ mod tests {
     /// config says otherwise. A configured value can only tighten.
     #[test]
     fn a_known_window_anchors_the_trigger() {
-        // unconfigured + known window: on by default, anchored to the window
+        // unconfigured + known window: default 15% reserve, at least 16k
         let w = Some(200_000u64);
-        assert_eq!(effective_trigger(None, w), 200_000 - RESERVE_TOKENS);
+        assert_eq!(effective_trigger(None, None, w), 200_000 - 30_000);
+        assert_eq!(effective_trigger(None, None, Some(1_000_000)), 850_000);
+        // under 32k the 15% share applies without the 16k floor
+        assert_eq!(effective_trigger(None, None, Some(8_000)), 6_800);
+        // explicit compact_buffer overrides the default reserve
+        assert_eq!(
+            effective_trigger(None, Some(CompactBuffer::Percent(2_000)), w),
+            160_000
+        );
+        assert_eq!(
+            effective_trigger(None, Some(CompactBuffer::Tokens(20_000)), w),
+            180_000
+        );
+        // a token buffer at least as large as the window falls back to default
+        assert_eq!(
+            effective_trigger(None, Some(CompactBuffer::Tokens(300_000)), w),
+            170_000
+        );
         // unconfigured + unknown window: never auto-compact — no invented
         // fallback threshold
-        assert_eq!(effective_trigger(None, None), 0);
+        assert_eq!(effective_trigger(None, None, None), 0);
         // explicit off stays off even with a known window
-        assert_eq!(effective_trigger(Some(0), w), 0);
-        assert_eq!(effective_trigger(Some(0), None), 0);
+        assert_eq!(effective_trigger(Some(0), None, w), 0);
+        assert_eq!(effective_trigger(Some(0), None, None), 0);
         // a configured value can only tighten below `window - reserve`
-        assert_eq!(effective_trigger(Some(150_000), w), 150_000);
-        assert_eq!(effective_trigger(Some(20_000), w), 20_000);
-        assert_eq!(
-            effective_trigger(Some(250_000), w),
-            200_000 - RESERVE_TOKENS
-        );
+        assert_eq!(effective_trigger(Some(150_000), None, w), 150_000);
+        assert_eq!(effective_trigger(Some(20_000), None, w), 20_000);
+        assert_eq!(effective_trigger(Some(250_000), None, w), 170_000);
         // configured + unknown window: nothing anchors the number to, off
-        assert_eq!(effective_trigger(Some(64_000), None), 0);
-        // a window that cannot fit the reserve has no room to compact into
-        assert_eq!(effective_trigger(None, Some(8_000)), 0);
-        assert_eq!(effective_trigger(Some(4_000), Some(8_000)), 0);
+        assert_eq!(effective_trigger(Some(64_000), None, None), 0);
+        // a configured trigger stays a tightening cap under a tiny window
+        assert_eq!(effective_trigger(Some(4_000), None, Some(8_000)), 4_000);
+    }
+
+    #[test]
+    fn compact_buffer_parses_tokens_and_percentages() {
+        use serde_json::json;
+        assert_eq!(
+            CompactBuffer::from_value(&json!(20000)).unwrap(),
+            CompactBuffer::Tokens(20_000)
+        );
+        assert_eq!(
+            CompactBuffer::from_value(&json!("15%")).unwrap(),
+            CompactBuffer::Percent(1500)
+        );
+        assert_eq!(
+            CompactBuffer::from_value(&json!(" 12.5% ")).unwrap(),
+            CompactBuffer::Percent(1250)
+        );
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("0%"),
+            json!("100%"),
+            json!("15"),
+            json!("12.345%"),
+            json!(true),
+        ] {
+            assert!(
+                CompactBuffer::from_value(&bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     #[test]

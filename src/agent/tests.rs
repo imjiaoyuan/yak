@@ -77,6 +77,7 @@ fn mock_model(port: u16) -> crate::providers::ResolvedModel {
         base_url: format!("http://127.0.0.1:{port}/v1"),
         api_key: Some("sk-x".into()),
         model_id: "m".into(),
+        backend: None,
         context_window: Some(2_000_000),
         options: vec![],
     }
@@ -104,6 +105,8 @@ fn a_stalled_compaction_is_reported_once() {
     let cfg = compact::CompactConfig {
         trigger_tokens: Some(1_000),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     };
     let marker = Some((
         0,
@@ -135,6 +138,7 @@ fn a_stalled_compaction_is_reported_once() {
             None,
             &mut sink,
             &mut ch,
+            &mut None,
         );
     }
     assert_eq!(
@@ -167,6 +171,7 @@ fn a_stalled_compaction_is_reported_once() {
             None,
             &mut sink,
             &mut ch,
+            &mut None,
         );
     }
     assert_eq!(stalled(&updates), 1);
@@ -205,6 +210,8 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
     let cfg = compact::CompactConfig {
         trigger_tokens: Some(1_000),
         keep_recent_tokens: 10_000,
+        buffer: None,
+        background: false,
     };
     let mut history = vec![Msg::user("old task"), Msg::user("x".repeat(2_400))];
     assert!(compact::find_cut(&history, cfg.keep_recent_tokens).is_none());
@@ -226,6 +233,7 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
             reason: "trigger",
             focus: None,
         },
+        &mut None,
     )
     .unwrap();
     assert!(
@@ -256,7 +264,9 @@ fn forced_compaction_bypasses_and_resets_the_automatic_cooldown() {
         &mut history,
         &compact::CompactConfig {
             trigger_tokens: Some(1_000),
-            keep_recent_tokens: 0
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
         },
         &mut marker,
         &mut cache,
@@ -267,6 +277,7 @@ fn forced_compaction_bypasses_and_resets_the_automatic_cooldown() {
             reason: "overflow",
             focus: None
         },
+        &mut None,
     ));
     assert!(retry.ready());
     assert_eq!(retry.failures, 0);
@@ -294,6 +305,8 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
     let cfg = compact::CompactConfig {
         trigger_tokens: Some(1_000),
         keep_recent_tokens: 10_000,
+        buffer: None,
+        background: false,
     };
     let mut history = vec![
         Msg::user("old task"),
@@ -319,6 +332,7 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
             reason: "trigger",
             focus: None,
         },
+        &mut None,
     )
     .unwrap();
     server.join().unwrap();
@@ -712,51 +726,12 @@ fn a_failure_before_output_still_keeps_the_user_prompt() {
 }
 
 #[test]
-fn a_dropped_gemini_stream_pairs_signed_calls_with_interrupted_results() {
-    let signed_call = json!({"functionCall":{"id":"pending","name":"probe","args":{}},"thoughtSignature":"signed-call"});
-    let first = json!({"candidates":[{"content":{"parts":[{"text":"partial"},signed_call]}}]});
-    let (result, requests, executed) =
-        stream_recovery_fixture_with_kind("gemini", vec![format!("data: {first}\n\n")]);
-    let failure = result.err().unwrap();
-    assert_eq!(requests.len(), 1);
-    let mut model = mock_model(0);
-    model.kind = "gemini".into();
-    let replay = crate::providers::gemini::build_body(
-        &model,
-        &PromptInput {
-            history: &failure.history,
-            ..crate::providers::testutil::input(&[], &[])
-        },
-    )
-    .unwrap();
-    assert_eq!(executed, 0);
-    assert_eq!(replay["contents"][1]["parts"][1], signed_call);
-    let response = &replay["contents"][2]["parts"][0]["functionResponse"];
-    assert_eq!(response["id"], "pending");
-    assert!(
-        response["response"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("not executed")
-    );
-}
-
-#[test]
 fn a_failed_stream_retains_reported_usage() {
     let chunk = json!({"usage":{"prompt_tokens":40,"completion_tokens":5,"prompt_cache_hit_tokens":6},"choices":[{"delta":{"content":"partial"}}]});
     let body = format!("data: {chunk}\n\ndata: {{\"error\":{{\"message\":\"failed\"}}}}\n\n");
     let (result, _, _) = stream_recovery_fixture(vec![body]);
     let usage = result.err().unwrap().usage.unwrap();
     assert_eq!((usage.input, usage.output, usage.cached), (40, 5, 6));
-}
-
-#[test]
-fn a_failed_gemini_stream_retains_reported_usage() {
-    let chunk = json!({"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":5,"thoughtsTokenCount":3},"candidates":[{"content":{"parts":[{"text":"partial"}]}}]});
-    let body = format!("data: {chunk}\n\ndata: {{\"error\":{{\"message\":\"failed\"}}}}\n\n");
-    let (result, _, _) = stream_recovery_fixture_with_kind("gemini", vec![body]);
-    let usage = result.err().unwrap().usage.unwrap();
-    assert_eq!((usage.input, usage.output), (40, 8));
 }
 
 /// A length-stopped response never runs its tool calls: streamed arguments
@@ -878,6 +853,8 @@ fn a_refused_prompt_forces_a_compaction_and_the_round_is_retried() {
     opts.compact = Some(compact::CompactConfig {
         trigger_tokens: Some(0),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     });
     let outcome = run_agent(
         RunRequest {
@@ -938,15 +915,18 @@ fn a_known_window_compacts_before_the_first_request() {
         }
     });
     let mut model = mock_model(port);
-    model.context_window = Some(20_000);
+    model.context_window = Some(5_000);
     let tools: Vec<Box<dyn tools::Tool>> = vec![];
     let mut opts = test_opts();
     opts.compact = Some(compact::CompactConfig {
         trigger_tokens: Some(64_000),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     });
-    // 20k window minus the 16384 reserve anchors the trigger at 3616; a seed
-    // of ~5000 tokens is over it, so the first request already sees a summary
+    // 5k window minus the default 15% reserve anchors the trigger at 4250;
+    // a seed of ~5000 tokens is over it, so the first request already sees a
+    // summary
     let outcome = run_agent(
         RunRequest {
             model: &model,
@@ -970,6 +950,131 @@ fn a_known_window_compacts_before_the_first_request() {
         "the over-window seed was summarized before the first request"
     );
     assert_eq!(outcome.final_text, "ok");
+}
+
+/// Background pre-summary starts before the trigger and is reused at the
+/// compaction check, so the next model round does not wait for another
+/// summarizer request.
+#[test]
+fn background_compaction_summary_is_reused_when_due() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let summaries = std::sync::Arc::new(AtomicUsize::new(0));
+    let mains = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop2 = stop.clone();
+    let summaries2 = summaries.clone();
+    let mains2 = mains.clone();
+    let server = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            let (mut c, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let summaries = summaries2.clone();
+            let mains = mains2.clone();
+            std::thread::spawn(move || {
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + 4 + len {
+                            break String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + len])
+                                .into_owned();
+                        }
+                    }
+                };
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let messages = parsed["messages"].as_array().cloned().unwrap_or_default();
+                let is_summary = messages
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .is_some_and(|c| c.contains("context summarization assistant"));
+                let payload = if is_summary {
+                    summaries.fetch_add(1, Ordering::SeqCst);
+                    let chunk = json!({"choices":[{"index":0,"delta":{"content":"SUMMARY"}}]});
+                    let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                } else {
+                    let round = mains.fetch_add(1, Ordering::SeqCst);
+                    if round == 0 {
+                        let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                            "index":0,"id":"c1","function":{"name":"noop","arguments":"{}"}
+                        }]}}]});
+                        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                        format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                    } else {
+                        let chunk = json!({"choices":[{"index":0,"delta":{"content":"ok"}}]});
+                        let end =
+                            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                    }
+                };
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                    .as_bytes(),
+                );
+            });
+        }
+    });
+    let mut model = mock_model(port);
+    model.context_window = Some(10_000);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    });
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_800))],
+            opts: &opts,
+        },
+        deny_callbacks(),
+    )
+    .expect("background summary should feed the compaction");
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert_eq!(outcome.final_text, "ok");
+    assert_eq!(
+        summaries.load(Ordering::SeqCst),
+        1,
+        "the prepared summary is reused instead of synchronously summarizing again"
+    );
+    assert_eq!(mains.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(outcome.history.first(), Some(Msg::Summary { text }) if text == "SUMMARY"),
+        "{:?}",
+        outcome.history.first()
+    );
 }
 
 /// A `compact` subscriber's replacement ends the task: the seed is rebuilt
@@ -1001,6 +1106,8 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
     opts.compact = Some(compact::CompactConfig {
         trigger_tokens: Some(1000),
         keep_recent_tokens: 500,
+        buffer: None,
+        background: false,
     });
     // the ending round boundary is what turn persistence writes, so it must
     // carry the whole rebuilt history (the summary plus the kept tail), not
@@ -1104,6 +1211,8 @@ fn a_silent_overflow_forces_a_compaction_and_the_round_is_retried() {
     opts.compact = Some(compact::CompactConfig {
         trigger_tokens: Some(64_000),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     });
     let outcome = run_agent(
         RunRequest {
@@ -1375,6 +1484,8 @@ data: [DONE]\n\n"
     opts.compact = Some(compact::CompactConfig {
         trigger_tokens: Some(1_000),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     });
     let outcome = run_agent(
         RunRequest {
@@ -1604,6 +1715,8 @@ fn manual_compaction_folds_the_seed_with_the_focus() {
     let cfg = compact::CompactConfig {
         trigger_tokens: Some(0),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     };
     let mut history = vec![Msg::user("the task"), Msg::user("x".repeat(20))];
     let mut updates = Vec::new();
@@ -1659,6 +1772,8 @@ fn manual_compaction_refuses_an_already_compacted_seed() {
     let cfg = compact::CompactConfig {
         trigger_tokens: None,
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     };
     let mut history = vec![Msg::Summary {
         text: "already folded".to_string(),
@@ -1695,6 +1810,8 @@ fn manual_compaction_reaches_the_extension_with_instructions() {
     let cfg = compact::CompactConfig {
         trigger_tokens: Some(0),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     };
     let mut history = vec![Msg::user("the task"), Msg::user("y".repeat(20))];
     let removed = crate::agent::compact_manual(
@@ -2290,6 +2407,8 @@ fn before_request_context_is_reused_once_on_an_overflow_retry() {
     opts.compact = Some(compact::CompactConfig {
         trigger_tokens: Some(0),
         keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
     });
     let outcome = run_agent(
         RunRequest {

@@ -201,6 +201,14 @@ pub(super) fn reader_loop(
                     });
                     let _ = writer.send(format!("{reply}\n"));
                 }
+                if kind == "provider_event"
+                    && let Some(id) = value.get("id").and_then(Value::as_u64)
+                    && let Some(tx) = crate::core::sync::lock(pending).remove(&id)
+                {
+                    let _ = tx.send(super::Wait::Reply(Err(format!(
+                        "unsupported provider_event frame version; this host writes v {FRAME_VERSION}"
+                    ))));
+                }
                 let mut t = crate::core::sync::lock(tail);
                 if t.len() >= TAIL_LINES {
                     t.pop_front();
@@ -213,6 +221,34 @@ pub(super) fn reader_loop(
                 let id = value.get("id").unwrap_or(&empty);
                 let params = value.get("params").unwrap_or(&empty);
                 super::handle_model_request(model, model_allowed, id, params, writer);
+            } else if kind == "provider_event" {
+                let Some(id) = value.get("id").and_then(Value::as_u64) else {
+                    let mut t = crate::core::sync::lock(tail);
+                    if t.len() >= TAIL_LINES {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                    continue;
+                };
+                let Some(event) = value.get("event").filter(|event| event.is_object()) else {
+                    let sender = crate::core::sync::lock(pending).remove(&id);
+                    if let Some(tx) = sender {
+                        let _ = tx.send(super::Wait::Reply(Err(
+                            "provider_event frame needs an \"event\" object".to_string(),
+                        )));
+                    }
+                    continue;
+                };
+                let sender = crate::core::sync::lock(pending).get(&id).cloned();
+                if let Some(tx) = sender {
+                    let _ = tx.send(super::Wait::Event(event.clone()));
+                } else {
+                    let mut t = crate::core::sync::lock(tail);
+                    if t.len() >= TAIL_LINES {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                }
             } else if value.get("id").is_none() {
                 let mut t = crate::core::sync::lock(tail);
                 if t.len() >= TAIL_LINES {
@@ -256,21 +292,21 @@ pub(super) fn reader_loop(
         let sender = crate::core::sync::lock(pending).remove(&id);
         if !frame_version_ok(&value) {
             if let Some(tx) = sender {
-                let _ = tx.send(Err(format!(
+                let _ = tx.send(super::Wait::Reply(Err(format!(
                     "extension reply used frame version {:?}; this host writes v {FRAME_VERSION}",
                     value.get("v")
-                )));
+                ))));
             }
             continue;
         }
         if let Some(tx) = sender {
             if value.get("error").is_some() {
-                let _ = tx.send(Err(value["error"]
+                let _ = tx.send(super::Wait::Reply(Err(value["error"]
                     .as_str()
                     .unwrap_or("extension error")
-                    .to_string()));
+                    .to_string())));
             } else {
-                let _ = tx.send(Ok(value));
+                let _ = tx.send(super::Wait::Reply(Ok(value)));
             }
         }
     }
@@ -278,10 +314,10 @@ pub(super) fn reader_loop(
     // holds a sender clone, so waiters alone would never see a disconnect)
     dead.store(true, Ordering::Relaxed);
     for (_, tx) in crate::core::sync::lock(pending).drain() {
-        let _ = tx.send(Err(if oversized {
+        let _ = tx.send(super::Wait::Reply(Err(if oversized {
             "extension stdout frame exceeded 1 MiB".to_string()
         } else {
             "extension closed its stdout".to_string()
-        }));
+        })));
     }
 }

@@ -2,9 +2,6 @@
 
 pub mod anthropic;
 pub mod catalog;
-pub mod chatgpt_oauth;
-pub mod codex;
-pub mod gemini;
 pub mod message;
 pub mod openai_compat;
 pub mod responses;
@@ -27,13 +24,17 @@ use crate::core::text::human_bytes;
 
 // the conversation model: unified messages both provider adapters serialize
 
+/// Whether a provider kind is served by a core wire family. Other kinds must
+/// be registered by an installed provider plugin.
+pub fn is_builtin_provider_kind(kind: &str) -> bool {
+    matches!(kind, "openai-compat" | "anthropic" | "responses")
+}
+
 /// Auth header pair for a provider kind: `x-api-key` for anthropic,
 /// `Authorization: Bearer` for openai-compat.
 fn auth_header(kind: &str, key: &str) -> (String, String) {
     if kind == "anthropic" {
         ("x-api-key".to_string(), key.to_string())
-    } else if kind == "gemini" {
-        ("x-goog-api-key".to_string(), key.to_string())
     } else {
         ("Authorization".to_string(), format!("Bearer {key}"))
     }
@@ -86,6 +87,25 @@ pub fn provider_headers(m: &ResolvedModel) -> Vec<(String, String)> {
         }
     }
     headers.into_iter().collect()
+}
+
+/// Headers for provider-plugin model discovery: matching data-profile headers
+/// plus the configured provider's `headers`, with env/session placeholders
+/// expanded. Plain core discovery keeps its existing `fetch_models_url` path.
+pub(crate) fn provider_discovery_headers(
+    kind: &str,
+    base_url: &str,
+    configured: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut headers = std::collections::BTreeMap::new();
+    for (name, value) in profile_headers(kind, base_url, "") {
+        headers.insert(name.to_ascii_lowercase(), (name, value));
+    }
+    for (name, value) in configured {
+        let value = expand_header_value(&crate::core::config::expand_env(value));
+        headers.insert(name.to_ascii_lowercase(), (name.clone(), value));
+    }
+    headers.into_values().collect()
 }
 
 /// Read a behavior option: last matching client option in `m.options`, else
@@ -480,8 +500,8 @@ fn is_client_option(key: &str) -> bool {
 /// `true` when the model's options table asks for mid-conversation effort:
 /// the Responses wire keeps `reasoning.effort` fixed and carries the thinking
 /// level as `configuration_update` input items instead, so a `/thinking`
-/// change keeps the provider's prompt cache. The ChatGPT Codex channel
-/// rejects the items and never asks for the mechanism.
+/// change keeps the provider's prompt cache. A provider plugin disables the
+/// items when its route rejects them.
 pub(crate) fn mid_convo_effort(m: &ResolvedModel) -> bool {
     m.options
         .iter()
@@ -651,7 +671,7 @@ pub(crate) fn decoded_text(a: &Attachment) -> Result<String, String> {
 /// the answer half-arrived, so the round is not a clean turn, but the link
 /// did not fail either. Callers that show it mark it as a warning (`!`) about
 /// the answer, not as a broken run.
-pub const TRUNCATED_STREAM: &str = "stream ended without a completion marker ([DONE] / message_stop / response.done / response.completed / response.incomplete / Gemini finishReason) — the answer may be truncated";
+pub const TRUNCATED_STREAM: &str = "stream ended without a completion marker ([DONE] / message_stop / response.done / response.completed / response.incomplete / native finishReason) — the answer may be truncated";
 
 /// Whether a stream error is that truncation rather than a wire failure.
 pub fn is_truncation(error: &str) -> bool {
@@ -662,7 +682,7 @@ pub fn is_truncation(error: &str) -> bool {
 /// (event_type, value) to `on_value`. An `error` event aborts with its
 /// message (parsed when possible, raw otherwise). A stream that closes
 /// without its completion marker — `[DONE]` for openai-compat,
-/// `message_stop` for anthropic, or a terminal Responses event for Codex —
+/// `message_stop` for anthropic, or a terminal Responses event —
 /// is a truncation, not a success: the
 /// answer half-arrived and must surface as an error instead of being
 /// logged as a finished turn.
@@ -797,6 +817,50 @@ impl CacheTtl {
     }
 }
 
+/// Wire family a provider plugin delegates to the core or implements itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderWire {
+    /// the plugin builds and sends the request and emits normalized events
+    Native,
+    /// the core Responses codec builds/sends/decodes; the plugin supplies
+    /// authentication, endpoint and headers
+    Responses,
+}
+
+/// Endpoint a provider plugin prepared for a core-owned wire codec.
+pub struct PreparedResponse {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// Force SSE on the wire even when presentation buffering was requested.
+    pub force_stream: Option<bool>,
+}
+
+/// Plugin-provided provider backend attached to a resolved model. The
+/// extension host implements this; the provider layer never knows which
+/// extension or process serves the kind.
+pub trait ProviderBackend: Send + Sync {
+    fn wire(&self) -> ProviderWire;
+
+    /// Prepare URL and headers for a core-owned wire codec.
+    fn prepare(
+        &self,
+        model: &ResolvedModel,
+        input: &PromptInput,
+        stream: bool,
+        extra_headers: &[(String, String)],
+    ) -> Result<PreparedResponse, String>;
+
+    /// Run a native-wire request and forward normalized events.
+    fn stream_native(
+        &self,
+        model: &ResolvedModel,
+        input: &PromptInput,
+        stream: bool,
+        extra_headers: &[(String, String)],
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<(), String>;
+}
+
 /// A model resolved from config, ready to execute a prompt.
 #[derive(Clone)]
 pub struct ResolvedModel {
@@ -805,6 +869,9 @@ pub struct ResolvedModel {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model_id: String,
+    /// provider plugin backend when one is installed for this kind
+    #[doc(hidden)]
+    pub backend: Option<std::sync::Arc<dyn ProviderBackend>>,
     /// the model's context window in tokens, when the user has recorded one
     /// (per-model option `context_window`). The agent loop anchors compaction
     /// to it (`compact::effective_trigger`); a gateway that never publishes
@@ -896,6 +963,7 @@ impl ResolvedModel {
             base_url: catalog::current_base_url(&p.kind, &p.base_url).to_string(),
             api_key,
             model_id: model_id.to_string(),
+            backend: None,
             context_window: None,
             options: Vec::new(),
         }
@@ -948,12 +1016,22 @@ impl ResolvedModel {
         stream: bool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<(), String> {
+        if let Some(backend) = &self.backend {
+            let extra = provider_headers(self);
+            return match backend.wire() {
+                ProviderWire::Native => {
+                    backend.stream_native(self, input, stream, &extra, on_event)
+                }
+                ProviderWire::Responses => {
+                    let prepared = backend.prepare(self, input, stream, &extra)?;
+                    responses::run_prepared(self, input, stream, prepared, on_event)
+                }
+            };
+        }
         match self.kind.as_str() {
             "openai-compat" => openai_compat::run(self, input, stream, on_event),
             "anthropic" => anthropic::run(self, input, stream, on_event),
-            "codex" => codex::run(self, input, stream, on_event),
             "responses" => responses::run(self, input, stream, on_event),
-            "gemini" => gemini::run(self, input, stream, on_event),
             other => Err(format!("Unknown provider kind: {other}")),
         }
     }
@@ -973,6 +1051,7 @@ pub(crate) mod testutil {
             base_url: "http://localhost".into(),
             api_key: None,
             model_id: "m1".into(),
+            backend: None,
             context_window: None,
             options: Vec::new(),
         }

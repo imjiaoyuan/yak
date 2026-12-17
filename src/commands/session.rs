@@ -147,7 +147,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     // bare interactive start with none of those still opens the REPL: /login
     // and /model live there, and failing here would dead-end a fresh install
     // before it could configure a provider.
-    let model = match crate::providers::resolve_run_model(args, conv_model.clone(), &config) {
+    let mut model = match crate::providers::resolve_run_model(args, conv_model.clone(), &config) {
         Ok(m) => Some(m),
         Err(e) => {
             let bare_interactive = mode == Mode::Interactive
@@ -245,6 +245,9 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     // boundary and every tool call, so a later `/reload` that breaks one
     // cannot be worked around.
     extensions.set_required()?;
+    if let Some(model) = model.as_mut() {
+        extensions.attach_model_provider(model)?;
+    }
     let system = crate::agent::system_prompt::build_system_prompt(
         &cwd,
         args.opt(&["system-prompt"]),

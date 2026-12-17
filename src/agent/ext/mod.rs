@@ -32,7 +32,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,31 @@ pub struct SkillMeta {
     pub model_invocation: bool,
 }
 
+/// Transport family a provider plugin asks the host to speak for it.
+/// `Native` means the plugin builds and sends the wire request itself and
+/// streams normalized events through `provider_event` frames. `Responses`
+/// means the plugin supplies authentication/endpoint headers while the core
+/// OpenAI Responses codec builds, sends and decodes the request.
+pub use crate::providers::ProviderWire;
+
+/// How a provider plugin authenticates its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderAuth {
+    ApiKey,
+    OAuth,
+}
+
+/// One provider kind advertised by an extension's `initialize` reply.
+#[derive(Clone, Debug)]
+pub struct ProviderMeta {
+    pub kind: String,
+    pub wire: ProviderWire,
+    pub auth: ProviderAuth,
+    /// plugin default request options (lower precedence than config/model/CLI
+    /// options); e.g. a Responses wire can declare force_stream/strict rules
+    pub options: Vec<(String, String)>,
+}
+
 pub struct ExtState {
     /// advertised tools, commands and event subscriptions
     tools: Vec<ToolMeta>,
@@ -107,6 +132,9 @@ pub struct ExtState {
     /// fail-closed — a timeout, crash or malformed reply denies the call
     /// instead of letting it run
     gate: bool,
+    /// provider kinds this plugin implements (from the validated
+    /// initialize reply); empty for an ordinary extension
+    providers: Vec<ProviderMeta>,
 }
 
 /// What the tool_call gate decided about one call. Both `Ask` and `Allow`
@@ -126,8 +154,37 @@ pub enum GateVerdict {
     },
 }
 
-/// Request-id → waiter map: the reader thread delivers replies here.
-type PendingMap = Arc<Mutex<HashMap<u64, SyncSender<Result<Value, String>>>>>;
+/// One message delivered to an in-flight request waiter. A provider plugin
+/// may stream `Event` frames before its final `Reply`.
+pub(super) enum Wait {
+    Reply(Result<Value, String>),
+    Event(Value),
+}
+
+/// Request-id → waiter map: the reader thread delivers replies and provider
+/// stream events here.
+type PendingMap = Arc<Mutex<HashMap<u64, std::sync::mpsc::Sender<Wait>>>>;
+
+/// Owned handles one request needs while waiting, so the connection mutex is
+/// not held across blocking waits and concurrent provider streams can share
+/// one resident process safely by request id.
+struct ConnHandles {
+    writer: Sender<String>,
+    pending: PendingMap,
+    dead: Arc<AtomicBool>,
+    progress: Arc<Mutex<VecDeque<String>>>,
+    lanes: Arc<Mutex<VecDeque<(String, String)>>>,
+}
+
+fn drain_progress(queue: &Mutex<VecDeque<String>>) -> std::collections::VecDeque<String> {
+    std::mem::take(&mut *crate::core::sync::lock(queue))
+}
+
+fn drain_lanes(
+    queue: &Mutex<VecDeque<(String, String)>>,
+) -> std::collections::VecDeque<(String, String)> {
+    std::mem::take(&mut *crate::core::sync::lock(queue))
+}
 
 /// The live child plus everything its reader thread needs without touching
 /// `Ext` (threads must not keep the host alive).
@@ -200,17 +257,6 @@ impl Conn {
     fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
-
-    /// Take the progress lines written since the last call, draining the
-    /// buffer (the caller discards them to start a call on a clean slate).
-    fn take_progress(&self) -> std::collections::VecDeque<String> {
-        std::mem::take(&mut *crate::core::sync::lock(&self.progress))
-    }
-
-    /// Take the lane frames written since the last drain, same discipline.
-    fn take_lanes(&self) -> std::collections::VecDeque<(String, String)> {
-        std::mem::take(&mut *crate::core::sync::lock(&self.lanes))
-    }
 }
 
 pub struct Ext {
@@ -234,6 +280,9 @@ pub struct Ext {
     /// the sidecar manifest's `model: true` declaration: only a resident
     /// that asked for it may send `model_request` frames
     model_allowed: bool,
+    /// provider kinds the sidecar declares; the initialize reply must match
+    /// this set before the plugin is mounted as a provider
+    declared_providers: Vec<String>,
     /// the sidecar's static `lazy` catalog: `Some` means this is a pure-tool
     /// plugin that does not start until `extension_call` names one of its
     /// tools. The declaration is the routing contract; the initialize reply
@@ -493,91 +542,178 @@ impl Ext {
     /// The transport half of `request`, for callers that already hold a
     /// live connection (the handshake itself: respawning from inside
     /// `ensure_alive` would re-enter the respawn lock).
+    /// Copy the shared connection handles out of the mutex so a request does
+    /// not hold the connection lock while waiting. Provider plugins may serve
+    /// concurrent model streams (for example a background compaction summary
+    /// beside the live round), and their events are correlated by request id.
+    fn conn_handles(&self) -> Result<ConnHandles, String> {
+        let guard = crate::core::sync::lock(&self.conn);
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| format!("extension '{}' is not running", self.name))?;
+        if conn.dead.load(Ordering::Relaxed) {
+            return Err(format!("extension '{}' is not running", self.name));
+        }
+        Ok(ConnHandles {
+            writer: conn.writer.clone(),
+            pending: Arc::clone(&conn.pending),
+            dead: Arc::clone(&conn.dead),
+            progress: Arc::clone(&conn.progress),
+            lanes: Arc::clone(&conn.lanes),
+        })
+    }
+
+    fn conn_exited(&self) -> bool {
+        let mut guard = crate::core::sync::lock(&self.conn);
+        guard.as_mut().is_some_and(|conn| conn.exited())
+    }
+
+    /// Retire the current connection after a request timeout: kill and reap
+    /// the resident so later calls respawn a clean process instead of racing
+    /// an abandoned call.
+    fn retire_conn(&self) {
+        let mut guard = crate::core::sync::lock(&self.conn);
+        if let Some(conn) = guard.as_mut()
+            && !conn.dead.load(Ordering::Relaxed)
+        {
+            crate::platform::kill_process_tree(conn.child.id());
+            let _ = conn.child.kill();
+            let _ = conn.child.wait();
+            conn.dead.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn request_live<'a, 'b>(
         &self,
         msg: &Value,
         timeout: Duration,
         mut log: Option<&'a mut (dyn FnMut(crate::agent::tools::ToolProgress) + 'b)>,
     ) -> Result<Value, String> {
-        let mut guard = crate::core::sync::lock(&self.conn);
-        let conn = guard
-            .as_mut()
-            .ok_or_else(|| format!("extension '{}' is not running", self.name))?;
-        if conn.dead.load(Ordering::Relaxed) {
-            return Err(format!("extension '{}' is not running", self.name));
-        }
+        let handles = self.conn_handles()?;
         let id = msg
             .get("id")
             .and_then(Value::as_u64)
             .expect("host messages always carry an id");
-        let (tx, rx) = sync_channel(1);
-        crate::core::sync::lock(&conn.pending).insert(id, tx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::core::sync::lock(&handles.pending).insert(id, tx);
         // a call starts on a clean slate: stderr or lanes from an earlier
         // call (or an idle chatty extension) must not replay as this call's
         // progress
-        conn.take_progress();
-        conn.take_lanes();
-        // a host-built frame is plain data; a serialization failure would
-        // corrupt the framing (an empty line to the child), so it aborts
-        // loudly instead of degrade silently
+        drain_progress(&handles.progress);
+        drain_lanes(&handles.lanes);
         let mut frame = serde_json::to_string(msg).expect("host-built frame serializes");
         frame.push('\n');
-        if conn.writer.send(frame).is_err() {
-            crate::core::sync::lock(&conn.pending).remove(&id);
+        if handles.writer.send(frame).is_err() {
+            crate::core::sync::lock(&handles.pending).remove(&id);
             return Err(format!("extension '{}' pipe closed", self.name));
         }
         let deadline = Instant::now() + timeout;
         loop {
             match rx.recv_timeout(POLL_SLICE) {
-                Ok(result) => {
+                Ok(Wait::Reply(result)) => {
                     // whatever stderr or lanes arrived alongside the reply
                     // still counts as progress for this call
                     if let Some(f) = log.as_mut() {
-                        for line in conn.take_progress() {
+                        for line in drain_progress(&handles.progress) {
                             (**f)(crate::agent::tools::ToolProgress::line(line));
                         }
-                        for (lane, text) in conn.take_lanes() {
+                        for (lane, text) in drain_lanes(&handles.lanes) {
                             (**f)(crate::agent::tools::ToolProgress::Lane { lane, text });
                         }
                     }
                     return result;
                 }
+                Ok(Wait::Event(_)) => {
+                    crate::core::sync::lock(&handles.pending).remove(&id);
+                    return Err(format!(
+                        "extension '{}' sent a provider_event for a non-streaming request",
+                        self.name
+                    ));
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // stderr written while we wait: the human sees the
-                    // extension working; the model never sees these lines
                     if let Some(f) = log.as_mut() {
-                        for line in conn.take_progress() {
+                        for line in drain_progress(&handles.progress) {
                             (**f)(crate::agent::tools::ToolProgress::line(line));
                         }
-                        for (lane, text) in conn.take_lanes() {
+                        for (lane, text) in drain_lanes(&handles.lanes) {
                             (**f)(crate::agent::tools::ToolProgress::Lane { lane, text });
                         }
                     }
                     if crate::core::http::interrupted() {
-                        crate::core::sync::lock(&conn.pending).remove(&id);
-                        // the caller is walking away from this call: say so,
-                        // so an extension that owns long-lived work of its
-                        // own (the subagent example's child processes) can
-                        // stop it instead of answering nobody
-                        let _ = conn.writer.send(interrupt_frame(id));
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        let _ = handles.writer.send(interrupt_frame(id));
                         return Err("interrupted".to_string());
                     }
-                    // the process can vanish without the reader having said
-                    // so yet: stop waiting, and let `request` respawn instead
-                    // of burning the full timeout on a corpse
-                    if conn.exited() {
-                        crate::core::sync::lock(&conn.pending).remove(&id);
+                    if handles.dead.load(Ordering::Relaxed) || self.conn_exited() {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
                         return Err(format!("extension '{}' is not running", self.name));
                     }
                     if Instant::now() >= deadline {
-                        crate::core::sync::lock(&conn.pending).remove(&id);
-                        // A timeout abandons the connection, not just its waiter:
-                        // the resident may still be mutating state for this call.
-                        // Kill and reap it before allowing a later request to respawn.
-                        crate::platform::kill_process_tree(conn.child.id());
-                        let _ = conn.child.kill();
-                        let _ = conn.child.wait();
-                        conn.dead.store(true, Ordering::Relaxed);
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        self.retire_conn();
+                        return Err(format!(
+                            "extension '{}' timed out after {}s",
+                            self.name,
+                            timeout.as_secs()
+                        ));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("extension '{}' closed its stdout", self.name));
+                }
+            }
+        }
+    }
+
+    /// Send one request that may stream correlated `provider_event` frames
+    /// before its final reply. Each event is handed to `on_event` in wire
+    /// order; its error aborts the wait and tells the plugin to cancel.
+    fn request_stream(
+        &self,
+        msg: &Value,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.ensure_alive()?;
+        let handles = self.conn_handles()?;
+        let id = msg
+            .get("id")
+            .and_then(Value::as_u64)
+            .expect("host messages always carry an id");
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::core::sync::lock(&handles.pending).insert(id, tx);
+        drain_progress(&handles.progress);
+        drain_lanes(&handles.lanes);
+        let mut frame = serde_json::to_string(msg).expect("host-built frame serializes");
+        frame.push('\n');
+        if handles.writer.send(frame).is_err() {
+            crate::core::sync::lock(&handles.pending).remove(&id);
+            return Err(format!("extension '{}' pipe closed", self.name));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match rx.recv_timeout(POLL_SLICE) {
+                Ok(Wait::Event(event)) => {
+                    if let Err(error) = on_event(event) {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        let _ = handles.writer.send(interrupt_frame(id));
+                        return Err(error);
+                    }
+                }
+                Ok(Wait::Reply(result)) => return result.map(|_| ()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::core::http::interrupted() {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        let _ = handles.writer.send(interrupt_frame(id));
+                        return Err("interrupted".to_string());
+                    }
+                    if handles.dead.load(Ordering::Relaxed) || self.conn_exited() {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        return Err(format!("extension '{}' is not running", self.name));
+                    }
+                    if Instant::now() >= deadline {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        self.retire_conn();
                         return Err(format!(
                             "extension '{}' timed out after {}s",
                             self.name,
@@ -2200,6 +2336,7 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
         respawn: Mutex::new(()),
         context,
         model_allowed: false,
+        declared_providers: Vec::new(),
         model: empty_model_cell(),
         lazy: None,
         activated: AtomicBool::new(false),
@@ -2226,6 +2363,11 @@ fn build_ext(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell
         version: entry.manifest.as_ref().and_then(|m| m.version.clone()),
         env: entry.manifest.as_ref().and_then(|m| m.env.clone()),
         model_allowed: entry.manifest.as_ref().is_some_and(|m| m.model),
+        declared_providers: entry
+            .manifest
+            .as_ref()
+            .map(|m| m.providers.clone())
+            .unwrap_or_default(),
         model: Arc::clone(model),
         fingerprint: file_fingerprint_with(path, entry.sidecar.as_deref()),
         state: Mutex::new(Err(state)),
@@ -2313,6 +2455,7 @@ impl Ext {
             let tool_timeout = parse_tool_timeout(result)
                 .unwrap_or_else(crate::core::config::extension_tool_timeout);
             let gate = result.get("gate").and_then(Value::as_bool).unwrap_or(false);
+            let providers = provider::parse_provider_meta(result, &self.declared_providers)?;
             *crate::core::sync::lock(&self.state) = Ok(ExtState {
                 tools,
                 commands,
@@ -2321,6 +2464,7 @@ impl Ext {
                 skills,
                 tool_timeout,
                 gate,
+                providers,
             });
             Ok(())
         })();
@@ -2588,17 +2732,21 @@ mod events;
 mod lazy;
 mod manifest;
 mod proto;
+mod provider;
 mod roots;
 mod script;
 
 use manifest::{Discovered, LazyDecl, apply_env_filter, explicit_launch, file_fingerprint_with};
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
+pub use provider::ProviderLogin;
 pub use roots::discover_dirs;
 
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
 mod protocol_tests;
+#[cfg(test)]
+mod provider_tests;
 #[cfg(test)]
 mod required_tests;
 #[cfg(test)]
