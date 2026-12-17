@@ -57,15 +57,18 @@ impl Tool for ReadTool {
         // sniff — the text path streams through the window, never loading
         // the file whole.
         let mut head = [0u8; 32];
-        let head_len = {
+        let (head_len, size) = {
             let mut file = match std::fs::File::open(&path) {
                 Ok(f) => f,
                 Err(e) => return ToolOutput::err(format!("cannot read {} ({e})", path.display())),
             };
-            match std::io::Read::read(&mut file, &mut head) {
+            // the handle is open anyway: its length rides the binary refusal
+            let size = file.metadata().map(|m| m.len()).ok();
+            let head_len = match std::io::Read::read(&mut file, &mut head) {
                 Ok(n) => n,
                 Err(e) => return ToolOutput::err(format!("cannot read {} ({e})", path.display())),
-            }
+            };
+            (head_len, size)
         };
         if let Some(mime) = image_mime(&head[..head_len]) {
             let bytes = match std::fs::read(&path) {
@@ -129,14 +132,27 @@ impl Tool for ReadTool {
             Err(crate::read::Error::Interrupted) => {
                 return ToolOutput::err("read interrupted");
             }
-            Err(crate::read::Error::Binary { ext }) => {
-                let hint = crate::read::binary_hint(&ext)
-                    .map(|h| format!(": try `{h}`"))
-                    .unwrap_or_default();
-                return ToolOutput::err(format!(
-                    "{}: binary format{hint}, use bash",
-                    path.display()
-                ));
+            Err(crate::read::Error::Binary { format, hint }) => {
+                // the format and the size spare the model a stat, and the
+                // command's FILE is the path, so it runs as pasted
+                let kind = match (format.is_empty(), size) {
+                    (false, Some(len)) => {
+                        format!(" ({format}, {})", crate::core::text::human_bytes(len))
+                    }
+                    (false, None) => format!(" ({format})"),
+                    (true, Some(len)) => {
+                        format!(" ({})", crate::core::text::human_bytes(len))
+                    }
+                    (true, None) => String::new(),
+                };
+                return ToolOutput::err(match hint {
+                    Some(h) => format!(
+                        "{}: binary format{kind}: try `{}`, use bash",
+                        path.display(),
+                        h.replace("FILE", &path.display().to_string())
+                    ),
+                    None => format!("{}: binary format{kind}, use bash", path.display()),
+                });
             }
             Err(crate::read::Error::NonUtf8) => {
                 return ToolOutput::err(format!(
@@ -357,6 +373,59 @@ mod tests {
         assert_eq!(image_mime(b"# notes\n"), None);
         // a text file whose name lies is caught by nothing here — the tool
         // sniffs, so it reads as text regardless of extension
+    }
+
+    /// A binary read is refused naming the format, the size and a bounded
+    /// command with the path in place — the header, never the whole stream.
+    #[test]
+    fn a_binary_read_names_the_format_size_and_a_bounded_command() {
+        let dir = crate::core::testutil::scratch_dir("read-binary");
+        std::fs::write(dir.join("s.bam"), b"BAM\x01\x00\x00\x00\x00").unwrap();
+        std::fs::write(
+            dir.join("v.vcf.gz"),
+            [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
+        .unwrap();
+        // a NUL-free zstd frame under a suffix-less name
+        std::fs::write(
+            dir.join("blob"),
+            b"\x28\xb5\x2f\xfd\x01\x02\x03\x04\x05\x06\x07\x08",
+        )
+        .unwrap();
+        let tool = ReadTool;
+        let read = |name: &str| tool.execute(&json!({"path": name}), &dir, &mut |_| {});
+
+        let bam = read("s.bam");
+        assert!(bam.error.is_some(), "{}", bam.content);
+        assert!(bam.content.contains("(bam, 8 B)"), "{}", bam.content);
+        // the command carries the resolved path, ready to run
+        assert!(
+            bam.content.contains(": try `samtools view -H ")
+                && bam.content.ends_with("/s.bam`, use bash"),
+            "{}",
+            bam.content
+        );
+
+        // the suffix under the compression names the format, not the gzip
+        let vcf = read("v.vcf.gz");
+        assert!(vcf.error.is_some(), "{}", vcf.content);
+        assert!(
+            vcf.content.contains("(vcf, 8 B): try `bcftools view -h ")
+                && vcf.content.ends_with("/v.vcf.gz`, use bash"),
+            "{}",
+            vcf.content
+        );
+
+        let blob = read("blob");
+        assert!(blob.error.is_some(), "{}", blob.content);
+        assert!(
+            blob.content.contains("(zst, 12 B): try `zstdcat ")
+                && blob.content.ends_with("/blob | head -200`, use bash"),
+            "{}",
+            blob.content
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A BMP read is refused with a conversion hint, never re-encoded.
