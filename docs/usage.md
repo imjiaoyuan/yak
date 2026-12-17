@@ -245,7 +245,24 @@ If you prefer to edit config by hand, add a block like this to `config.json`:
 }
 ```
 
-Models are named `provider/model`; short aliases can be mapped in the `aliases` object of config.json.
+Models are named `provider/model`; short aliases can be mapped in the `aliases` object of config.json. A provider entry can also carry generic `headers` (sent with requests and model discovery; `${ENV}` and `{{session_id}}` expand) and provider-level default `options` (string/number/boolean, overridden by per-model `models.options` and CLI `-o`), for example:
+
+```json
+{
+  "providers": {
+    "gateway": {
+      "kind": "openai-compat",
+      "base_url": "https://gateway.example/v1",
+      "api_key": "${GATEWAY_KEY}",
+      "models": ["model-a"],
+      "headers": {"x-conversation": "{{session_id}}"},
+      "options": {"replay_reasoning": true}
+    }
+  }
+}
+```
+
+Behavior defaults such as reasoning replay, image capability, prompt-cache-key routing and output-schema compatibility are driven by the data profiles in `src/providers/catalog.json` (matching kind/host/model patterns) and can be overridden by provider/model options; core Rust code has no vendor-specific host branches.
 
 `kind` is `openai-compat`, `anthropic`, `responses`, `gemini`, or `codex` (the ChatGPT subscription). For the API-key Responses API, use `/login openai-responses` or set `kind: "responses"` with `base_url: "https://api.openai.com/v1"`; requests go to `/responses`, and `--no-stream` uses an ordinary JSON response. The Responses adapter accepts images and text attachments. `api_key` can hold the key itself or `${ENV_VAR}` to read it from the environment at request time: either works.
 
