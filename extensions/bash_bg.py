@@ -207,10 +207,25 @@ def pid_alive(pid, job_id):
     except OSError:
         return False
     try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read()
+    except OSError:
+        stat = None
+    if stat is not None:
+        end = stat.rfind(b")")
+        state = stat[end + 2:end + 3] if end != -1 else b""
+        if state in (b"Z", b"X"):
+            return False
+    try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             cmdline = f.read()
     except OSError:
         return True  # no /proc (macOS, BSD): the signal probe passed
+    if not cmdline:
+        # A process on its way out clears its cmdline before it becomes
+        # reapable; keep counting it as alive until it reaches Z/X so a
+        # kill report never races a parent poll still seeing "running".
+        return True
     return str(job_id).encode() in cmdline
 
 

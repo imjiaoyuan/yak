@@ -82,6 +82,10 @@ def backend(query):
 
 
 def main():
+    # the host speaks UTF-8 on all three pipes; a Windows pipe would otherwise
+    # default to the console codepage and choke on the first "—" or "≥"
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     if "-h" in sys.argv or "--help" in sys.argv:
         print(__doc__.strip())
         return

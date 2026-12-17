@@ -95,7 +95,8 @@ class Kernel:
     def start(self):
         env = dict(os.environ, MPLBACKEND="Agg", PYTHONUNBUFFERED="1")
         self.proc = subprocess.Popen([sys.executable, "-u", "-c", CHILD], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     encoding="utf-8", env=env)
         # startup noise outside the cells is drained so the pipe never fills
         child = self.proc
         threading.Thread(target=lambda: [None for _ in child.stderr], daemon=True).start()
@@ -196,6 +197,9 @@ def feed(frames):
 
 
 def main():
+    # the host speaks UTF-8 on all three pipes; a Windows pipe would default to the console codepage
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     frames = queue.Queue()
     threading.Thread(target=feed, args=(frames,), daemon=True).start()
     kernel = Kernel()

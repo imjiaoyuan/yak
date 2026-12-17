@@ -2364,6 +2364,23 @@ fn a_single_file_python_resident_uses_the_python_launcher_on_windows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `.py` script tool is not a native executable on Windows either: with
+/// no interpreter of its own it rides the python launcher too.
+#[cfg(windows)]
+#[test]
+fn a_single_file_python_script_tool_uses_the_python_launcher_on_windows() {
+    let dir = crate::core::testutil::scratch_dir("ext-single-python-tool");
+    std::fs::write(
+        dir.join("peek.py"),
+        "#!/usr/bin/env python3\n# --- yak-tool: peek\n# description: summarize a file\n# args: path (string) the file\nprint('ok')\n",
+    )
+    .unwrap();
+    let found = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap();
+    assert_eq!(found.script_tools.len(), 1);
+    assert_eq!(found.script_tools[0].interpreter.as_deref(), Some("python"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The command overrides the `main.py` Python launcher, and its fixed
 /// arguments stay ahead of the appended entry path.
 #[cfg(unix)]

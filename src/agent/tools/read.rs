@@ -401,7 +401,7 @@ mod tests {
         // the command carries the resolved path, ready to run
         assert!(
             bam.content.contains(": try `samtools view -H ")
-                && bam.content.ends_with("/s.bam`, use bash"),
+                && bam.content.ends_with("s.bam`, use bash"),
             "{}",
             bam.content
         );
@@ -411,7 +411,7 @@ mod tests {
         assert!(vcf.error.is_some(), "{}", vcf.content);
         assert!(
             vcf.content.contains("(vcf, 8 B): try `bcftools view -h ")
-                && vcf.content.ends_with("/v.vcf.gz`, use bash"),
+                && vcf.content.ends_with("v.vcf.gz`, use bash"),
             "{}",
             vcf.content
         );
@@ -420,7 +420,7 @@ mod tests {
         assert!(blob.error.is_some(), "{}", blob.content);
         assert!(
             blob.content.contains("(zst, 12 B): try `zstdcat ")
-                && blob.content.ends_with("/blob | head -200`, use bash"),
+                && blob.content.ends_with("blob | head -200`, use bash"),
             "{}",
             blob.content
         );

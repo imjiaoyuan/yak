@@ -34,7 +34,7 @@ class SqlTests(unittest.TestCase):
 
     def sql(self, query):
         return subprocess.run([sys.executable, str(EXT)], input=json.dumps({"query": query}) + "\n",
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.root)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", cwd=self.root)
 
     def test_a_grouped_query_comes_back_as_an_aligned_table(self):
         out = self.sql("SELECT chrom, count(*) AS n, sum(pos) AS total FROM read_csv('x.tsv') GROUP BY chrom ORDER BY chrom;")
@@ -69,7 +69,7 @@ class SqlTests(unittest.TestCase):
         self.assertIn("`query` is empty", out.stderr)
 
     def test_help_prints_the_usage(self):
-        out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True)
+        out = subprocess.run([sys.executable, str(EXT), "-h"], stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.assertEqual(out.returncode, 0)
         self.assertIn("DuckDB", out.stdout)
 
