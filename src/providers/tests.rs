@@ -663,3 +663,80 @@ fn provider_headers_and_options_merge_below_model_overrides() {
         Some("from-provider".to_string())
     );
 }
+
+/// Serve one openai-compat stream and run one round against it; the server
+/// thread writes `response` verbatim after reading the request.
+fn run_round_against(response: String) -> (Result<(), String>, String, Option<StopReason>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        crate::core::testutil::read_request(&mut conn);
+        conn.write_all(response.as_bytes()).unwrap();
+    });
+    let mut model = testutil::model("openai-compat");
+    model.base_url = format!("http://{addr}");
+    let mut text = String::new();
+    let mut stop = None;
+    let result =
+        openai_compat::run(
+            &model,
+            &testutil::input(&[], &[]),
+            true,
+            &mut |event| match event {
+                Event::Delta(t) => text.push_str(&t),
+                Event::Done { stop: reason, .. } => stop = Some(reason),
+                _ => {}
+            },
+        );
+    server.join().unwrap();
+    (result, text, stop)
+}
+
+const FINISH_CHUNK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"whole answer\"},\"finish_reason\":\"stop\"}]}\n\n";
+
+/// A gateway that closes the connection right after its finish_reason chunk
+/// — no [DONE], no clean framing (the `stream: Peer disconnected` shape) —
+/// has still delivered the whole answer.
+#[test]
+fn a_finish_reason_followed_by_a_dropped_connection_completes_the_answer() {
+    // a content-length past what is sent, then the socket closes: the body
+    // ends before its framing does
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{FINISH_CHUNK}",
+        FINISH_CHUNK.len() + 40
+    );
+    let (result, text, stop) = run_round_against(response);
+    result.expect("the finish marker ends the answer even when the connection drops");
+    assert_eq!(text, "whole answer");
+    assert_eq!(stop, Some(StopReason::Stop));
+}
+
+/// The same finish_reason chunk followed by a clean close without [DONE] is
+/// a complete answer too, not a truncation.
+#[test]
+fn a_finish_reason_without_done_on_a_clean_close_completes_the_answer() {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{FINISH_CHUNK}",
+        FINISH_CHUNK.len()
+    );
+    let (result, text, stop) = run_round_against(response);
+    result.expect("a finish marker followed by EOF is complete");
+    assert_eq!(text, "whole answer");
+    assert_eq!(stop, Some(StopReason::Stop));
+}
+
+/// Without a finish marker, a clean close before [DONE] stays a truncation:
+/// the answer really may be incomplete.
+#[test]
+fn a_clean_close_before_any_finish_marker_is_still_a_truncation() {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"cut shor\"}}]}\n\n";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (result, text, _) = run_round_against(response);
+    assert_eq!(result.unwrap_err(), TRUNCATED_STREAM);
+    assert_eq!(text, "cut shor");
+}

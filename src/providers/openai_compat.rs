@@ -403,13 +403,18 @@ pub fn run(
         }
         other => on_event(other),
     };
-    super::dispatch(
-        HttpRequest {
+    // A gateway that closes the connection right after the finish_reason
+    // chunk (no [DONE], no clean framing) has still delivered the whole
+    // answer: the finish marker counts as completion, and only trailing
+    // usage is lost to the drop.
+    super::dispatch_with_terminal(
+        &HttpRequest {
             url,
             headers,
             body: std::sync::Arc::new(body),
         },
         stream,
+        &|_, chunk| chunk["choices"][0]["finish_reason"].is_string(),
         |_event_type, chunk, usage, stop, on_event| {
             feed_chunk(chunk, usage, stop, on_event);
             Ok(())
