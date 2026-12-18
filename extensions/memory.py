@@ -298,6 +298,12 @@ def load_memory(path):
         text = data.decode("utf-8")
     except UnicodeDecodeError as error:
         raise MemoryFailure("MEMORY_DECODE", f"cannot read {path}: {error}") from None
+    # The file is hand-edited, so its line endings are not ours: a Windows
+    # editor writes CRLF. Normalize the text every reader sees (facts, hashes
+    # shown to the model, exact-match maintenance), but keep the guard hash
+    # over the raw bytes — that is what storage.commit_text re-verifies under
+    # the lock, and atomic_write stores LF from the first write on.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text, storage.digest(data)
 
 
