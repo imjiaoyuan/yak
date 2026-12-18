@@ -146,6 +146,7 @@ NEWVER=$(ver_of "$TMP/yak")
 [ -n "$NEWVER" ] || die "downloaded binary did not report a version"
 
 # update semantics: same version stays put unless YAK_FORCE=1
+OLDVER=
 if [ -x "$INSTALL_DIR/yak" ]; then
     OLDVER=$(ver_of "$INSTALL_DIR/yak" || printf 'unknown')
     if [ "$OLDVER" = "$NEWVER" ] && [ "${YAK_FORCE:-0}" != "1" ]; then
@@ -154,7 +155,6 @@ if [ -x "$INSTALL_DIR/yak" ]; then
     fi
     if [ "$OLDVER" != "unknown" ] && [ "$OLDVER" != "$NEWVER" ]; then
         say "==> updating $OLDVER -> $NEWVER"
-        UPDATED=1
     fi
 fi
 
@@ -180,19 +180,18 @@ esac
 
 "$INSTALL_DIR/yak" --version
 
-# A version jump may carry breaking changes: hand the user a paste-ready
-# prompt for yak to audit the installation. A fresh install prints nothing.
-if [ "${UPDATED:-0}" = "1" ]; then
+# Warn only for these known breaking upgrade paths, not every version jump.
+# Later release series need their own explicitly reviewed migration notice.
+BREAKING_PATH=
+case "${OLDVER:-}:$NEWVER" in
+    0.5.*:0.6.*) BREAKING_PATH='0.5.x -> 0.6.x' ;;
+    0.6.*:0.7.*) BREAKING_PATH='0.6.x -> 0.7.x' ;;
+    0.5.*:0.7.*) BREAKING_PATH='0.5.x -> 0.6.x -> 0.7.x' ;;
+esac
+if [ -n "$BREAKING_PATH" ]; then
     say ""
-    say "Paste this into yak to check your installation:"
-    say "----------------------------------------------------------------"
-    say "yak was just updated; some built-in features are plugins now."
-    say "Check, do not change anything yet: list the plugins in"
-    say "~/.yak/extensions and .yak/extensions; tell me which of these are"
-    say "missing: blacklist (command ask-list gate), approval (approval"
-    say "mode gate), compact (the /compact command). If ~/.yak/blacklist"
-    say "still exists, note that the blacklist plugin migrates it on its"
-    say "first run. Report any other leftovers (plugin dirs that fail to"
-    say "load, stale caches). Then stop and wait for my go-ahead."
-    say "----------------------------------------------------------------"
+    say "WARNING: $BREAKING_PATH is a major breaking upgrade."
+    say "The binary update does not update plugins or migrate data. Back up your state."
+    say "Restart yak, then paste:"
+    say "Check my installed plugins and data for compatibility with this yak version. Preserve user data; propose updates and migrations, then wait for approval for each plugin or file change. Do not add optional plugins."
 fi

@@ -93,6 +93,14 @@ The release matrix builds six targets:
 
 Keep repo-root `install.sh` and `install.ps1` in sync with asset names: `yak-<target>.tar.gz` on Unix and `yak-<target>.zip` on Windows, each accompanied by a `.sha256` checksum. Installation, version comparisons, user-level destinations and the `YAK_FORCE`, `YAK_VERSION`, `YAK_REPO`, `YAK_INSTALL_DIR` and `YAK_GH_PROXY` overrides are documented in [README's Install section](../README.md#install); update that home when their user-facing behavior changes.
 
+Keep the Unix and PowerShell installers' version-scoped notices in sync: the known major breaking paths are `0.5.x → 0.6.x` and `0.6.x → 0.7.x`, including upgrades that skip directly from `0.5.x` to `0.7.x`. Do not classify same-series patch updates or future release series as breaking by default. Add any later migration boundary explicitly when its release is prepared.
+
+The paste-ready audit prompt must request a read-only check first, distinguish absent optional plugins from failures, preserve user data, and require confirmation before updating each plugin or moving/deleting files.
+
+The Arch AUR packages `rust-yak` and `rust-yak-bin` use print-only hooks: installation lists the known breaking ranges, while upgrades compare the old and new versions and show the audit prompt only for those paths. Package changes must include regenerated `.SRCINFO` and a package release bump. The hooks must not run yak as root or modify users' plugins or data. Neither delivery path performs plugin migration automatically.
+
+Users receive the new notice only after the updated installer or package is published; changing local files does not notify existing installations.
+
 For installer maintenance, proxy mode switches latest-tag discovery from the releases redirect to the GitHub API because prefix-style proxies pass the API through. All GitHub traffic must use the selected proxy prefix, not only the final binary download. The Pages site at `https://jiaoyuan.org/yak/` serves only the two installer scripts from the `main` root, never binaries.
 
 ### Release notes
@@ -102,6 +110,8 @@ The releases page is the changelog; do not add a CHANGELOG file. Write the body 
 1. `## Bug Fixes`
 2. `## Improvements`
 3. `## Install`, with the standard Bash line, PowerShell line and updater sentence from [README](../README.md#install).
+
+For a breaking release, put a prominent `> [!WARNING]` block before `## Bug Fixes`. Name the exact affected upgrade range (for example, `0.5.x → 0.6.x` or `0.6.x → 0.7.x`), explain which old behavior disappears, and state that binary updates do not update installed plugins. Include backup, read-only audit and confirmation steps; distinguish optional plugins from required migrations. Keep the warning scoped to that release rather than predicting later releases. Existing `v0.6.0`/`v0.6.1` notes and the next `v0.7.0` notes should identify their own applicable migration paths; prepare edits for review before changing published release bodies.
 
 Use one user-facing sentence per change, not commit subjects or a generated commit list. Publish the prepared body with:
 

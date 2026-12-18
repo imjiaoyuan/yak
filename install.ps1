@@ -20,6 +20,7 @@ $ProgressPreference = "SilentlyContinue"
 $Repo = if ($env:YAK_REPO) { $env:YAK_REPO } else { "imjiaoyuan/yak" }
 $InstallDir = if ($env:YAK_INSTALL_DIR) { $env:YAK_INSTALL_DIR } else { "$env:USERPROFILE\.local\bin" }
 $Force = $env:YAK_FORCE -eq "1"
+$OldVer = $null
 
 # Optional GitHub reverse proxy for hosts with unstable GitHub connectivity
 # (e.g. mainland China). Prefix-style proxies take the full GitHub URL after
@@ -69,7 +70,6 @@ try {
 
     # update semantics: same version stays put unless YAK_FORCE=1
     if (Test-Path "$InstallDir\yak.exe") {
-        $OldVer = $null
         try { $OldVer = (& "$InstallDir\yak.exe" --version) -replace '^yak, version (.*)$', '$1' } catch {}
         if ($OldVer -and $OldVer -eq $NewVer -and -not $Force) {
             Write-Host "==> already $NewVer at $InstallDir\yak.exe (up to date; YAK_FORCE=1 reinstalls)"
@@ -77,7 +77,6 @@ try {
         }
         if ($OldVer -and $OldVer -ne $NewVer) {
             Write-Host "==> updating $OldVer -> $NewVer"
-            $script:Updated = $true
         }
     }
 
@@ -96,19 +95,18 @@ try {
 
 & "$InstallDir\yak.exe" --version
 
-# A version jump may carry breaking changes: hand the user a paste-ready
-# prompt for yak to audit the installation. A fresh install prints nothing.
-if ($script:Updated) {
+# Warn only for these known breaking upgrade paths, not every version jump.
+# Later release series need their own explicitly reviewed migration notice.
+$BreakingPath = switch -Regex ("${OldVer}:${NewVer}") {
+    '^0\.5\.[^:]+:0\.6\.' { '0.5.x -> 0.6.x'; break }
+    '^0\.6\.[^:]+:0\.7\.' { '0.6.x -> 0.7.x'; break }
+    '^0\.5\.[^:]+:0\.7\.' { '0.5.x -> 0.6.x -> 0.7.x'; break }
+    default { $null }
+}
+if ($BreakingPath) {
     Write-Host ""
-    Write-Host "Paste this into yak to check your installation:"
-    Write-Host "----------------------------------------------------------------"
-    Write-Host "yak was just updated; some built-in features are plugins now."
-    Write-Host "Check, do not change anything yet: list the plugins in"
-    Write-Host "~/.yak/extensions and .yak/extensions; tell me which of these are"
-    Write-Host "missing: blacklist (command ask-list gate), approval (approval"
-    Write-Host "mode gate), compact (the /compact command). If ~/.yak/blacklist"
-    Write-Host "still exists, note that the blacklist plugin migrates it on its"
-    Write-Host "first run. Report any other leftovers (plugin dirs that fail to"
-    Write-Host "load, stale caches). Then stop and wait for my go-ahead."
-    Write-Host "----------------------------------------------------------------"
+    Write-Host "WARNING: $BreakingPath is a major breaking upgrade."
+    Write-Host "The binary update does not update plugins or migrate data. Back up your state."
+    Write-Host "Restart yak, then paste:"
+    Write-Host "Check my installed plugins and data for compatibility with this yak version. Preserve user data; propose updates and migrations, then wait for approval for each plugin or file change. Do not add optional plugins."
 }
