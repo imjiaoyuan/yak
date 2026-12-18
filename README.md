@@ -18,7 +18,16 @@ One binary, four direct dependencies (`ureq`, `serde`, `serde_json`, `unicode-wi
 
 ## Install
 
-Linux and macOS download the prebuilt binary, verify its sha256 and install it with:
+On Arch Linux, install one of the AUR packages with an AUR helper:
+
+```bash
+paru -S rust-yak-bin  # prebuilt binary
+# or: paru -S rust-yak  # build from source
+```
+
+Both packages install the `yak` command. Update them through your AUR helper (`paru -Syu`); do not use the standalone installer to overwrite a package-managed binary. Installation prints the known breaking version ranges, and upgrades crossing those ranges print a plugin-audit prompt. Neither hook modifies your plugins or user data.
+
+On other Linux distributions and macOS, download the prebuilt binary, verify its sha256 and install it with:
 
 ```bash
 curl -fsSL https://jiaoyuan.org/yak/install.sh | sh
@@ -32,7 +41,15 @@ irm https://jiaoyuan.org/yak/install.ps1 | iex
 
 It lands in `%USERPROFILE%\.local\bin`, no admin needed, and appends that directory to the user `Path`. Re-running either line is the updater: it checks the latest GitHub release, prints `updating 0.2.1 -> 0.2.2` when it moves and leaves an unchanged version alone. `YAK_FORCE=1` reinstalls anyway; `YAK_VERSION` pins a release tag, `YAK_REPO` installs from a fork and `YAK_INSTALL_DIR` picks a different directory. `YAK_GH_PROXY=1` routes every download through `https://gh-proxy.com/` for hosts where GitHub is slow or unreachable: any prefix-style proxy URL works as the value too, and behind a proxy the latest-version lookup switches from the releases redirect to the GitHub API, which such proxies pass through. On Linux the static musl build is used, so the same binary runs on any distribution; prebuilt targets today are x86_64 and aarch64 Linux, x86_64 and aarch64 macOS, and x86_64 Windows.
 
-When an installed binary changes version, the installer prints a check-only prompt for auditing plugins and legacy files. It does not install plugins or migrate their data.
+> [!WARNING]
+> **`0.5.x → 0.6.x` and `0.6.x → 0.7.x` contain major breaking changes.** Updating the binary alone does not preserve every old feature or update installed plugins.
+
+- **`0.5.x → 0.6.x`:** approval policies and commands such as `/compact` moved to plugins, and plugin-owned data layouts changed. Without the relevant gate plugins, the old built-in approval policy no longer restricts tool execution.
+- **`0.6.x → 0.7.x`:** provider login and export moved to plugins; installed provider plugins and RPC clients need compatibility checks. The combined `providers` plugin replaces the former provider plugins; do not enable both old and new owners of the same provider kind.
+
+The standalone installers and AUR upgrade hooks print a check-only audit prompt for these known paths, including a direct `0.5.x → 0.7.x` upgrade. They do not label every patch update or releases after `0.7.x` as breaking; review the relevant release notes for other changes.
+
+Before migrating, back up your state directory (`YAK_USER_PATH` or `~/.yak`). Restart yak with the new binary, paste the audit prompt, and review the proposed updates, migrations and cleanup before approving each plugin or file operation. Missing optional plugins are not installation failures. Neither the installer nor the AUR hooks install plugins or migrate their data.
 
 Building from source works the same everywhere:
 
@@ -83,7 +100,7 @@ mkdir -p ~/.yak/extensions && curl -fsSL https://github.com/imjiaoyuan/yak/archi
 
 Use a project's `.yak/extensions` for a project-local install (`wget -qO- <url>` works in place of `curl -fsSL <url>`). Use `kind: "responses"` for the API-key Responses API; `kind: "openai-compat"` keeps Chat Completions.
 
-Attachments ride along natively (images, PDFs, audio, text) and in a session ctrl+v pastes the clipboard image straight into the prompt. Ask "remember this preference: ..." and the `memory` tool files it in `~/.yak/YAK.md`, injected into every future session.
+Attachments ride along natively (images, PDFs, audio, text) and in a session ctrl+v pastes the clipboard image straight into the prompt. Install the `memory` example plugin (see [Plugins](docs/usage.md#plugins)) and ask "remember this preference: ...": the `memory` tool files it in `~/.yak/YAK.md`, injected into every future session.
 
 ```bash
 yak -a shot.png "what is wrong here?"
