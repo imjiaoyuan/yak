@@ -4,7 +4,7 @@ Build, test and release procedures for contributors. Read [AGENTS.md](../AGENTS.
 
 ## Build and test
 
-The command checklist lives in [AGENTS.md](../AGENTS.md#commands-and-test-discipline). `cargo test` runs inline `#[cfg(test)]` modules and `tests/readme_help.rs`; `cargo test <name>` selects a behavior by name. The release profile uses full LTO, stripping and `codegen-units=1`.
+The command checklist lives in [AGENTS.md](../AGENTS.md#commands-and-test-discipline). `cargo test` runs inline `#[cfg(test)]` modules and the `tests/` integration suites (`readme_help.rs`, `cli_shortcuts.rs`); `cargo test <name>` selects a behavior by name. The release profile uses full LTO, stripping and `codegen-units=1`.
 
 ### Hermetic smoke tests
 
@@ -57,7 +57,7 @@ The benchmark reports minimum and median planning time; file reads, approval, di
 
 ### CI and platform coverage
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. Its main matrix runs on Ubuntu, macOS and Windows: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests. A separate Ubuntu job checks the bioinformatics extension with Python 3.10; the matrix uses Python 3.12.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. A lint job runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; the main matrix runs on Ubuntu, macOS and Windows with Python 3.12 and Node 22, installing `extensions/bioinformatics/requirements.txt` for the bioinformatics suites: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests.
 
 The Python scripts below are CI-local harnesses, not shipped runtime code. Pass the newly built binary as their argument (`target/debug/yak` locally; `target/release/yak`, with `.exe` on Windows, in CI). The provider plugin has stdio behavior suites of its own: `.github/chatgpt_plugin_test.py`, `.github/gemini_plugin_test.py` and `.github/provider_login_test.py`, each driving `extensions/providers` with local mocks.
 
