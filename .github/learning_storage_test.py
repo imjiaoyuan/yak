@@ -4,6 +4,7 @@ Run directly: python .github/learning_storage_test.py
 """
 
 import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -539,6 +540,200 @@ class MemoryAddTests(MemoryCase):
             self.add("new fact")
         self.assertEqual(caught.exception.code, "MEMORY_SYMLINK")
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep me")
+
+
+class MemoryMigrationTests(MemoryCase):
+    def test_legacy_llm_md_migrates_to_yak_md_without_losing_data(self):
+        legacy = self.user / "LLM.md"
+        content = "- [2025-01-01] old fact\n"
+        legacy.write_text(content, encoding="utf-8")
+        view = self.list_memory()
+        self.assertFalse(legacy.exists())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), content)
+        self.assertEqual(view["content"], content)
+        self.assertEqual(view["path"], str(self.path))
+
+    def test_system_section_migrates_before_reading_global_memory(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("- [2025-01-01] old fact\n", encoding="utf-8")
+        section = MEMORY["system_section"](
+            {"user_dir": str(self.user), "cwd": str(self.cwd)}
+        )
+        self.assertIn("old fact", section)
+        self.assertTrue(self.path.is_file())
+        self.assertFalse(legacy.exists())
+
+    def test_append_to_global_migrates_before_creating_yak_md(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("- [2025-01-01] old fact\n", encoding="utf-8")
+        wrote, error = MEMORY["remember_at"](str(self.path), "new fact")
+        self.assertTrue(wrote, error)
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("old fact", text)
+        self.assertIn("new fact", text)
+        self.assertFalse(legacy.exists())
+
+    def test_conflicting_llm_and_yak_memory_files_fail_loudly(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("legacy fact\n", encoding="utf-8")
+        self.path.write_text("current fact\n", encoding="utf-8")
+        with self.assertRaises(MEMORY["MemoryFailure"]) as caught:
+            self.run_tool(action="list")
+        self.assertEqual(caught.exception.code, "MEMORY_MIGRATE_CONFLICT")
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "legacy fact\n")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "current fact\n")
+
+    def test_migration_link_failure_keeps_legacy_file_and_fails_loudly(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("old fact\n", encoding="utf-8")
+        with patch.object(
+            MEMORY["os"], "link", side_effect=OSError("disk full")
+        ):
+            with self.assertRaises(MEMORY["MemoryFailure"]) as caught:
+                self.run_tool(action="list")
+        self.assertEqual(caught.exception.code, "MEMORY_MIGRATE")
+        self.assertIn("disk full", str(caught.exception))
+        self.assertTrue(legacy.is_file())
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "old fact\n")
+        self.assertFalse(self.path.exists())
+
+    def test_unsupported_hard_links_fail_loudly_without_a_fallback(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("old fact\n", encoding="utf-8")
+        unsupported = OSError(errno.EPERM, "hard links are not supported")
+        with patch.object(MEMORY["os"], "link", side_effect=unsupported):
+            with self.assertRaises(MEMORY["MemoryFailure"]) as caught:
+                self.run_tool(action="list")
+        self.assertEqual(caught.exception.code, "MEMORY_MIGRATE")
+        self.assertIn("hard links are not supported", str(caught.exception))
+        self.assertTrue(legacy.is_file())
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "old fact\n")
+        self.assertFalse(self.path.exists())
+
+    def test_target_created_at_link_time_is_kept_as_a_conflict(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("old fact\n", encoding="utf-8")
+        real_link = MEMORY["os"].link
+
+        def racing_link(source, destination):
+            self.path.write_text("external edit\n", encoding="utf-8")
+            return real_link(source, destination)
+
+        with patch.object(MEMORY["os"], "link", side_effect=racing_link):
+            with self.assertRaises(MEMORY["MemoryFailure"]) as caught:
+                self.run_tool(action="list")
+        self.assertEqual(caught.exception.code, "MEMORY_MIGRATE_CONFLICT")
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "old fact\n")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "external edit\n")
+
+    def test_unlink_failure_keeps_complete_content_at_both_names(self):
+        legacy = self.user / "LLM.md"
+        content = "- [2025-01-01] old fact\n"
+        legacy.write_text(content, encoding="utf-8")
+        with patch.object(
+            MEMORY["os"], "unlink", side_effect=OSError("file is busy")
+        ):
+            with self.assertRaises(MEMORY["MemoryFailure"]) as caught:
+                self.run_tool(action="list")
+        self.assertEqual(caught.exception.code, "MEMORY_MIGRATE")
+        self.assertIn("file is busy", str(caught.exception))
+        self.assertEqual(legacy.read_text(encoding="utf-8"), content)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), content)
+
+    def test_repeated_migration_is_a_no_op_after_the_first_move(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("old fact\n", encoding="utf-8")
+        self.assertTrue(MEMORY["migrate_legacy_memory"](str(self.user)))
+        self.assertFalse(MEMORY["migrate_legacy_memory"](str(self.user)))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "old fact\n")
+        self.assertFalse(legacy.exists())
+
+    def test_a_peer_finishing_first_does_not_look_like_a_conflict(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("old fact\n", encoding="utf-8")
+        target = self.path
+        real_locked = MEMORY["storage"].locked
+
+        @contextlib.contextmanager
+        def racing_lock(path, timeout=MEMORY["LOCK_TIMEOUT"]):
+            # another process finishes the move after the fast exists check
+            os.replace(legacy, target)
+            with real_locked(path, timeout=timeout):
+                yield
+
+        with patch.object(MEMORY["storage"], "locked", side_effect=racing_lock):
+            moved = MEMORY["migrate_legacy_memory"](str(self.user))
+        self.assertFalse(moved)
+        self.assertEqual(target.read_text(encoding="utf-8"), "old fact\n")
+        self.assertFalse(legacy.exists())
+
+
+class MemoryInitializeProtocolTests(MemoryCase):
+    def initialize(self):
+        messages = [
+            {
+                "id": 1,
+                "type": "initialize",
+                "params": {"user_dir": str(self.user), "cwd": str(self.cwd)},
+            },
+            {"id": 2, "type": "shutdown"},
+        ]
+        process = subprocess.Popen(
+            [sys.executable, str(MEMORY_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        out, err = process.communicate(
+            "".join(json.dumps(message) + "\n" for message in messages), timeout=10
+        )
+        self.assertEqual(process.returncode, 0, err)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, out)
+        return json.loads(lines[0]), err
+
+    def test_initialize_migration_conflict_replies_with_error_and_keeps_data(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("legacy fact\n", encoding="utf-8")
+        self.path.write_text("current fact\n", encoding="utf-8")
+        response, err = self.initialize()
+        self.assertEqual(response["id"], 1)
+        self.assertNotIn("result", response)
+        self.assertIn("MEMORY_MIGRATE_CONFLICT", response["error"])
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "legacy fact\n")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "current fact\n")
+
+    def test_initialize_migration_io_error_replies_with_error_and_keeps_legacy(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("old fact\n", encoding="utf-8")
+        blocker = self.user / "extensions"
+        blocker.write_text("not a directory\n", encoding="utf-8")
+        response, err = self.initialize()
+        self.assertEqual(response["id"], 1)
+        self.assertNotIn("result", response)
+        self.assertIn("MEMORY_WRITE", response["error"])
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "old fact\n")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(blocker.read_text(encoding="utf-8"), "not a directory\n")
+
+    def test_initialize_success_migrates_and_returns_the_system_section(self):
+        legacy = self.user / "LLM.md"
+        legacy.write_text("- [2025-01-01] old fact\n", encoding="utf-8")
+        response, _ = self.initialize()
+        self.assertEqual(response["id"], 1)
+        self.assertNotIn("error", response)
+        result = response["result"]
+        self.assertEqual([tool["name"] for tool in result["tools"]], ["memory"])
+        self.assertIn("old fact", result["system"])
+        self.assertEqual(
+            self.path.read_text(encoding="utf-8"),
+            "- [2025-01-01] old fact\n",
+        )
+        self.assertFalse(legacy.exists())
 
 
 class MemoryMaintenanceTests(MemoryCase):

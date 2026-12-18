@@ -59,8 +59,9 @@ pub struct Provider {
 /// exists and `~/.yak` does not, it is renamed wholesale (one `fs::rename`,
 /// contents ride along) before anything looks inside, with a stderr line
 /// naming the move — silent data relocation is the one thing a user must
-/// always be told about. An explicit YAK_USER_PATH skips the migration:
-/// it names its own root.
+/// always be told about. Plugin-owned renames stay with their plugin (the
+/// memory extension migrates a legacy `LLM.md` to `YAK.md`). An explicit
+/// YAK_USER_PATH skips the migration: it names its own root.
 pub fn user_dir() -> PathBuf {
     static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
         let path = match std::env::var_os("YAK_USER_PATH") {
@@ -109,8 +110,6 @@ fn migrate_llm_dir(home: &std::path::Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     fs::rename(&old, &new)?;
-    // the memory file rode along under its old name; bring it too
-    let _ = fs::rename(new.join("LLM.md"), new.join("YAK.md"));
     Ok(true)
 }
 
@@ -455,7 +454,7 @@ mod migrate_tests {
     use super::*;
 
     #[test]
-    fn an_old_llm_dir_moves_wholesale_and_renames_the_memory_file() {
+    fn an_old_llm_dir_moves_wholesale_and_keeps_every_file() {
         let home = crate::core::testutil::scratch_dir("migrate-home");
         std::fs::create_dir_all(home.join(".llm/threads")).unwrap();
         std::fs::write(home.join(".llm/config.json"), "{\"providers\":{}}").unwrap();
@@ -465,8 +464,13 @@ mod migrate_tests {
         assert!(!home.join(".llm").exists(), "the old directory is gone");
         assert!(home.join(".yak/config.json").is_file());
         assert!(home.join(".yak/threads").is_dir());
-        assert!(home.join(".yak/YAK.md").is_file());
-        assert!(!home.join(".yak/LLM.md").exists());
+        // plugin-owned names stay untouched: the memory extension migrates
+        // its legacy LLM.md itself
+        assert_eq!(
+            std::fs::read_to_string(home.join(".yak/LLM.md")).unwrap(),
+            "- prefers concise replies\n"
+        );
+        assert!(!home.join(".yak/YAK.md").exists());
         // and it is one-shot: a second call has nothing to do
         assert!(!migrate_llm_dir(&home).unwrap());
         let _ = std::fs::remove_dir_all(&home);

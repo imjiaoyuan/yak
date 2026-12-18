@@ -17,7 +17,9 @@ Global memory is <user_dir>/YAK.md (YAK_USER_PATH overrides the whole user
 dir, else ~/.yak); project memory is <project>/.yak/YAK.md — the nearest
 .yak walking up from cwd, bounded by the git root, or a newly created .yak
 at the git root when none exists. Both are injected into the system prompt
-(the <user_memory> and <project_memory> blocks).
+(the <user_memory> and <project_memory> blocks). A legacy <user_dir>/LLM.md
+left by the llm-era rename is migrated to YAK.md once; an existing YAK.md
+is never overwritten (conflict and IO errors are reported explicitly).
 
 Appends are exact-fact deduplicated and refused once the file would exceed
 the 16 KiB injection budget; the refusal names the compact action instead of
@@ -88,8 +90,8 @@ def reply(obj):
 
 def user_dir():
     """config::user_dir(): YAK_USER_PATH wins, else ~/.yak (HOME else
-    USERPROFILE on Windows). The migration the Rust side runs is a one-time
-    startup rename, not a per-write concern."""
+    USERPROFILE on Windows). The core's one-time ~/.llm directory move is
+    separate; the legacy LLM.md -> YAK.md rename belongs to this plugin."""
     override = os.environ.get("YAK_USER_PATH")
     if override:
         return override
@@ -103,6 +105,91 @@ def user_dir():
             "or YAK_USER_PATH",
         )
     return os.path.join(home, ".yak")
+
+
+def _migration_paths(root):
+    return os.path.join(root, "LLM.md"), os.path.join(root, "YAK.md")
+
+
+def _migration_conflict(legacy, target):
+    return MemoryFailure(
+        "MEMORY_MIGRATE_CONFLICT",
+        f"both {legacy} and {target} exist; refusing to overwrite "
+        f"{target} — merge or remove one file by hand",
+    )
+
+
+def _check_migration(legacy, target):
+    if os.path.lexists(target):
+        raise _migration_conflict(legacy, target)
+    if os.path.islink(legacy):
+        raise MemoryFailure(
+            "MEMORY_SYMLINK", f"refusing symlinked memory file: {legacy}"
+        )
+    if not os.path.isfile(legacy):
+        raise MemoryFailure(
+            "MEMORY_MIGRATE",
+            f"cannot migrate {legacy} to {target}: not a regular file",
+        )
+
+
+def migrate_legacy_memory(root=None):
+    """Move a pre-rename global LLM.md to YAK.md once, without clobbering.
+
+    The old core ~/.llm -> ~/.yak move used to rename LLM.md too and dropped
+    any error; that file belongs to the memory plugin. The link-then-unlink
+    keeps creation atomic: an existing YAK.md, even one created concurrently,
+    is never overwritten. Returns True when the move happened. A conflict or
+    an IO failure raises MemoryFailure; if only unlinking the legacy name
+    fails, the complete content stays at both names instead of rolling back."""
+    root = os.path.abspath(root or user_dir())
+    legacy, target = _migration_paths(root)
+    if not os.path.lexists(legacy):
+        return False
+    lock_base = os.path.join(root, "extensions", "memory", os.path.basename(target))
+    try:
+        storage.private_dir(os.path.dirname(lock_base))
+        with storage.locked(lock_base, timeout=LOCK_TIMEOUT):
+            if not os.path.lexists(legacy):
+                return False
+            _check_migration(legacy, target)
+            try:
+                os.link(legacy, target)
+            except FileExistsError:
+                raise _migration_conflict(legacy, target) from None
+            except OSError as error:
+                raise MemoryFailure(
+                    "MEMORY_MIGRATE",
+                    f"cannot migrate {legacy} to {target}: {error}",
+                ) from None
+            try:
+                os.unlink(legacy)
+            except OSError as error:
+                raise MemoryFailure(
+                    "MEMORY_MIGRATE",
+                    f"migrated {legacy} to {target}, but cannot remove the "
+                    f"legacy file: {error}",
+                ) from None
+    except storage.LearningError as error:
+        raise MemoryFailure(_map_code(error), str(error)) from None
+    except OSError as error:
+        raise MemoryFailure(
+            "MEMORY_MIGRATE",
+            f"cannot prepare migration of {legacy} to {target}: {error}",
+        ) from None
+    print(
+        "memory: migrated %s -> %s" % (legacy, target),
+        file=sys.stderr,
+        flush=True,
+    )
+    return True
+
+
+def _migrate_global_path(path):
+    root = user_dir()
+    target = os.path.join(root, "YAK.md")
+    if os.path.abspath(path) == os.path.abspath(target):
+        migrate_legacy_memory(root)
 
 
 def _walk_project(cwd=None):
@@ -249,6 +336,7 @@ def memory_section(path, tag):
 
 def system_section(params):
     root = params.get("user_dir") or user_dir()
+    migrate_legacy_memory(root)
     parts = [memory_section(os.path.join(root, "YAK.md"), "user_memory")]
     project_path = project_memory_path(params.get("cwd") or os.getcwd())
     if project_path and os.path.exists(project_path):
@@ -401,6 +489,7 @@ def append_fact(path, fact, *, scope, source=None, expected_hash=None):
     path = os.path.abspath(path)
     scope = scope or "memory"
     source = source or source_metadata("add", scope)
+    _migrate_global_path(path)
     storage.private_dir(os.path.dirname(path) or ".")
     # storage.locked() appends ".lock" itself: hand it the sidecar base so
     # the lock lands as extensions/memory/YAK.md.lock (never .lock.lock)
@@ -573,7 +662,9 @@ def run_tool(args):
         scope = "project"
         label = f"project memory ({path})"
     else:
-        path = os.path.join(user_dir(), "YAK.md")
+        root = user_dir()
+        migrate_legacy_memory(root)
+        path = os.path.join(root, "YAK.md")
         scope = "memory"
         label = "memory"
     expected_hash = args.get("expected_hash")
@@ -656,17 +747,24 @@ def main():
             continue
         mid, kind = msg.get("id"), msg.get("type")
         if kind == "initialize":
-            reply(
-                {
-                    "id": mid,
-                    "result": {
-                        "tools": TOOLS,
-                        "commands": [],
-                        "events": [],
-                        "system": system_section(msg.get("params") or {}),
-                    },
-                }
-            )
+            try:
+                section = system_section(msg.get("params") or {})
+            except MemoryFailure as error:
+                reply({"id": mid, "error": f"{error.code}: {error}"})
+            except Exception as error:  # parity with the call_tool error path
+                reply({"id": mid, "error": f"{type(error).__name__}: {error}"})
+            else:
+                reply(
+                    {
+                        "id": mid,
+                        "result": {
+                            "tools": TOOLS,
+                            "commands": [],
+                            "events": [],
+                            "system": section,
+                        },
+                    }
+                )
         elif kind == "call_tool":
             if msg.get("name") != "memory":
                 reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
