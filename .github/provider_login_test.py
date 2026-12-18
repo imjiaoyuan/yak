@@ -1,10 +1,12 @@
 """Behavior tests for the provider preset login/logout commands."""
 
+import collections
 import faulthandler
 import http.server
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
 import tempfile
@@ -294,8 +296,16 @@ class InteractiveLoginTests(unittest.TestCase):
         self.lines.put(None)
 
     def _read_stderr(self):
-        for _ in self.proc.stderr:
-            pass
+        self.stderr_tail = collections.deque(maxlen=30)
+        for line in self.proc.stderr:
+            self.stderr_tail.append(line.rstrip())
+
+    def show_stderr(self, why):
+        """Print the plugin's stderr tail so a lingering login flow is
+        diagnosed from the CI log instead of guessed at."""
+        print(f"--- plugin stderr ({why}) ---", file=sys.stderr, flush=True)
+        for line in getattr(self, "stderr_tail", ()):
+            print(line, file=sys.stderr, flush=True)
 
     def initialize(self):
         payload = {
@@ -398,8 +408,29 @@ class InteractiveLoginTests(unittest.TestCase):
             try:
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=10)
+                self.show_stderr("plugin ignored shutdown; killing")
+                # The interactive login reads the controlling tty, not stdin,
+                # so it never sees the shutdown frame. Closing the pty master
+                # ends that read with EIO; the child sits in its own session
+                # (setsid), so signal the whole group. A tty-blocked child can
+                # defer SIGKILL on macOS, so every wait stays bounded.
+                try:
+                    os.close(self.master)
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.show_stderr("plugin survived SIGKILL")
+                    raise
         for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             try:
                 stream.close()
