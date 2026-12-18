@@ -1,5 +1,10 @@
 # yak
 
+[![release](https://img.shields.io/github/v/release/imjiaoyuan/yak)](https://github.com/imjiaoyuan/yak/releases/latest)
+[![tests](https://img.shields.io/github/actions/workflow/status/imjiaoyuan/yak/ci.yml?label=tests)](https://github.com/imjiaoyuan/yak/actions/workflows/ci.yml)
+[![license](https://img.shields.io/github/license/imjiaoyuan/yak)](LICENSE)
+[![platform](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20Windows-0078d7)](#platform-notes)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icon-dark.svg">
   <img align="right" src="docs/assets/icon.svg" width="120" alt="yak">
