@@ -1,5 +1,6 @@
 """Behavior tests for the provider preset login/logout commands."""
 
+import faulthandler
 import http.server
 import json
 import os
@@ -11,6 +12,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+
+# A hung plugin or harness once burned the whole 6h CI budget silently (the
+# macOS runner on the providers merge): dump every thread's traceback to the
+# log and exit nonzero instead. The suite finishes in seconds locally, so the
+# budget is generous.
+faulthandler.dump_traceback_later(600, exit=True)
 
 class ModelsHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -100,7 +107,9 @@ class PluginProcess:
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                self.proc.wait()
+                # SIGKILL reaps promptly; a TimeoutExpired here is a real
+                # hang and must surface, not wait on the CI job limit
+                self.proc.wait(timeout=10)
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
                 stream.close()
@@ -390,7 +399,7 @@ class InteractiveLoginTests(unittest.TestCase):
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                self.proc.wait()
+                self.proc.wait(timeout=10)
         for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             try:
                 stream.close()
