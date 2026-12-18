@@ -737,6 +737,23 @@ class MemoryInitializeProtocolTests(MemoryCase):
 
 
 class MemoryMaintenanceTests(MemoryCase):
+    def test_a_crlf_file_reads_and_patches_as_lf(self):
+        # a hand-edited file may carry Windows line endings; every read, hash
+        # and exact match must see LF so list → patch round-trips
+        self.path.write_bytes(b"- [2025-01-01] crlf fact\r\n")
+        view = self.list_memory()
+        self.assertEqual(view["content"], "- [2025-01-01] crlf fact\n")
+        result = self.run_tool(
+            action="patch",
+            old_text="crlf fact",
+            text="lf fact",
+            expected_hash=view["sha256"],
+        )
+        self.assertIn("patch applied", result)
+        self.assertEqual(
+            self.list_memory()["content"], "- [2025-01-01] lf fact\n"
+        )
+
     def test_patch_requires_one_match_and_the_current_hash(self):
         self.add("likes verbose logs")
         view = self.list_memory()
