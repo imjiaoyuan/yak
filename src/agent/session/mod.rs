@@ -424,7 +424,7 @@ impl Session {
             if painted == 0 {
                 return;
             }
-            let _guard = crate::theme::row_lock().lock();
+            let _guard = crate::core::sync::lock(crate::theme::row_lock());
             let c = crate::theme::cursor();
             // home the column too: `up` alone keeps it (mid-row after a
             // spinner frame), and a clear from column 20 would leave the
@@ -441,7 +441,7 @@ impl Session {
             // one row-lock guard, one write, one flush per frame: an erase
             // pass followed by a repaint pass left a blank gap (and a window
             // where the spinner painted inside it), which read as flicker
-            let _guard = crate::theme::row_lock().lock();
+            let _guard = crate::core::sync::lock(crate::theme::row_lock());
             let p = crate::theme::err();
             let c = crate::theme::cursor();
             // home over the previous block and repaint in place; each row
@@ -540,7 +540,7 @@ impl Session {
                             // the spinner frame waits, then redraws on the
                             // fresh row below on its next tick, so the
                             // tool's clock runs for the whole call
-                            let _guard = crate::theme::row_lock().lock();
+                            let _guard = crate::core::sync::lock(crate::theme::row_lock());
                             eprint!("{}", crate::theme::cursor().clear_line);
                             crate::agent::tools::print_output_block(&line);
                         } else {

@@ -281,16 +281,15 @@ pub fn init_console() {
 pub fn restore_console() {
     let state = VT_STATE.get();
     if let Some(state) = state {
-        if let Ok(mut guard) = state.lock() {
-            if let Some((out_mode, err_mode)) = guard.take() {
-                let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-                let err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-                if (!out.is_null() && out as usize != usize::MAX) && out_mode != 0 {
-                    let _ = unsafe { SetConsoleMode(out, out_mode) };
-                }
-                if (!err.is_null() && err as usize != usize::MAX) && err_mode != 0 {
-                    let _ = unsafe { SetConsoleMode(err, err_mode) };
-                }
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((out_mode, err_mode)) = guard.take() {
+            let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+            if (!out.is_null() && out as usize != usize::MAX) && out_mode != 0 {
+                let _ = unsafe { SetConsoleMode(out, out_mode) };
+            }
+            if (!err.is_null() && err as usize != usize::MAX) && err_mode != 0 {
+                let _ = unsafe { SetConsoleMode(err, err_mode) };
             }
         }
     }
