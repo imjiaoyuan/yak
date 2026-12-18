@@ -503,9 +503,30 @@ def main():
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     threading.Thread(target=drain_reader, args=(fd,), daemon=True).start()
 
-    # multiline: ctrl+j, shift+enter bytes, submit
     read_until(fd, rb"\x1b\[>1u")  # the kitty push ships with the prompt
     read_until(fd, rb">")
+    send(fd, b"/help\r")
+    read_until_after(fd, rb"plugin commands", rb"\x1b\[1m>\x1b\[0m ")
+    assert b"/export" in out_bytes() and b"/review" in out_bytes(), out_bytes()[-2000:]
+    for typo, expected in ((b"modl", b"model"), (b"exprot", b"export")):
+        send(fd, b"/" + typo + b"\r")
+        read_until_after(fd, rb"did you mean /" + expected, rb"\x1b\[1m>\x1b\[0m ")
+    # whitespace after a command word (TAB, newline) separates its argument
+    # exactly like a space: the command must dispatch, never reach the model.
+    # bracketed paste keeps TAB literal instead of triggering completion.
+    with OUT_lock:
+        OUT.clear()
+    send(fd, b"\x1b[200~/help\tignored\x1b[201~\r")
+    read_until_after(fd, rb"multi-line: ctrl\+j", rb"\x1b\[1m>\x1b\[0m ")
+    with OUT_lock:
+        OUT.clear()
+    send(fd, b"/help")
+    send(fd, b"\x0a")              # ctrl+j -> newline
+    send(fd, b"ignored\r")
+    read_until_after(fd, rb"multi-line: ctrl\+j", rb"\x1b\[1m>\x1b\[0m ")
+    assert not seen.get("prompts"), "help and command typo hints must not send model requests"
+
+    # multiline: ctrl+j, shift+enter bytes, submit
     send(fd, b"line one")
     send(fd, b"\x0a")            # ctrl+j -> newline
     send(fd, b"line two")
