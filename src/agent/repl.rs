@@ -325,7 +325,9 @@ fn repl_help(session: &Session) -> String {
         "keys      enter submit · ctrl+j, alt+enter or \\ at end = newline · tab complete · ctrl+g editor",
     );
     h.push_str("\n           ↑/↓ history (or move between lines) · ctrl+o this help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
-    h.push_str("\ncommands   /model /thinking /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all\n");
+    h.push('\n');
+    h.push_str(HELP_COMMANDS_LINE);
+    h.push('\n');
     h.push_str(&info_rows(session, "    ", true));
     let model = match &session.thinking {
         Some(level) => format!("{} {level}", model_label(session)),
@@ -451,12 +453,152 @@ const SLASH_COMMANDS: &[&str] = &[
     "/help", "/clear", "/exit", "/model", "/resume", "/tree", "/reload",
 ];
 
+/// The built-in command summary on the ctrl+o help page.
+const HELP_COMMANDS_LINE: &str =
+    "commands   /model /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
+
 /// Whether the line opens with a path rather than a command name. The first
 /// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
 /// existing file — either way `/` is a root here, not a command sigil.
 fn path_like(text: &str) -> bool {
     let word = text.split_whitespace().next().unwrap_or("");
     word.get(1..).is_some_and(|rest| rest.contains('/')) || std::path::Path::new(word).is_file()
+}
+
+/// Split a command line at its first whitespace character into the command
+/// word, the trimmed argument, and whether a separator was present. Any
+/// whitespace counts (space, tab, newline), matching how the rest of the REPL
+/// tokenizes text; arguments keep their internal spacing.
+fn split_command(text: &str) -> (&str, &str, bool) {
+    match text.find(char::is_whitespace) {
+        Some(i) => (&text[..i], text[i..].trim(), true),
+        None => (text, "", false),
+    }
+}
+
+/// Edit distance on chars, counting an adjacent transposition as one edit.
+fn command_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// The registered command a mistyped `/command` most likely meant. A line
+/// opening with a path (`/home/me/shot.png see?`) is task text, never a
+/// near miss, and exact or unrelated commands stay ordinary text too.
+fn suggest_command(text: &str, commands: &[String]) -> Option<String> {
+    if !text.starts_with('/') || path_like(text) {
+        return None;
+    }
+    let word = text.split_whitespace().next()?.strip_prefix('/')?;
+    if word.is_empty() {
+        return None;
+    }
+    let mut known: Vec<String> = SLASH_COMMANDS
+        .iter()
+        .map(|c| c.strip_prefix('/').unwrap_or(c).to_string())
+        .collect();
+    known.extend(
+        commands
+            .iter()
+            .map(|c| c.strip_prefix('/').unwrap_or(c).to_string()),
+    );
+    if known.iter().any(|c| c == word) {
+        return None;
+    }
+    let word_len = word.chars().count();
+    let mut best: Option<(usize, String)> = None;
+    for candidate in known {
+        let chars = candidate.chars().count();
+        let allowed = if chars >= 5 { 2 } else { 1 };
+        let prefix = word_len >= 2 && candidate.starts_with(word);
+        if !prefix && word_len.abs_diff(chars) > allowed {
+            continue;
+        }
+        let distance = command_distance(word, &candidate);
+        if !prefix && distance > allowed {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((best_distance, best_name)) => {
+                distance < *best_distance
+                    || (distance == *best_distance && candidate.as_str() < best_name.as_str())
+            }
+        };
+        if better {
+            best = Some((distance, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// The `/help` rows: built-in commands, plugin commands and skills.
+fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> Vec<String> {
+    let mut lines: Vec<String> = [
+        "/model         switch model and thinking effort, saved as the global default",
+        "/resume [ID]   load a past session (id/prefix, or pick)",
+        "/tree          jump between branches of this session",
+        "/clear         fresh session",
+        "/reload        reload skills/extensions",
+        "/exit          quit",
+        "paste an image with ctrl+v, or just type its path",
+        "multi-line: ctrl+j / alt+enter / \\ at end newline · ctrl+g edits in $EDITOR",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut plugin_commands: Vec<String> = Vec::new();
+    for name in commands {
+        if plugin_commands.contains(name) {
+            continue;
+        }
+        // skills shown below with their descriptions are not repeated here;
+        // any other plugin-registered skill:* command still gets listed
+        let shown_as_skill = name
+            .strip_prefix("skill:")
+            .is_some_and(|skill| skills.iter().any(|s| s.name == skill));
+        if shown_as_skill {
+            continue;
+        }
+        let builtin = SLASH_COMMANDS
+            .iter()
+            .any(|c| c.strip_prefix('/') == Some(name.as_str()));
+        if !builtin {
+            plugin_commands.push(name.clone());
+        }
+    }
+    if !plugin_commands.is_empty() {
+        lines.push("plugin commands — run one with /<name> (tab completes):".to_string());
+        lines.extend(plugin_commands.into_iter().map(|name| format!("/{name}")));
+    }
+    if !skills.is_empty() {
+        lines.push("skills — run one with /skill:<name> (tab completes):".to_string());
+        for s in skills {
+            let hidden = if s.model_invocation { "" } else { " · hidden" };
+            let desc = crate::core::text::truncate_chars(&s.description, 64);
+            lines.push(format!("/skill:{}{hidden} — {desc}", s.name));
+        }
+    }
+    lines
 }
 
 /// Is this buffer a command line for the echo highlight? Only when its
@@ -477,9 +619,7 @@ fn slash_command_word(buf: &str, names: &[String]) -> bool {
     if path_like(buf) {
         return false;
     }
-    let (word, has_space) = rest
-        .split_once(' ')
-        .map_or((rest, false), |(w, _)| (w, true));
+    let (word, _, has_space) = split_command(rest);
     if word.is_empty() {
         return !has_space;
     }
@@ -896,44 +1036,19 @@ fn repl_command(
     settings: &mut crate::agent::settings::AgentSettings,
     text: &str,
 ) -> bool {
-    let (cmd, arg) = match text.split_once(' ') {
-        Some((c, a)) => (c, a.trim()),
-        None => (text, ""),
-    };
+    let (cmd, arg, _) = split_command(text);
     match cmd {
         "/help" => {
             // one command per line, scannable while the picker is open
-            for line in [
-                "/model         switch model and thinking effort, saved as the global default",
-                "/resume [ID]   load a past session (id/prefix, or pick)",
-                "/tree          jump between branches of this session",
-                "/clear         fresh session",
-                "/reload        reload skills/extensions",
-                "/exit          quit",
-                "paste an image with ctrl+v, or just type its path",
-                "multi-line: ctrl+j / alt+enter / \\ at end newline · ctrl+g edits in $EDITOR",
-            ] {
+            for line in help_lines(
+                &session.extensions.command_names(),
+                &session.extensions.skills(),
+            ) {
                 eprintln!(
                     "{}  {line}{}",
                     crate::theme::err().dim,
                     crate::theme::err().reset
                 );
-            }
-            // skills are plugin commands (/skill:<name>): they live on
-            // the same slash plane, so /help lists them where the commands
-            // are — from what the plugins advertise
-            let skills = session.extensions.skills();
-            if !skills.is_empty() {
-                let p = crate::theme::err();
-                eprintln!(
-                    "{}  skills — run one with /skill:<name> (tab completes):{}",
-                    p.dim, p.reset
-                );
-                for s in &skills {
-                    let hidden = if s.model_invocation { "" } else { " · hidden" };
-                    let desc = crate::core::text::truncate_chars(&s.description, 64);
-                    eprintln!("{}  /skill:{}{hidden} — {desc}{}", p.dim, s.name, p.reset);
-                }
             }
         }
         "/model" => {
@@ -1078,6 +1193,16 @@ fn repl_command(
                     }
                     Err(e) => eprintln!("Error: {e}"),
                 }
+                return false;
+            }
+            // a mistyped registered command gets a did-you-mean instead of
+            // being sent to the model; path-looking lines never reach here
+            if let Some(suggestion) = suggest_command(text, &session.extensions.command_names()) {
+                eprintln!(
+                    "{}unknown command {cmd} — did you mean /{suggestion}?{}",
+                    crate::theme::err().dim,
+                    crate::theme::err().reset
+                );
                 return false;
             }
             // not a builtin and not an extension command: plain task text
@@ -1399,6 +1524,90 @@ mod tests {
     }
 
     #[test]
+    fn help_lists_plugin_commands_without_duplicating_skills() {
+        let skills = vec![crate::agent::ext::SkillMeta {
+            name: "review".into(),
+            description: "review code".into(),
+            model_invocation: true,
+        }];
+        let commands = vec![
+            "login".to_string(),
+            "export".to_string(),
+            "login".to_string(),
+            "skill:review".to_string(),
+            "skill:custom".to_string(),
+            "help".to_string(),
+        ];
+        let lines = help_lines(&commands, &skills);
+        assert_eq!(lines.iter().filter(|l| l.as_str() == "/login").count(), 1);
+        assert!(lines.iter().any(|l| l.as_str() == "/export"));
+        // advertised skill commands stay in the described skills block
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("/skill:review"))
+                .count(),
+            1
+        );
+        // a skill:* command with no skills metadata still gets listed
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.as_str() == "/skill:custom")
+                .count(),
+            1
+        );
+        assert!(lines.iter().any(|l| l.contains("review code")));
+        // a plugin advertising a built-in name adds no plugin row for it
+        assert!(!lines.iter().any(|l| l.as_str() == "/help"));
+    }
+
+    #[test]
+    fn expanded_help_omits_removed_thinking_command() {
+        assert!(!HELP_COMMANDS_LINE.contains("/thinking"));
+        for kept in ["/model", "/resume", "/tree", "/clear", "/reload", "/exit"] {
+            assert!(HELP_COMMANDS_LINE.contains(kept), "{kept} should be listed");
+        }
+    }
+
+    #[test]
+    fn near_slash_commands_suggest_registered_command_but_paths_stay_task_text() {
+        let commands = vec!["login".to_string(), "export".to_string()];
+        assert_eq!(
+            suggest_command("/modle", &commands).as_deref(),
+            Some("model")
+        );
+        assert_eq!(suggest_command("/hepl", &commands).as_deref(), Some("help"));
+        assert_eq!(
+            suggest_command("/modl", &commands).as_deref(),
+            Some("model")
+        );
+        assert_eq!(
+            suggest_command("/resum", &commands).as_deref(),
+            Some("resume")
+        );
+        assert_eq!(
+            suggest_command("/logni", &commands).as_deref(),
+            Some("login")
+        );
+        assert_eq!(
+            suggest_command("/exprot", &commands).as_deref(),
+            Some("export")
+        );
+        // exact and far-away commands are not near misses
+        assert_eq!(suggest_command("/model", &commands), None);
+        assert_eq!(suggest_command("/frobnicate", &commands), None);
+        // path lines remain task text, with or without a trailing argument
+        assert_eq!(suggest_command("/home/me/shot.png look", &commands), None);
+        assert_eq!(suggest_command("/tmp/x", &commands), None);
+        assert_eq!(suggest_command("/tmp", &commands), None);
+        assert_eq!(suggest_command("/", &commands), None);
+        // a very long unknown token is skipped by length before any matrix
+        let long = format!("/{}", "a".repeat(4096));
+        assert_eq!(suggest_command(&long, &commands), None);
+    }
+
+    #[test]
     fn slash_commands_are_the_pruned_set() {
         let names: Vec<&str> = SLASH_COMMANDS
             .iter()
@@ -1430,6 +1639,30 @@ mod tests {
         assert!(!slash_command_line("/no-such-cmd", &names));
         assert!(!slash_command_line("/x /", &names));
         assert!(!slash_command_line("task", &names));
+    }
+
+    #[test]
+    fn command_split_treats_any_whitespace_as_a_separator() {
+        assert_eq!(split_command("/help"), ("/help", "", false));
+        assert_eq!(split_command("/help\tignored"), ("/help", "ignored", true));
+        assert_eq!(split_command("/model\nhigh"), ("/model", "high", true));
+        assert_eq!(split_command("/resume\t01abc"), ("/resume", "01abc", true));
+        assert_eq!(
+            split_command("/export\t/tmp/a b.md  "),
+            ("/export", "/tmp/a b.md", true)
+        );
+        assert_eq!(split_command("/help   "), ("/help", "", true));
+    }
+
+    #[test]
+    fn slash_highlight_accepts_whitespace_separators_and_keeps_paths_plain() {
+        let names = ["clear".to_string(), "export".to_string()];
+        assert!(slash_command_line("/export\t/tmp/a.md", &names));
+        assert!(slash_command_line("/export\n/tmp/a.md", &names));
+        assert!(slash_command_line("/cle\targ", &names));
+        assert!(!slash_command_line("/ \t", &names));
+        assert!(!slash_command_line("/no-such-cmd\targ", &names));
+        assert!(!slash_command_line("/home/you/paste.png\tlook", &names));
     }
 
     #[test]
