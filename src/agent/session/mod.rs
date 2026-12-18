@@ -386,9 +386,18 @@ impl Session {
         prompt: &str,
         attachments: Vec<crate::providers::Attachment>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        if self.unattended_allow && !self.extensions.has_gate() {
+            eprintln!(
+                "{}--approval allow with no gate plugin installed: every tool call runs \
+                 unchecked. Install the approval example to gate commands.{}",
+                crate::theme::err().dim,
+                crate::theme::err().reset
+            );
+        }
         if self.json {
             return self.run_task_json(prompt, attachments);
         }
+        let unattended_allow = self.unattended_allow;
         // no model yet: /model configures one, but a task cannot run without it
         let Some(model) = self.model.as_ref() else {
             return Err("No model configured. Use /model to pick one.".to_string());
@@ -681,8 +690,12 @@ impl Session {
             // silence the spinner and close the thinking trace so the
             // banner lands on a clean line
             view.borrow_mut().pause();
-            let answer = approval::prompt_approval(&req);
-            if !matches!(answer, ApprovalResponse::Deny) {
+            let answer = if unattended_allow {
+                ApprovalResponse::Allow
+            } else {
+                approval::prompt_approval(&req)
+            };
+            if !unattended_allow && !matches!(answer, ApprovalResponse::Deny) {
                 *approved_echo.borrow_mut() = Some((req.tool.to_string(), req.preview.to_string()));
             }
             watcher = crate::term::lineedit::KeyWatcher::start();
@@ -861,20 +874,10 @@ impl Session {
         prompt: &str,
         attachments: Vec<crate::providers::Attachment>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
-        // --approval allow answers an approval prompt instead of failing
-        // closed: a subagent child runs with stdin closed, and a hard deny
-        // would just send the model looking for unlisted ways to do the same
-        // thing. Every ask still passes through the approval gate's tool_call
-        // hook first, so its deny/ask verdicts hold under this flag too.
+        // JSON tasks never read terminal input, including /dev/tty when
+        // stdin is redirected. The flag answers asks only; gate denials
+        // have already refused execution before this callback.
         let unattended_allow = self.unattended_allow;
-        if unattended_allow && !self.extensions.has_gate() {
-            eprintln!(
-                "{}--approval allow with no gate plugin installed: every tool call runs \
-                 unchecked. Install the approval example to gate commands.{}",
-                crate::theme::err().dim,
-                crate::theme::err().reset
-            );
-        }
         let mut wire = |event: &serde_json::Value| emit_event(event);
         let mut on_approval = move |req: ApprovalRequest| {
             if unattended_allow {
@@ -887,7 +890,12 @@ impl Session {
                 }));
                 return ApprovalResponse::Allow;
             }
-            approval::prompt_approval(&req)
+            eprintln!(
+                "Error: approval needed for '{}' in --json mode. Use --approval allow \
+                 or allow it in the approval gate's rules.",
+                req.tool
+            );
+            ApprovalResponse::Deny
         };
         // a one-shot task has no input surface while it runs: nothing
         // can arrive to steer it
