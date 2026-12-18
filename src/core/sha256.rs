@@ -1,5 +1,6 @@
-//! SHA-256, handwritten — the one hash the tree needs (OAuth PKCE S256).
-//! FIPS 180-4; test vectors pin it.
+//! SHA-256, handwritten — the one hash the tree needs: content fingerprints
+//! (extension manifests, RPC message ids) and the compaction prefix cache
+//! key. FIPS 180-4; test vectors pin it.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
