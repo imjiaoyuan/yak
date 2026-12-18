@@ -63,11 +63,11 @@ impl Ticker {
                     let secs = t0.elapsed().as_secs_f32();
                     let spin = SPINNER[frame % SPINNER.len()];
                     frame += 1;
-                    let phase = phase_text.lock().map(|p| p.clone()).unwrap_or_default();
+                    let phase = crate::core::sync::lock(&phase_text).clone();
                     let hint =
                         w2.load(std::sync::atomic::Ordering::Relaxed) && t0.elapsed() >= HINT_AFTER;
                     let frame_text = frame_text(spin, secs, &phase, hint);
-                    let _guard = crate::theme::row_lock().lock();
+                    let _guard = crate::core::sync::lock(crate::theme::row_lock());
                     let c = crate::theme::cursor();
                     // a hidden cursor for the whole spin: chrome that
                     // repaints around the row (lane blocks) must not leave a
@@ -107,9 +107,7 @@ impl Ticker {
     /// Swap the label without restarting the clock: a relabel must never
     /// read as the wait starting over.
     pub fn set_phase(&self, phase: &str) {
-        if let Ok(mut p) = self.phase.lock() {
-            *p = phase.to_string();
-        }
+        *crate::core::sync::lock(&self.phase) = phase.to_string();
     }
 
     pub fn stop(&mut self) {

@@ -1078,7 +1078,7 @@ struct FocusReport;
 
 impl FocusReport {
     fn new() -> FocusReport {
-        let _guard = crate::theme::row_lock().lock();
+        let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let on = crate::theme::cursor().focus_on();
         if !on.is_empty() {
             // The mode is live on a real terminal: take the prompt we are
@@ -1094,7 +1094,7 @@ impl FocusReport {
 
 impl Drop for FocusReport {
     fn drop(&mut self) {
-        let _guard = crate::theme::row_lock().lock();
+        let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let mut out = std::io::stderr();
         let _ = write!(out, "{}", crate::theme::cursor().focus_off());
         let _ = out.flush();
