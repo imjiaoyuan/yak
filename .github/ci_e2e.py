@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 PORT = int(os.environ.get("YAK_E2E_PORT", "8123"))
 seen = {}
@@ -1031,6 +1032,137 @@ def check_codex(binary):
         thread.join()
 
 
+def check_memory_initialization_errors(binary):
+    """A failed memory handshake reports its cause, without losing files."""
+    with tempfile.TemporaryDirectory(prefix="yak-memory-init-ci-") as root:
+        user = Path(root) / "user"
+        work = Path(root) / "work"
+        extensions = user / "extensions"
+        extensions.mkdir(parents=True)
+        work.mkdir()
+        source = Path(__file__).resolve().parents[1] / "extensions"
+        shutil.copy2(source / "memory.py", extensions / "memory.py")
+        shutil.copytree(source / "_learning", extensions / "_learning",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        (extensions / "memory.yak.json").write_text(
+            json.dumps({"command": [sys.executable, "-u"]}), encoding="utf-8")
+        (user / "config.json").write_text(json.dumps({
+            "providers": {"mock": {
+                "kind": "openai-compat", "base_url": f"http://127.0.0.1:{PORT}/v1",
+                "api_key": "sk-ci", "models": ["m-a"],
+            }}, "extensions": {"required": ["memory"]},
+        }), encoding="utf-8")
+        legacy = user / "LLM.md"
+        current = user / "YAK.md"
+        legacy.write_text("legacy fact\n", encoding="utf-8")
+        current.write_text("current fact\n", encoding="utf-8")
+        env = dict(os.environ, YAK_USER_PATH=str(user))
+        env.pop("YAK_MODEL", None)
+        before = len(seen.get("prompts", []))
+        cmd = [binary, "--json", "--no-session", "-m", "mock/m-a", "hello"]
+        out = run(cmd, env, cwd=str(work), stdin=subprocess.DEVNULL)
+        assert out.returncode != 0, (out.stderr, out.stdout)
+        assert "MEMORY_MIGRATE_CONFLICT" in out.stderr, out.stderr
+        assert str(legacy) in out.stderr and str(current) in out.stderr, out.stderr
+        assert len(seen.get("prompts", [])) == before, out.stdout
+        assert legacy.read_text(encoding="utf-8") == "legacy fact\n"
+        assert current.read_text(encoding="utf-8") == "current fact\n"
+        legacy.unlink()
+        out = run(cmd, env, cwd=str(work), stdin=subprocess.DEVNULL)
+        assert out.returncode == 0, (out.stderr, out.stdout)
+        assert current.read_text(encoding="utf-8") == "current fact\n"
+    print("memory initialization passed (named conflict, preserved data and recovery)")
+
+
+def check_unattended_approval(binary):
+    """Terminal and JSON tasks auto-answer asks, never gate denials."""
+    with tempfile.TemporaryDirectory(prefix="yak-approval-ci-") as root:
+        user = Path(root) / "user"
+        work = Path(root) / "work"
+        plugin = user / "extensions" / "policy"
+        plugin.mkdir(parents=True)
+        work.mkdir()
+        (plugin / "main.py").write_text('''import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    kind = req.get("type")
+    if kind == "shutdown":
+        break
+    result = {"events": ["tool_call"], "gate": True} if kind == "initialize" else {"decision": os.environ["APPROVAL_TEST_VERDICT"]}
+    print(json.dumps({"id": req.get("id"), "result": result}), flush=True)
+''', encoding="utf-8")
+        (plugin / "main.yak.json").write_text(
+            json.dumps({"command": [sys.executable, "-u"]}), encoding="utf-8")
+        config = {"providers": {"mock": {
+            "kind": "openai-compat", "base_url": f"http://127.0.0.1:{PORT}/v1",
+            "api_key": "sk-ci", "models": ["m-write"],
+        }}, "extensions": {"required": ["policy"]}}
+        env = dict(os.environ, YAK_USER_PATH=str(user), NO_COLOR="1")
+        env.pop("YAK_MODEL", None)
+        for json_mode in (False, True):
+            for verdict, auto_allow, expected in (
+                ("ask", True, True), ("ask", False, False), ("deny", True, False),
+            ):
+                (user / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                env["APPROVAL_TEST_VERDICT"] = verdict
+                cmd = [binary, "--no-session", "-m", "mock/m-write", "write hello"]
+                if json_mode:
+                    cmd.append("--json")
+                if auto_allow:
+                    cmd.extend(["--approval", "allow"])
+                if json_mode and verdict == "ask" and not auto_allow and os.name != "nt":
+                    # A controlling terminal must not make JSON tasks prompt,
+                    # even though the child could open /dev/tty with stdin closed.
+                    import pty
+                    master, slave = pty.openpty()
+                    console_exec = '''import fcntl, os, sys, termios
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
+probe = os.open("/dev/tty", os.O_RDWR)
+os.close(probe)
+os.close(fd)
+os.execv(sys.argv[2], sys.argv[2:])
+'''
+                    try:
+                        out = run([sys.executable, "-c", console_exec, os.ttyname(slave), *cmd],
+                                  env, cwd=str(work), stdin=subprocess.DEVNULL, timeout=15)
+                    finally:
+                        os.close(slave)
+                        os.close(master)
+                else:
+                    out = run(cmd, env, cwd=str(work), stdin=subprocess.DEVNULL)
+                assert out.returncode == 0, (out.stderr, out.stdout)
+                if json_mode and verdict == "ask" and not auto_allow:
+                    assert "in --json mode" in out.stderr, out.stderr
+                    assert "Allow?" not in out.stderr, out.stderr
+                target = work / "hello.txt"
+                assert target.exists() == expected, (json_mode, verdict, auto_allow, out.stderr, out.stdout)
+                if expected:
+                    assert target.read_text(encoding="utf-8") == "from agent\n"
+                    target.unlink()
+                    if not json_mode:
+                        assert out.stderr.count("$ write ") == 1, out.stderr
+                if json_mode:
+                    events = [json.loads(line) for line in out.stdout.splitlines()]
+                    approvals = [event for event in events if event.get("type") == "approval"]
+                    if verdict == "ask" and auto_allow:
+                        assert len(approvals) == 1 and approvals[0]["answer"] == "allow", events
+                    elif verdict == "deny":
+                        assert not approvals, events
+            config["extensions"] = {"disabled": ["policy"]}
+            (user / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            cmd = [binary, "--no-session", "-m", "mock/m-write", "write hello", "--approval", "allow"]
+            if json_mode:
+                cmd.append("--json")
+            out = run(cmd, env, cwd=str(work), stdin=subprocess.DEVNULL)
+            assert out.returncode == 0, (out.stderr, out.stdout)
+            assert "no gate plugin installed" in out.stderr, out.stderr
+            assert (work / "hello.txt").is_file(), out.stdout
+            (work / "hello.txt").unlink()
+            config["extensions"] = {"required": ["policy"]}
+    print("unattended approval passed (terminal/JSON asks, fail-closed default, denials and no-gate warning)")
+
+
 def check_extension_contracts(binary):
     """Critical plugins must be ready before any model traffic is sent."""
     with tempfile.TemporaryDirectory(prefix="yak-contract-ci-") as root:
@@ -1781,6 +1913,8 @@ def main():
         f"the project extension call never ran: log={log_now[-200:]!r} out={tp.stdout[-300:]!r}"
 
     check_extension_contracts(binary)
+    check_memory_initialization_errors(binary)
+    check_unattended_approval(binary)
     check_rpc(binary)
     check_codex(binary)
     check_plugin_regressions()
