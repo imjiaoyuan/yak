@@ -61,6 +61,14 @@ pub use unix::*;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 
+/// Windows repair for a mandatory integrity label that blocks writing into
+/// yak's own state directories; `false` wherever the concept does not exist.
+/// See the Windows leaf for the exact semantics.
+#[cfg(not(target_os = "windows"))]
+pub fn repair_write_integrity(_path: &Path, _boundary: &Path) -> bool {
+    false
+}
+
 /// Keep a resident extension and its child processes in a separate group so
 /// a timed-out call can stop the whole tree, not only the protocol parent.
 pub fn configure_extension_command(command: &mut Command) {
