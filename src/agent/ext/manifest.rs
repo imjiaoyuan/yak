@@ -41,6 +41,11 @@ pub struct ExtManifest {
     /// while a present value must be a supported positive integer. The same
     /// rule validates an `initialize` reply's `protocol_version`.
     pub protocol_version: Option<u32>,
+    /// per-plugin budget for spawn + `initialize` in seconds (sidecar
+    /// `initialize_timeout_secs`); absent uses the 10s host default. A slow
+    /// cold start (a bridge mounting many servers) can ask for more without
+    /// inflating the budget for every resident. Must be 1..=3600.
+    pub initialize_timeout: Option<Duration>,
     /// glob patterns (`*` wildcard) naming the environment variables the
     /// extension may see; when present, the child gets a small baseline
     /// (PATH, HOME, TMPDIR, LANG, TERM) plus the matches, and nothing else.
@@ -120,6 +125,23 @@ impl ExtManifest {
         if value.get("protocol_version").is_some() {
             out.protocol_version = super::proto::declared_protocol_version(&value)
                 .map_err(|e| format!("manifest {}: {e}", path.display()))?;
+        }
+        if let Some(v) = value.get("initialize_timeout_secs") {
+            let secs = v.as_u64().filter(|secs| *secs > 0).ok_or_else(|| {
+                format!(
+                    "manifest {}: \"initialize_timeout_secs\" must be a positive integer",
+                    path.display()
+                )
+            })?;
+            let timeout = Duration::from_secs(secs);
+            if timeout > super::CONNECT_TIMEOUT_MAX {
+                return Err(format!(
+                    "manifest {}: \"initialize_timeout_secs\" must be at most {} seconds",
+                    path.display(),
+                    super::CONNECT_TIMEOUT_MAX.as_secs()
+                ));
+            }
+            out.initialize_timeout = Some(timeout);
         }
         if let Some(v) = value.get("env") {
             let list = v.as_array().ok_or_else(|| {

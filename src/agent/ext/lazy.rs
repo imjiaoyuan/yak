@@ -102,6 +102,40 @@ fn count_arg(args: &Value, name: &str, default: usize) -> Result<usize, String> 
     }
 }
 
+/// `detail` is an explicit opt-in: absent or `"full"` keeps the historical
+/// one-call complete-schema response; `"summary"` returns compact discovery
+/// lines that the model can expand by searching the exact identity again.
+fn summary_arg(args: &Value) -> Result<bool, String> {
+    match args.get("detail") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(text)) if text == "full" => Ok(false),
+        Some(Value::String(text)) if text == "summary" => Ok(true),
+        Some(Value::String(text)) => Err(format!(
+            "extension_search \"detail\" must be \"full\" or \"summary\", got {text:?}"
+        )),
+        Some(other) => Err(format!(
+            "extension_search \"detail\" must be a string, got {other}"
+        )),
+    }
+}
+
+/// Exact tool identity first, then exact plugin name, then everything else;
+/// the stable sort keeps declaration order inside each tier.
+fn query_rank(entry: &LazyEntry, query_lower: &str) -> u8 {
+    let plugin = entry.plugin.to_lowercase();
+    let tool = entry.tool.name.to_lowercase();
+    if query_lower == tool
+        || query_lower == format!("{plugin}/{tool}")
+        || query_lower == format!("{plugin}__{tool}")
+    {
+        0
+    } else if query_lower == plugin {
+        1
+    } else {
+        2
+    }
+}
+
 /// One whole search hit: identity, descriptions and the complete compact
 /// schema, never a partial JSON value.
 fn render_entry(entry: &LazyEntry) -> String {
@@ -120,6 +154,26 @@ fn render_entry(entry: &LazyEntry) -> String {
     let schema = serde_json::to_string(&entry.tool.schema).unwrap_or_else(|_| "{}".to_string());
     block.push_str(&format!("  parameters: {schema}\n"));
     block
+}
+
+/// Compact discovery line: identity, tier and both descriptions, no schema.
+fn render_summary(entry: &LazyEntry) -> String {
+    let mut line = format!(
+        "{}/{}  [{}]",
+        entry.plugin,
+        entry.tool.name,
+        tier_label(entry.tool.tier)
+    );
+    if !entry.tool.description.is_empty() {
+        line.push_str("  ");
+        line.push_str(&entry.tool.description);
+    }
+    if !entry.plugin_description.is_empty() {
+        line.push_str("  — ");
+        line.push_str(&entry.plugin_description);
+    }
+    line.push('\n');
+    line
 }
 
 /// Join discovery's static declarations into one catalog. Residents are
@@ -248,7 +302,7 @@ impl Tool for LazySearchTool {
         *crate::core::sync::lock(&self.allowed) = selection(&self.catalog, targets, restrict);
     }
     fn description(&self) -> &str {
-        "search statically declared lazy extension tools by name or purpose, without starting their plugins; returns each match's schema for extension_call"
+        "search statically declared lazy extension tools by name or purpose, without starting their plugins; returns each match's schema for extension_call by default, or compact name/description lines with detail \"summary\""
     }
     fn parameters(&self) -> Value {
         json!({
@@ -265,6 +319,11 @@ impl Tool for LazySearchTool {
                 "offset": {
                     "type": "integer",
                     "description": "0-based match offset for paging through results larger than one page (default 0)"
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["full", "summary"],
+                    "description": "full (default) returns complete schemas for one-call use; summary returns compact lines without schemas, expanded by searching a match's exact plugin/tool identity again"
                 }
             },
             "required": []
@@ -296,11 +355,13 @@ impl Tool for LazySearchTool {
             Ok(offset) => offset,
             Err(e) => return ToolOutput::err(e),
         };
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|term| term.to_lowercase())
-            .collect();
-        let matched: Vec<&LazyEntry> = self
+        let summary = match summary_arg(args) {
+            Ok(summary) => summary,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let query_lower = query.to_lowercase();
+        let terms: Vec<String> = query_lower.split_whitespace().map(str::to_string).collect();
+        let mut matched: Vec<&LazyEntry> = self
             .catalog
             .iter()
             .filter(|entry| {
@@ -308,13 +369,21 @@ impl Tool for LazySearchTool {
                     return false;
                 }
                 let haystack = format!(
-                    "{} {} {} {}",
-                    entry.plugin, entry.tool.name, entry.tool.description, entry.plugin_description
+                    "{} {} {} {} {}/{} {}__{}",
+                    entry.plugin,
+                    entry.tool.name,
+                    entry.tool.description,
+                    entry.plugin_description,
+                    entry.plugin,
+                    entry.tool.name,
+                    entry.plugin,
+                    entry.tool.name
                 )
                 .to_lowercase();
                 terms.iter().all(|term| haystack.contains(term))
             })
             .collect();
+        matched.sort_by_key(|entry| query_rank(entry, &query_lower));
         if matched.is_empty() {
             let mut plugins: Vec<&str> = self
                 .catalog
@@ -338,15 +407,29 @@ impl Tool for LazySearchTool {
         let mut out = String::new();
         let mut index = offset;
         while index < total && index - offset < limit {
-            let block = render_entry(matched[index]);
+            let block = if summary {
+                render_summary(matched[index])
+            } else {
+                render_entry(matched[index])
+            };
             if block.len() > SEARCH_BUDGET_BYTES {
-                return ToolOutput::err(format!(
-                    "the schema for '{}/{}' is {} bytes and does not fit the {} byte extension_search budget; trim the manifest's \"parameters\"",
-                    matched[index].plugin,
-                    matched[index].tool.name,
-                    block.len(),
-                    SEARCH_BUDGET_BYTES
-                ));
+                return ToolOutput::err(if summary {
+                    format!(
+                        "the summary for '{}/{}' is {} bytes and does not fit the {} byte extension_search budget; shorten its manifest description",
+                        matched[index].plugin,
+                        matched[index].tool.name,
+                        block.len(),
+                        SEARCH_BUDGET_BYTES
+                    )
+                } else {
+                    format!(
+                        "the schema for '{}/{}' is {} bytes and does not fit the {} byte extension_search budget; trim the manifest's \"parameters\"",
+                        matched[index].plugin,
+                        matched[index].tool.name,
+                        block.len(),
+                        SEARCH_BUDGET_BYTES
+                    )
+                });
             }
             let separator = usize::from(!out.is_empty());
             if out.len() + separator + block.len() > SEARCH_BUDGET_BYTES {
@@ -371,9 +454,15 @@ impl Tool for LazySearchTool {
                 index
             ));
         }
-        out.push_str(
-            "call with extension_call: {\"plugin\": \"...\", \"tool\": \"...\", \"args\": {...}}",
-        );
+        if summary {
+            out.push_str(
+                "call extension_search again with a match's \"plugin/tool\" as query for its full schema, then extension_call: {\"plugin\": \"...\", \"tool\": \"...\", \"args\": {...}}",
+            );
+        } else {
+            out.push_str(
+                "call with extension_call: {\"plugin\": \"...\", \"tool\": \"...\", \"args\": {...}}",
+            );
+        }
         ToolOutput::ok(out)
     }
 }
@@ -526,5 +615,170 @@ impl LazyCallTool {
                 script.execute(&arguments, cwd, log)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(
+        plugin: &str,
+        plugin_description: &str,
+        name: &str,
+        description: &str,
+        schema: Value,
+    ) -> LazyEntry {
+        LazyEntry {
+            plugin: plugin.to_string(),
+            plugin_description: plugin_description.to_string(),
+            tool: LazyTool {
+                name: name.to_string(),
+                description: description.to_string(),
+                schema: schema.clone(),
+                tier: Tier::Read,
+                timeout: None,
+            },
+            source: LazySource::Script(Box::new(ExecToolSpec {
+                path: PathBuf::from("/unused"),
+                owner: plugin.to_string(),
+                name: name.to_string(),
+                description: description.to_string(),
+                schema,
+                arg_mode_argv: false,
+                interpreter: None,
+                timeout: 120,
+                tier: Tier::Read,
+                manifest: None,
+            })),
+        }
+    }
+
+    fn search(catalog: Vec<LazyEntry>) -> LazySearchTool {
+        LazySearchTool {
+            catalog: Arc::new(catalog),
+            exposed: "extension_search".to_string(),
+            allowed: Mutex::new(None),
+        }
+    }
+
+    fn run(tool: &LazySearchTool, args: Value) -> ToolOutput {
+        let mut log = |_: crate::agent::tools::ToolProgress| {};
+        tool.execute(&args, Path::new("."), &mut log)
+    }
+
+    #[test]
+    fn lazy_search_default_keeps_complete_schemas_and_summary_is_compact() {
+        let make = |name: &str| {
+            entry(
+                "helper",
+                "helper plugin",
+                name,
+                &format!("the {name} capability"),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "payload": {
+                            "type": "string",
+                            "description": "x".repeat(2000)
+                        },
+                        "mode": {"type": "string", "enum": ["a", "b"]}
+                    },
+                    "required": ["payload"]
+                }),
+            )
+        };
+        let tool = search(vec![make("alpha"), make("beta"), make("gamma")]);
+
+        let full = run(&tool, json!({}));
+        assert!(!full.is_error(), "{}", full.content);
+        assert!(full.content.contains("parameters:"), "{}", full.content);
+        assert!(full.content.contains(&"x".repeat(2000)));
+        let explicit = run(&tool, json!({"detail": "full"}));
+        assert_eq!(explicit.content, full.content);
+
+        let summary = run(&tool, json!({"detail": "summary"}));
+        assert!(!summary.is_error(), "{}", summary.content);
+        assert!(!summary.content.contains("parameters:"));
+        assert!(!summary.content.contains(&"x".repeat(100)));
+        for name in ["alpha", "beta", "gamma"] {
+            assert!(
+                summary.content.contains(&format!("helper/{name}")),
+                "{}",
+                summary.content
+            );
+        }
+        assert!(summary.content.contains("plugin/tool"));
+        assert!(
+            summary.content.len() * 4 < full.content.len(),
+            "summary={} full={}",
+            summary.content.len(),
+            full.content.len()
+        );
+
+        for bad in [json!({"detail": "brief"}), json!({"detail": 3})] {
+            let out = run(&tool, bad.clone());
+            assert!(out.is_error(), "{bad} must be refused");
+            assert!(out.content.contains("\"detail\""), "{}", out.content);
+        }
+    }
+
+    #[test]
+    fn lazy_search_ranks_exact_names_first_and_expands_by_exact_identity() {
+        let schema = |name: &str| {
+            json!({
+                "type": "object",
+                "properties": {name: {"type": "string"}}
+            })
+        };
+        let tool = search(vec![
+            entry(
+                "alpha",
+                "alpha plugin",
+                "search",
+                "mentions echo in prose",
+                schema("alpha"),
+            ),
+            entry("beta", "beta plugin", "echo", "unrelated", schema("beta")),
+            entry(
+                "gamma",
+                "gamma plugin",
+                "echo",
+                "another echo",
+                schema("gamma"),
+            ),
+            entry("echo", "echo plugin", "other", "x", schema("other")),
+        ]);
+
+        let found = run(&tool, json!({"query": "echo"}));
+        assert!(!found.is_error(), "{}", found.content);
+        let beta = found.content.find("beta/echo").unwrap();
+        let gamma = found.content.find("gamma/echo").unwrap();
+        let plugin = found.content.find("echo/other").unwrap();
+        let alpha = found.content.find("alpha/search").unwrap();
+        assert!(beta < gamma, "{}", found.content);
+        assert!(gamma < plugin, "{}", found.content);
+        assert!(plugin < alpha, "{}", found.content);
+
+        let expanded = run(&tool, json!({"query": "gamma/echo"}));
+        assert!(!expanded.is_error(), "{}", expanded.content);
+        assert!(
+            expanded.content.contains("gamma/echo"),
+            "{}",
+            expanded.content
+        );
+        assert!(expanded.content.contains("parameters:"));
+        assert!(expanded.content.contains("\"gamma\""));
+        assert!(!expanded.content.contains("beta/echo"));
+        assert!(!expanded.content.contains("alpha/search"));
+
+        let summary = run(&tool, json!({"query": "echo", "detail": "summary"}));
+        assert!(!summary.is_error(), "{}", summary.content);
+        assert!(summary.content.contains("gamma/echo"));
+        assert!(!summary.content.contains("parameters:"));
+        let follow_up = run(&tool, json!({"query": "gamma/echo", "offset": 0}));
+        assert!(follow_up.content.contains("gamma/echo"));
+        assert!(follow_up.content.contains("parameters:"));
+        assert!(!follow_up.content.contains("beta/echo"));
     }
 }

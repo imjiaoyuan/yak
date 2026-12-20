@@ -165,7 +165,7 @@ pub(super) fn reader_loop(
             oversized = true;
             break;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
             let mut t = crate::core::sync::lock(tail);
             if t.len() >= TAIL_LINES {
                 t.pop_front();
@@ -177,7 +177,11 @@ pub(super) fn reader_loop(
         // something (host request frames never come back on this pipe); lane
         // chrome is typed and id-less and keeps its dedicated path below.
         // Everything else with an id is a reply to a host request.
-        if let Some(kind) = value.get("type").and_then(Value::as_str)
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(kind) = kind.as_deref()
             && kind != "lane"
         {
             // A child-originated typed frame is part of the wire envelope,
@@ -230,7 +234,10 @@ pub(super) fn reader_loop(
                     t.push_back(line);
                     continue;
                 };
-                let Some(event) = value.get("event").filter(|event| event.is_object()) else {
+                let event = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("event"));
+                let Some(event) = event.filter(|event| event.is_object()) else {
                     let sender = crate::core::sync::lock(pending).remove(&id);
                     if let Some(tx) = sender {
                         let _ = tx.send(super::Wait::Reply(Err(
@@ -241,7 +248,7 @@ pub(super) fn reader_loop(
                 };
                 let sender = crate::core::sync::lock(pending).get(&id).cloned();
                 if let Some(tx) = sender {
-                    let _ = tx.send(super::Wait::Event(event.clone()));
+                    let _ = tx.send(super::Wait::Event(event));
                 } else {
                     let mut t = crate::core::sync::lock(tail);
                     if t.len() >= TAIL_LINES {
@@ -311,9 +318,12 @@ pub(super) fn reader_loop(
         }
     }
     // the process is gone: fail everything still waiting (the pending map
-    // holds a sender clone, so waiters alone would never see a disconnect)
+    // holds a sender clone, so waiters alone would never see a disconnect).
+    // Marking dead under the same mutex as registration closes the window
+    // where a new waiter inserts after the EOF drain missed it.
+    let mut pending = crate::core::sync::lock(pending);
     dead.store(true, Ordering::Relaxed);
-    for (_, tx) in crate::core::sync::lock(pending).drain() {
+    for (_, tx) in pending.drain() {
         let _ = tx.send(super::Wait::Reply(Err(if oversized {
             "extension stdout frame exceeded 1 MiB".to_string()
         } else {
