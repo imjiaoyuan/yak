@@ -496,7 +496,7 @@ TOOLS = [
             "properties": {
                 "id": {"type": "string", "description": "job id from bash_bg or bash_bg_list"},
                 "offset": {"type": "integer", "description": "1-based first line (default 1)"},
-                "limit": {"type": "integer", "description": f"max lines (default {DEFAULT_READ_LINES})"},
+                "limit": {"type": "integer", "description": "max lines (default 200)"},
             },
             "required": ["id"],
         },
@@ -544,7 +544,7 @@ def handle(req):
     kind = req.get("type")
     if kind == "initialize":
         USER_DIR = (req.get("params") or {}).get("user_dir") or os.path.expanduser("~/.yak")
-        return {"tools": TOOLS, "commands": [], "events": []}
+        return {"tools": TOOLS, "commands": [], "events": [], "context_fields": ["cwd"]}
     if kind == "call_tool":
         name = req.get("name")
         args = req.get("args")

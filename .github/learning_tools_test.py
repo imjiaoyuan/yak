@@ -577,8 +577,29 @@ class MemoryTests(TempProject):
         self.assertIn("create .yak at the project root if needed", policy)
         self.assertIn("not task logs", policy)
         self.assertIn("Write only when explicitly asked", policy)
-        self.assertIn(policy, MEMORY["DESCRIPTION"])
-        self.assertIn(policy, MEMORY["memory_section"](str(self.user / "YAK.md"), "user_memory"))
+        section = MEMORY["system_section"](
+            {"user_dir": str(self.user), "cwd": str(self.cwd)}
+        )
+        self.assertEqual(section.count(policy), 1)
+        self.assertIn("Write only when explicitly asked", section)
+        self.assertIn("project facts must use project=true", section)
+        self.assertNotIn(policy, MEMORY["DESCRIPTION"])
+        self.assertIn("explicitly asks", MEMORY["DESCRIPTION"])
+        self.assertIn("project=true", MEMORY["DESCRIPTION"])
+        self.assertNotIn("Memory:", MEMORY["memory_section"](str(self.user / "YAK.md"), "user_memory"))
+        self.assertNotIn("Memory:", MEMORY["memory_section"](str(self.project / ".yak" / "YAK.md"), "project_memory"))
+
+    def test_memory_policy_is_emitted_once_with_both_memory_blocks(self):
+        (self.user / "YAK.md").write_text("- [2026-01-01] global fact\n", encoding="utf-8")
+        (self.project / ".yak" / "YAK.md").write_text("- [2026-01-02] project fact\n", encoding="utf-8")
+        section = MEMORY["system_section"](
+            {"user_dir": str(self.user), "cwd": str(self.cwd)}
+        )
+        policy = MEMORY["MEMORY_POLICY"]
+        self.assertEqual(section.count(policy), 1)
+        self.assertEqual(section.count("<user_memory"), 1)
+        self.assertEqual(section.count("<project_memory"), 1)
+        self.assertLess(section.index(policy), section.index("<user_memory"))
 
     def test_review_child_can_record_durable_memory(self):
         path = self.user / "YAK.md"

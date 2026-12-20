@@ -27,6 +27,50 @@ CAP_TOOL_ARGS = 1500
 CAP_REASONING = 2000
 KNOWN_VERSIONS = (1, 2)
 
+TOOLS = [
+    {
+        "name": "session_log",
+        "description": (
+            "read this conversation's persisted log — the "
+            "durable record outside your context window. Use "
+            "it to recover rounds or tool results lost to "
+            "compaction or output truncation, or to re-read "
+            "what happened earlier. `list` gives one row per "
+            "round (positions to target with `show`); `show` "
+            "replays full rounds from/to."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "show"],
+                    "description": (
+                        "list = one row per round; "
+                        "show = full content of a round range"
+                    ),
+                },
+                "from": {
+                    "type": "number",
+                    "description": (
+                        "first round position (1-based, file "
+                        "order; list rows are numbered)"
+                    ),
+                },
+                "to": {
+                    "type": "number",
+                    "description": (
+                        "last round position, inclusive "
+                        "(show defaults to `from`; list "
+                        "defaults to the newest)"
+                    ),
+                },
+            },
+            "required": ["action"],
+        },
+    }
+]
+
 
 def clip(text, cap):
     text = text or ""
@@ -262,50 +306,9 @@ def main():
                     {
                         "id": msg.get("id"),
                         "result": {
-                            "tools": [
-                                {
-                                    "name": "session_log",
-                                    "description": (
-                                        "read this conversation's persisted log — the "
-                                        "durable record outside your context window. Use "
-                                        "it to recover rounds or tool results lost to "
-                                        "compaction or output truncation, or to re-read "
-                                        "what happened earlier. `list` gives one row per "
-                                        "round (positions to target with `show`); `show` "
-                                        "replays full rounds from/to."
-                                    ),
-                                    "parameters": {
-                                        "type": "object",
-                                        "properties": {
-                                            "action": {
-                                                "type": "string",
-                                                "enum": ["list", "show"],
-                                                "description": (
-                                                    "list = one row per round; "
-                                                    "show = full content of a round range"
-                                                ),
-                                            },
-                                            "from": {
-                                                "type": "number",
-                                                "description": (
-                                                    "first round position (1-based, file "
-                                                    "order; list rows are numbered)"
-                                                ),
-                                            },
-                                            "to": {
-                                                "type": "number",
-                                                "description": (
-                                                    "last round position, inclusive "
-                                                    "(show defaults to `from`; list "
-                                                    "defaults to the newest)"
-                                                ),
-                                            },
-                                        },
-                                        "required": ["action"],
-                                    },
-                                }
-                            ],
+                            "tools": TOOLS,
                             "events": [],
+                            "context_fields": ["thread"],
                         },
                     }
                 ),

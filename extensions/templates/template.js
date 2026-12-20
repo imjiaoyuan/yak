@@ -113,7 +113,9 @@ async function dispatch(line) {
         process.stderr.write(`${req.name} handler failed: ${e.message}\n`);
       }
     }
-    reply({ id: req.id, result: result ?? null });
+    if (req.reply_expected !== false) {
+      reply({ id: req.id, result: result ?? null });
+    }
   } else if (kind === "interrupt") {
     // ctrl+c abandoned the call we are running: stop child processes here.
     // This loop only hears it once the call returns — a tool that owns

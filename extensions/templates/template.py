@@ -103,7 +103,8 @@ def run():
                         result = r
                 except Exception as e:
                     sys.stderr.write(f"{req['name']} handler failed: {e}\n")
-            reply({"id": req["id"], "result": result})
+            if req.get("reply_expected") is not False:
+                reply({"id": req["id"], "result": result})
         elif kind == "interrupt":
             # ctrl+c abandoned the call we are running: stop child processes
             # here. This loop only hears it once the call returns — a tool

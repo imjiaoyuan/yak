@@ -236,7 +236,14 @@ def parse_skill_md(path, fallback):
     missing description or unparseable frontmatter skips the skill with a
     warning; an invalid name only warns and the skill still loads."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            lines = [stream.readline()]
+            if re.fullmatch(r"---\s*\n", lines[0]):
+                for line in stream:
+                    lines.append(line)
+                    if line.startswith("---") and FRONT.match("".join(lines)):
+                        break
+        text = "".join(lines)
     except OSError as e:
         warn(f"cannot read {path}: {e}")
         return None

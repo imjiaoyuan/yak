@@ -20,12 +20,12 @@ class BridgeSession:
     test that sends more than one frame cannot assume the next stdout line
     answers the latest request."""
 
-    def __init__(self, case, script):
+    def __init__(self, case, script, env=None):
         self.case = case
         self.proc = subprocess.Popen(
             [sys.executable, str(script)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1)
+            stderr=subprocess.PIPE, text=True, bufsize=1, env=env)
         self.frames = queue.Queue()
         self.stderr = []
         self.others = []
@@ -148,8 +148,8 @@ class McpResourceTests(unittest.TestCase):
         path.write_text(server, encoding="utf-8")
         (self.root / "config.json").write_text(json.dumps({"fake": {"command": sys.executable, "args": [str(path)]}}), encoding="utf-8")
 
-    def session(self):
-        session = BridgeSession(self, self.root / "mcp_bridge.py")
+    def session(self, env=None):
+        session = BridgeSession(self, self.root / "mcp_bridge.py", env=env)
         self.addCleanup(session.close)
         return session
 
@@ -1015,6 +1015,283 @@ class McpResourceTests(unittest.TestCase):
         self.assertIn("unknown", reply["error"].lower())
         self.assertFalse(poison.exists(),
                          "a cached unknown call must not connect to the server")
+
+    def test_nonfinite_startup_budget_in_env_is_rejected_loudly(self):
+        self.write_config({})
+        for token in ("nan", "NaN", "inf", "-inf"):
+            with self.subTest(token=token):
+                env = dict(os.environ, YAK_MCP_STARTUP_BUDGET=token)
+                session = self.session(env=env)
+                session.send({"type": "initialize", "id": 1, "v": 1})
+                reply = session.recv_id(1, timeout=5)
+                self.assertNotIn("result", reply)
+                self.assertIn("YAK_MCP_STARTUP_BUDGET", reply["error"])
+                self.assertIn("finite positive", reply["error"])
+
+    def test_nonfinite_sidecar_budgets_are_rejected_loudly(self):
+        self.write_config({})
+        sidecar = self.root / "mcp_bridge.yak.json"
+        for field in ("startup_budget", "initialize_timeout_secs"):
+            for token in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(field=field, token=token):
+                    sidecar.write_text('{"%s": %s}\n' % (field, token),
+                                       encoding="utf-8")
+                    session = self.session()
+                    session.send({"type": "initialize", "id": 1, "v": 1})
+                    reply = session.recv_id(1, timeout=5)
+                    self.assertNotIn("result", reply)
+                    self.assertIn(field, reply["error"])
+                    self.assertIn("finite positive", reply["error"])
+
+    def test_server_deadlines_reject_nonfinite_values(self):
+        module = runpy.run_path(str(self.root / "mcp_bridge.py"))
+        for key in ("init_timeout", "call_timeout"):
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(RuntimeError) as caught:
+                        module["Server"]("bad", {"command": "true", key: value})
+                    self.assertIn(key, str(caught.exception))
+                    self.assertIn("finite positive", str(caught.exception))
+
+    def test_cancelled_start_spawns_nothing_or_closes_an_opened_transport(self):
+        module = runpy.run_path(str(self.root / "mcp_bridge.py"))
+        module["log"] = lambda _message: None
+        script = self.write_server("late_cancel_mcp.py", "import time\ntime.sleep(60)\n")
+        transport_cls = module["StdioTransport"]
+        original_open = transport_cls.open
+        opened = []
+
+        def tracking_open(inner):
+            opened.append(True)
+            original_open(inner)
+
+        transport_cls.open = tracking_open
+        try:
+            cancel = module["CancelToken"]()
+            cancel.cancel("before start")
+            srv = module["Server"]("pre", {
+                "command": sys.executable, "args": [str(script)]})
+            with self.assertRaises(RuntimeError) as caught:
+                srv.start(cancel)
+            self.assertIn("cancelled", str(caught.exception).lower())
+            self.assertEqual(opened, [], "a pre-cancelled start must not spawn a child")
+            self.assertIsNone(srv.transport)
+        finally:
+            transport_cls.open = original_open
+
+        opened_processes = []
+        cancel2 = module["CancelToken"]()
+
+        def opening_then_cancel(inner):
+            original_open(inner)
+            opened_processes.append(inner.proc)
+            cancel2.cancel("just opened")
+
+        transport_cls.open = opening_then_cancel
+        try:
+            srv2 = module["Server"]("late", {
+                "command": sys.executable, "args": [str(script)]})
+            with self.assertRaises(RuntimeError) as caught:
+                srv2.start(cancel2)
+            self.assertIn("cancelled", str(caught.exception).lower())
+            self.assertIsNone(srv2.transport)
+            self.assertEqual(len(opened_processes), 1)
+        finally:
+            transport_cls.open = original_open
+        process = opened_processes[0]
+        if os.name != "nt":
+            self.wait_until(lambda: not self.pid_alive(process.pid), timeout=5,
+                            what="the cancelled server child to be killed")
+        process.wait(timeout=5)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def test_budget_plus_cleanup_must_fit_host_initialize_timeout(self):
+        self.write_config({})
+        sidecar = self.root / "mcp_bridge.yak.json"
+        sidecar.write_text(json.dumps({
+            "initialize_timeout_secs": 30,
+            "startup_budget": 25,
+        }), encoding="utf-8")
+        session = self.session()
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        reply = session.recv_id(1, timeout=5)
+        self.assertNotIn("result", reply)
+        self.assertIn("does not fit", reply["error"])
+        self.assertIn("cleanup/safety", reply["error"])
+        self.assertIn("initialize_timeout_secs", reply["error"])
+
+    def test_env_budget_must_fit_default_host_timeout_without_sidecar(self):
+        self.write_config({})
+        env = dict(os.environ, YAK_MCP_STARTUP_BUDGET="20")
+        session = self.session(env=env)
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        reply = session.recv_id(1, timeout=5)
+        self.assertNotIn("result", reply)
+        self.assertIn("does not fit", reply["error"])
+        self.assertIn("10s", reply["error"])
+        self.assertIn("YAK_MCP_STARTUP_BUDGET", reply["error"])
+
+    def test_cold_servers_handshake_concurrently(self):
+        # each server waits for the other to have received initialize: a
+        # sequential mount would time out the first server, while concurrent
+        # cold starts let both finish and keep their expected tool names.
+        marks = self.root / "marks"
+        marks.mkdir()
+        script = self.write_server("barrier_mcp.py", (
+            "import json, os, sys, time\n"
+            "own, other = sys.argv[1], sys.argv[2]\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        open(own, 'w').write('ready')\n"
+            "        deadline = time.time() + 5\n"
+            "        while not os.path.exists(other) and time.time() < deadline:\n"
+            "            time.sleep(0.02)\n"
+            "        result = {'protocolVersion': '2025-06-18', 'capabilities': {},\n"
+            "                  'serverInfo': {'name': 'barrier', 'version': '1'}}\n"
+            "    elif method == 'tools/list':\n"
+            "        result = {'tools': [{'name': 'tool',\n"
+            "                  'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'],\n"
+            "                                 'result': result}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        ))
+        self.write_config({
+            "a": {"command": sys.executable,
+                  "args": [str(script), str(marks / "a"), str(marks / "b")],
+                  "init_timeout": 2},
+            "b": {"command": sys.executable,
+                  "args": [str(script), str(marks / "b"), str(marks / "a")],
+                  "init_timeout": 2},
+        })
+        session = self.session()
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        names = sorted(t["name"] for t in session.recv_id(1)["result"]["tools"])
+        self.assertEqual(names, ["a__tool", "b__tool"])
+
+    def test_shared_startup_budget_fails_loudly_without_partial_mounts_or_cache(self):
+        # one hanging server and one fast server: when the shared bridge
+        # startup budget fires, initialize must return an explicit error
+        # naming the budget (never a partial tool list), cache must not be
+        # written, and both children must be cleaned up.
+        hang_pid = self.root / "hang.pid"
+        fast_pid = self.root / "fast.pid"
+        hang = self.write_server("hang_mcp.py", (
+            "import json, os, sys, time\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if msg.get('method') == 'initialize':\n"
+            f"        open({str(hang_pid)!r}, 'w').write(str(os.getpid()))\n"
+            "        time.sleep(60)\n"
+        ))
+        fast_src = self.timed_server("fast", 0.0).replace(
+            "import json, sys, time\n",
+            "import json, os, sys, time\n"
+            f"open({str(fast_pid)!r}, 'w').write(str(os.getpid()))\n")
+        fast = self.write_server("fast_mcp.py", fast_src)
+        self.write_config({
+            "hang": {"command": sys.executable, "args": [str(hang)], "init_timeout": 30},
+            "fast": {"command": sys.executable, "args": [str(fast)]},
+        })
+        env = dict(os.environ, YAK_MCP_STARTUP_BUDGET="0.5")
+        session = self.session(env=env)
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        reply = session.recv_id(1, timeout=8)
+        self.assertNotIn("result", reply)
+        self.assertIn("cold-start budget", reply["error"])
+        self.assertIn("hang", reply["error"])
+        self.assertIn("no tools were mounted", reply["error"])
+        self.assertIn("YAK_MCP_STARTUP_BUDGET", reply["error"])
+        self.assertFalse((self.root / "cache.json").exists(),
+                         "a failed shared startup must not persist partial cache entries")
+        self.assertIn("cold-start budget", session.stderr_text())
+        # the bridge exits after the explicit failure; its MCP children are
+        # reaped/killed, not left running behind it.
+        self.wait_until(lambda: session.proc.poll() is not None, timeout=5,
+                        what="the bridge to exit after the startup error")
+        if os.name != "nt":
+            for name, pid_file in (("hanging", hang_pid), ("fast", fast_pid)):
+                self.assertTrue(pid_file.exists(), name + " server never started")
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                self.wait_until(lambda pid=pid: not self.pid_alive(pid), timeout=5,
+                                what=name + " MCP child to be cleaned up")
+
+    @staticmethod
+    def pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            return stat.rsplit(")", 1)[1].strip()[:1] not in ("Z", "X")
+        except OSError:
+            return True
+
+    def test_a_server_own_init_timeout_is_preserved_under_the_shared_budget(self):
+        # the shared budget bounds the whole mount but does not replace a
+        # server's own init_timeout: a slow server fails at its configured
+        # timeout and is skipped while the fast server still mounts.
+        slow = self.write_server("slow_init_mcp.py", (
+            "import json, sys, time\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    if msg.get('method') == 'initialize':\n"
+            "        time.sleep(5)\n"
+            "        continue\n"
+            "    elif msg.get('method') == 'tools/list':\n"
+            "        result = {'tools': [{'name': 'slow', 'inputSchema':\n"
+            "                  {'type': 'object', 'properties': {}}}]}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'],\n"
+            "                                 'result': result}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        ))
+        fast = self.write_server("fast_init_mcp.py", self.timed_server("fast", 0.0))
+        self.write_config({
+            "slow": {"command": sys.executable, "args": [str(slow)], "init_timeout": 0.3},
+            "fast": {"command": sys.executable, "args": [str(fast)]},
+        })
+        env = dict(os.environ, YAK_MCP_STARTUP_BUDGET="2")
+        session = self.session(env=env)
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        reply = session.recv_id(1, timeout=8)
+        self.assertEqual([t["name"] for t in reply["result"]["tools"]], ["fast__fast"])
+        self.assertIn("server 'slow' skipped", session.stderr_text())
+
+    def test_shipped_sidecar_declares_host_and_startup_budgets(self):
+        sidecar = json.loads(
+            BRIDGE.with_name("mcp_bridge.yak.json").read_text(encoding="utf-8"))
+        host_budget = sidecar["initialize_timeout_secs"]
+        startup_budget = sidecar["startup_budget"]
+        self.assertIsInstance(host_budget, int)
+        self.assertGreater(host_budget, 0)
+        self.assertGreater(startup_budget, 0)
+        self.assertGreaterEqual(host_budget - startup_budget, 8,
+                                "leave real room beyond cleanup and reply safety")
+        shutil.copyfile(BRIDGE.with_name("mcp_bridge.yak.json"),
+                        self.root / "mcp_bridge.yak.json")
+        self.write_config({})
+        session = self.session()
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        reply = session.recv_id(1, timeout=5)
+        self.assertNotIn("error", reply)
+        self.assertEqual(reply["result"]["tools"], [])
 
     def test_an_unknown_protocol_version_fails_the_handshake_loudly(self):
         self.bridge(self.tool_server(protocol="1999-01-01"))

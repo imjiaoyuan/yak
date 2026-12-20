@@ -337,16 +337,16 @@ def memory_section(path, tag):
                 )
             else:
                 body = text
-    return (
-        f"Memory: {MEMORY_POLICY}\n"
-        f'<{tag} path="{path}">\n{body}\n</{tag}>'
-    )
+    return f'<{tag} path="{path}">\n{body}\n</{tag}>'
 
 
 def system_section(params):
     root = params.get("user_dir") or user_dir()
     migrate_legacy_memory(root)
-    parts = [memory_section(os.path.join(root, "YAK.md"), "user_memory")]
+    parts = [
+        f"Memory: {MEMORY_POLICY}",
+        memory_section(os.path.join(root, "YAK.md"), "user_memory"),
+    ]
     project_path = project_memory_path(params.get("cwd") or os.getcwd())
     if project_path:
         parts.append(memory_section(project_path, "project_memory"))
@@ -355,13 +355,14 @@ def system_section(params):
 
 DESCRIPTION = (
     "Maintain durable memory, injected into every future session. "
-    + MEMORY_POLICY
-    + " action=add appends one fact. action=list returns the content, its sha256 and the "
-    "recorded facts. patch replaces one exact old_text with text, remove "
-    "deletes one exact old_text, and compact rewrites the whole file from "
-    "content; those three require expected_hash (the sha256 list returned) "
-    "and refuse to drop an existing logical fact. Use them only when the "
-    "user asks to correct, remove or tidy memory."
+    "Use only when the user explicitly asks; pass project=true for "
+    "project-specific facts. action=add appends one fact. action=list "
+    "returns the content, its sha256 and the recorded facts. patch replaces "
+    "one exact old_text with text, remove deletes one exact old_text, and "
+    "compact rewrites the whole file from content; those three require "
+    "expected_hash (the sha256 list returned) and refuse to drop an existing "
+    "logical fact. Use them only when the user asks to correct, remove or "
+    "tidy memory."
 )
 
 TOOLS = [

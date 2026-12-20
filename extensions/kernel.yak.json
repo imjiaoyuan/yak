@@ -1,0 +1,35 @@
+{
+  "lazy": {
+    "description": "Persistent Python session tools: run cells in a warm interpreter and reset its state.",
+    "tools": [
+      {
+        "name": "kernel_run",
+        "description": "Run Python code in a persistent session: variables, imports and loaded data survive between calls, so load a file once and explore it in steps. The last expression's value is returned (its repr), stdout is captured, open matplotlib figures come back as images. State is lost on kernel_reset, an interrupt or a crash — the next call then starts empty and says so.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "description": "Python source to run in the session"
+            }
+          },
+          "required": [
+            "code"
+          ]
+        },
+        "tier": "exec",
+        "timeout_secs": 600
+      },
+      {
+        "name": "kernel_reset",
+        "description": "Restart the persistent Python session: every variable is dropped. Use it after a crashed or interrupted cell, or to free the memory a large dataset holds.",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "required": []
+        },
+        "tier": "exec"
+      }
+    ]
+  }
+}

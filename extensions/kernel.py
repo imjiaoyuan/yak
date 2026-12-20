@@ -18,8 +18,9 @@ import sys
 import threading
 import uuid
 
-TOOLS = {
-    "kernel_run": {
+TOOLS = [
+    {
+        "name": "kernel_run",
         "description": "Run Python code in a persistent session: variables, imports and loaded data survive between "
                        "calls, so load a file once and explore it in steps. The last expression's value is returned "
                        "(its repr), stdout is captured, open matplotlib figures come back as images. State is lost on "
@@ -29,13 +30,14 @@ TOOLS = {
         "tier": "exec",
         "timeout_secs": 600,
     },
-    "kernel_reset": {
+    {
+        "name": "kernel_reset",
         "description": "Restart the persistent Python session: every variable is dropped. Use it after a crashed or "
                        "interrupted cell, or to free the memory a large dataset holds.",
         "parameters": {"type": "object", "properties": {}, "required": []},
         "tier": "exec",
     },
-}
+]
 COMMANDS = {}
 EVENTS = {}
 
@@ -217,8 +219,8 @@ def main():
             kernel.cwd = params.get("cwd") or kernel.cwd
             kernel.plot_dir = os.path.join(params.get("user_dir") or os.path.expanduser("~/.yak"), "tmp")
             os.makedirs(kernel.plot_dir, exist_ok=True)
-            reply(rid, {"tools": [{"name": name, **spec} for name, spec in TOOLS.items()],
-                        "commands": [], "events": []})
+            reply(rid, {"tools": TOOLS, "commands": [], "events": [],
+                        "context_fields": ["cwd", "images"]})
         elif kind == "call_tool":
             reply(rid, call(kernel, req, frames))
         elif kind == "shutdown":

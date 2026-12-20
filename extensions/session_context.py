@@ -58,11 +58,13 @@ def git_line(cwd):
         parts[-1] += f", {len(status.splitlines())} files changed"
     else:
         parts[-1] += ", clean"
-    commit = git(["log", "-1", "--format=%s"], cwd)
+    commit = git(["log", "-1", "--format=%s%x00%cr"], cwd)
     if commit:
-        when = git(["log", "-1", "--format=%cr"], cwd) or ""
-        subject = commit.splitlines()[0][:80]
-        parts.append(f'last commit "{subject}"' + (f" ({when})" if when else ""))
+        subject, _, when = commit.partition("\0")
+        if subject.strip():
+            subject = subject.strip().splitlines()[0][:80]
+            when = when.strip()
+            parts.append(f'last commit "{subject}"' + (f" ({when})" if when else ""))
     return " · ".join(parts)
 
 
