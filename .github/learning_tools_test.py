@@ -546,6 +546,40 @@ class MemoryTests(TempProject):
         self.assertTrue(wrote)
         self.assertIsNone(error)
 
+    def test_initialize_shows_project_memory_before_yak_exists(self):
+        project = self.root / "new-project"
+        project.mkdir()
+        (project / ".git").mkdir()
+        section = MEMORY["system_section"](
+            {"user_dir": str(self.user), "cwd": str(project)}
+        )
+        self.assertIn(f'<project_memory path="{project / ".yak" / "YAK.md"}">', section)
+        self.assertIn("empty", section)
+        self.assertFalse((project / ".yak").exists())
+
+    def test_global_yak_is_not_a_project_memory_root(self):
+        home = self.root / "home"
+        global_yak = home / ".yak"
+        global_yak.mkdir(parents=True)
+        cwd = home / "unrooted" / "sub"
+        cwd.mkdir(parents=True)
+        with patch.dict(os.environ, {"YAK_USER_PATH": str(global_yak)}):
+            self.assertIsNone(MEMORY["project_memory_path"](str(cwd)))
+            section = MEMORY["system_section"](
+                {"user_dir": str(global_yak), "cwd": str(cwd)}
+            )
+        self.assertNotIn("<project_memory", section)
+        self.assertEqual(section.count("<user_memory"), 1)
+
+    def test_memory_policy_requires_project_scope_and_excludes_task_logs(self):
+        policy = MEMORY["MEMORY_POLICY"]
+        self.assertIn("project facts must use project=true", policy)
+        self.assertIn("create .yak at the project root if needed", policy)
+        self.assertIn("not task logs", policy)
+        self.assertIn("Write only when explicitly asked", policy)
+        self.assertIn(policy, MEMORY["DESCRIPTION"])
+        self.assertIn(policy, MEMORY["memory_section"](str(self.user / "YAK.md"), "user_memory"))
+
     def test_review_child_can_record_durable_memory(self):
         path = self.user / "YAK.md"
         with patch.dict(os.environ, {"YAK_EVOLVE_REVIEW": "1"}):
