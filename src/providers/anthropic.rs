@@ -115,6 +115,7 @@ pub fn build_body(
     // orphan pairing resolved from the borrowed history: no Vec<Msg> copy
     // of the whole conversation per round
     let last_result = super::last_result_index(input.history);
+    let supports_images = m.supports_images();
     let mut messages: Vec<Value> = Vec::with_capacity(input.history.len() + 2);
     let mut pending_results: Vec<Value> = Vec::new();
     // assembled position of the last message the previous request carried:
@@ -132,7 +133,7 @@ pub fn build_body(
                 flush_results(&mut messages, &mut pending_results);
                 messages.push(json!({
                     "role": "user",
-                    "content": super::user_content(m.supports_images(), text, attachments, attachment_block)?
+                    "content": super::user_content(supports_images, text, attachments, attachment_block)?
                 }));
             }
             Msg::Assistant {
@@ -203,7 +204,7 @@ pub fn build_body(
                 // bypassed: text parts first, then attachment blocks
                 let blocks = if attachments.is_empty() {
                     json!(content)
-                } else if m.supports_images() {
+                } else if supports_images {
                     let mut parts = vec![json!({"type": "text", "text": content})];
                     for a in attachments {
                         parts.push(attachment_block(a)?);
@@ -239,7 +240,7 @@ pub fn build_body(
     if !input.prompt.is_empty() || !input.attachments.is_empty() {
         messages.push(json!({
             "role": "user",
-            "content": super::user_content(m.supports_images(), input.prompt, input.attachments, attachment_block)?
+            "content": super::user_content(supports_images, input.prompt, input.attachments, attachment_block)?
         }));
     }
     if !input.history.is_empty() {

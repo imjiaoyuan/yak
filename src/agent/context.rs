@@ -2,7 +2,9 @@
 
 use crate::agent::compact::{self, CompactConfig};
 use crate::core::http::Usage;
-use crate::providers::{Msg, ToolDef};
+use crate::providers::Msg;
+#[cfg(test)]
+use crate::providers::ToolDef;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -26,6 +28,7 @@ pub struct ContextStats {
     pub unpriced_attachments: usize,
 }
 
+#[cfg(test)]
 pub fn measure(
     system: Option<&str>,
     tools: &[ToolDef],
@@ -34,30 +37,76 @@ pub fn measure(
     window: Option<u64>,
     config: &CompactConfig,
 ) -> ContextStats {
+    let tool_tokens = tools
+        .iter()
+        .map(|tool| {
+            compact::text_tokens(&tool.name)
+                + compact::text_tokens(&tool.description)
+                + compact::json_tokens(&tool.parameters)
+                + 16
+        })
+        .sum();
+    measure_parts(system, tool_tokens, history, marker, window, config)
+}
+
+/// The same measurement over the live registry, without cloning each tool's
+/// name, description and schema into a temporary [`ToolDef`] list.
+pub(crate) fn measure_registry(
+    system: Option<&str>,
+    tools: &[Box<dyn crate::agent::tools::Tool>],
+    history: &[Msg],
+    marker: Option<(usize, Usage)>,
+    window: Option<u64>,
+    config: &CompactConfig,
+) -> ContextStats {
+    let tool_tokens = tools
+        .iter()
+        .map(|tool| {
+            compact::text_tokens(tool.name())
+                + compact::text_tokens(tool.description())
+                + compact::json_tokens(&tool.parameters())
+                + 16
+        })
+        .sum();
+    measure_parts(system, tool_tokens, history, marker, window, config)
+}
+
+fn measure_parts(
+    system: Option<&str>,
+    tool_tokens: u64,
+    history: &[Msg],
+    marker: Option<(usize, Usage)>,
+    window: Option<u64>,
+    config: &CompactConfig,
+) -> ContextStats {
+    let covered = marker.map(|(covered, _)| covered.min(history.len()));
+    let mut messages = 0u64;
+    let mut trailing = 0u64;
+    let mut unpriced_attachments = 0usize;
+    for (i, msg) in history.iter().enumerate() {
+        let cost = compact::msg_tokens(msg);
+        messages += cost;
+        if covered.is_some_and(|covered| i >= covered) {
+            trailing += cost;
+        }
+        unpriced_attachments += match msg {
+            Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => attachments
+                .iter()
+                .filter(|a| !a.base64_data.is_empty())
+                .count(),
+            _ => 0,
+        };
+    }
     let breakdown = Breakdown {
         system: system.map(|s| compact::text_tokens(s) + 16).unwrap_or(0),
-        tools: tools
-            .iter()
-            .map(|tool| {
-                compact::text_tokens(&tool.name)
-                    + compact::text_tokens(&tool.description)
-                    + compact::text_tokens(&tool.parameters.to_string())
-                    + 16
-            })
-            .sum(),
-        messages: compact::estimate_tokens(history, None),
+        tools: tool_tokens,
+        messages,
     };
-    // one full history scan builds the breakdown; the calibrated total needs
-    // only the tail the provider's report did not cover, priced from the same
-    // history without a second pass over the covered prefix
     let tokens = match marker {
-        Some((covered, usage)) => {
-            let covered = covered.min(history.len());
-            usage
-                .input
-                .saturating_add(usage.output)
-                .saturating_add(compact::estimate_tokens(&history[covered..], None))
-        }
+        Some((_, usage)) => usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(trailing),
         None => breakdown.system + breakdown.tools + breakdown.messages,
     };
     let trigger = config.effective_trigger(window);
@@ -75,16 +124,7 @@ pub fn measure(
             "estimated"
         },
         breakdown,
-        unpriced_attachments: history
-            .iter()
-            .map(|msg| match msg {
-                Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => attachments
-                    .iter()
-                    .filter(|a| !a.base64_data.is_empty())
-                    .count(),
-                _ => 0,
-            })
-            .sum(),
+        unpriced_attachments,
     }
 }
 
@@ -134,6 +174,10 @@ mod tests {
             stats.tokens,
             1030 + compact::estimate_tokens(&history[1..], None)
         );
+        assert_eq!(
+            stats.breakdown.messages,
+            compact::estimate_tokens(&history, None)
+        );
         assert_eq!(stats.source, "provider_calibrated");
         assert!(stats.percent.unwrap() > 100.0);
         assert_eq!(stats.remaining, Some(0));
@@ -176,5 +220,58 @@ mod tests {
         );
         assert_eq!(stats.window, Some(100_000));
         assert_eq!(stats.compact_at, None);
+    }
+
+    #[test]
+    #[ignore = "manual context-measure benchmark"]
+    fn benchmark_context_measure() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let tools: Vec<ToolDef> = (0..80)
+            .map(|i| ToolDef {
+                name: format!("tool_{i}"),
+                description: "A tool with a moderately sized description for context accounting".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to read"},
+                        "offset": {"type": "integer", "description": "Line number to start reading from"},
+                        "limit": {"type": "integer", "description": "Maximum number of lines to read"},
+                        "options": {"type": "object", "properties": {
+                            "recursive": {"type": "boolean"},
+                            "pattern": {"type": "string"}
+                        }}
+                    },
+                    "required": ["path"]
+                }),
+            })
+            .collect();
+        let history: Vec<_> = (0..1_200)
+            .map(|i| Msg::user(format!("turn {i} {}", "x".repeat(400))))
+            .collect();
+        let marker = Some((
+            1_200,
+            Usage {
+                input: 300_000,
+                output: 0,
+                cached: 0,
+                cached_write: 0,
+            },
+        ));
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let started = Instant::now();
+            black_box(measure(
+                Some("system prompt"),
+                black_box(&tools),
+                black_box(&history),
+                marker,
+                Some(400_000),
+                &CompactConfig::default(),
+            ));
+            samples.push(started.elapsed());
+        }
+        samples.sort_unstable();
+        println!("context measure, 80 tools/1200 msgs: p50={:?}", samples[15]);
     }
 }

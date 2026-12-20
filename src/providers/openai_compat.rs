@@ -64,6 +64,7 @@ pub fn build_body(
     // orphan pairing resolved from the borrowed history: no Vec<Msg> copy
     // of the whole conversation per round
     let last_result = super::last_result_index(input.history);
+    let supports_images = m.supports_images();
     let mut messages: Vec<Value> = Vec::with_capacity(input.history.len() + 2);
     // images from a run of consecutive tool results, flushed as ONE user
     // message after the run: interleaving a user message between parallel
@@ -96,7 +97,7 @@ pub fn build_body(
         match msg {
             Msg::User { text, attachments } => {
                 flush_images(&mut messages, &mut pending_images);
-                messages.push(json!({"role": "user", "content": super::user_content(m.supports_images(), text, attachments, attachment_block)?}));
+                messages.push(json!({"role": "user", "content": super::user_content(supports_images, text, attachments, attachment_block)?}));
             }
             Msg::Assistant {
                 text,
@@ -156,7 +157,7 @@ pub fn build_body(
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": super::tool_result_content(
-                        m.supports_images(),
+                        supports_images,
                         content,
                         attachments,
                     )?
@@ -165,7 +166,7 @@ pub fn build_body(
                 // tool message, so vision input rides a user message that
                 // follows the whole run of tool results
                 if let Some(parts) =
-                    super::tool_result_images(m.supports_images(), attachments, attachment_block)?
+                    super::tool_result_images(supports_images, attachments, attachment_block)?
                 {
                     pending_images.extend(parts);
                 }
@@ -184,7 +185,7 @@ pub fn build_body(
     if !input.prompt.is_empty() || !input.attachments.is_empty() {
         messages.push(json!({
             "role": "user",
-            "content": super::user_content(m.supports_images(), input.prompt, input.attachments, attachment_block)?
+            "content": super::user_content(supports_images, input.prompt, input.attachments, attachment_block)?
         }));
     }
 
@@ -1224,5 +1225,34 @@ mod tests {
         assert!(!split_glued_reasoning("mid-sentence", "plain continuation"));
         // more bold later in the delta still counts: the heading is at the head
         assert!(split_glued_reasoning("mid-sentence", "**Bold**x**Bold**"));
+    }
+
+    #[test]
+    #[ignore = "manual request-body build/serialization benchmark"]
+    fn benchmark_request_body_build_and_serialization() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let m = model("openai-compat");
+        let history: Vec<_> = (0..1_000)
+            .map(|i| Msg::user(format!("turn {i} {}", "x".repeat(200))))
+            .collect();
+        let tools = [tool_def()];
+        let request = input(&history, &tools);
+        let mut build = Vec::new();
+        let mut serialize = Vec::new();
+        for _ in 0..30 {
+            let started = Instant::now();
+            let body = build_body(black_box(&m), black_box(&request), true).unwrap();
+            build.push(started.elapsed());
+            let started = Instant::now();
+            black_box(serde_json::to_vec(&body).unwrap());
+            serialize.push(started.elapsed());
+        }
+        build.sort_unstable();
+        serialize.sort_unstable();
+        println!(
+            "openai body, 1000 messages: build p50={:?}; serialize p50={:?}",
+            build[15], serialize[15]
+        );
     }
 }

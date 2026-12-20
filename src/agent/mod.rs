@@ -469,17 +469,23 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         // Every image in the request is billed every round, so only the newest
         // image turns keep their pixels — including anything a tool result
         // added mid-run.
-        crate::agent::session::budget_images(&mut history);
+        let images_changed = crate::agent::session::budget_images(&mut history);
         // the trigger is window-anchored, never a running count: it cannot
         // change across the run, so it is resolved fresh at each use from the
         // config and the model's window, with no cache to keep honest
         let cfg_now = opts.compact.clone();
-        price_and_rewrite(
+        let rewrite = price_and_rewrite(
             &mut history,
             usage_marker,
             cfg_now.as_ref(),
             model.context_window,
             on_update,
+        );
+        note_prefix_changes(
+            images_changed,
+            &rewrite,
+            &mut cache_stable,
+            &mut background_summary,
         );
         // the pre-request compaction check: a session
         // that was interrupted — or resumed — over its window is compacted
@@ -493,12 +499,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 reason: "trigger",
                 focus: None,
             };
-            let after = maybe_compact(
+            let after = maybe_compact_with_estimate(
                 model,
                 &mut history,
                 usage_marker,
                 cfg_now.as_ref(),
                 cache_stable,
+                rewrite.estimate,
                 &mut sink,
                 &mut ch,
                 &mut background_summary,
@@ -982,25 +989,56 @@ fn stream_round(
 /// run only past the rewrite gate — below it the tokens they would save cost
 /// less than the cache they would break — and stay unconditional when
 /// compaction is off, since then nothing else guards the window.
+struct PrefixRewrite {
+    /// Estimate for the unchanged history, reusable by the pressure check.
+    estimate: Option<u64>,
+    /// Whether any message content changed (the background prefix may be stale).
+    changed: bool,
+}
+
+fn note_prefix_changes(
+    images_changed: bool,
+    rewrite: &PrefixRewrite,
+    cache_stable: &mut Option<usize>,
+    background: &mut Option<compact::BackgroundSummary>,
+) {
+    if images_changed || rewrite.changed {
+        *cache_stable = None;
+    }
+    // BackgroundSummary strips attachments, so image-pixel aging does not
+    // stale its fingerprint; only text rewrites do.
+    if rewrite.changed
+        && let Some(bg) = background.as_mut()
+    {
+        bg.note_history_changed();
+    }
+}
+
 fn price_and_rewrite(
     history: &mut [Msg],
     usage_marker: Option<(usize, Usage)>,
     cfg: Option<&compact::CompactConfig>,
     window: Option<u64>,
     on_update: &mut dyn FnMut(AgentUpdate),
-) {
+) -> PrefixRewrite {
     let used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
     let rewrite = match (cfg, used_tokens) {
         (Some(c), Some(used)) => compact::rewrite_prefix(used, c.effective_trigger(window)),
         (None, _) | (Some(_), None) => true,
     };
+    let mut changed = false;
     if rewrite {
-        compact::trim_old_attachments(history);
+        changed |= compact::trim_old_attachments(history);
         // the pass is idempotent, so its notice fires at most once per result
         let stale = compact::prune_stale_tool_results(history);
         if stale.count > 0 {
+            changed = true;
             on_update(AgentUpdate::ToolResultsPruned { count: stale.count });
         }
+    }
+    PrefixRewrite {
+        estimate: if changed { None } else { used_tokens },
+        changed,
     }
 }
 
@@ -1020,12 +1058,38 @@ struct AfterTurn {
 /// session cannot skip it. A compaction that cannot run reports why through
 /// the sink instead of leaving the session quietly over its window.
 #[allow(clippy::too_many_arguments)] // compaction threads model/history/config/sinks
+#[cfg(test)]
 fn maybe_compact(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
     usage_marker: Option<(usize, Usage)>,
     cfg: Option<&compact::CompactConfig>,
     cache_stable: Option<usize>,
+    sink: &mut StallSink<'_>,
+    ch: &mut CompactHooks<'_>,
+    background: &mut Option<compact::BackgroundSummary>,
+) -> AfterTurn {
+    maybe_compact_with_estimate(
+        model,
+        history,
+        usage_marker,
+        cfg,
+        cache_stable,
+        None,
+        sink,
+        ch,
+        background,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_compact_with_estimate(
+    model: &crate::providers::ResolvedModel,
+    history: &mut Vec<Msg>,
+    usage_marker: Option<(usize, Usage)>,
+    cfg: Option<&compact::CompactConfig>,
+    cache_stable: Option<usize>,
+    estimate: Option<u64>,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
     background: &mut Option<compact::BackgroundSummary>,
@@ -1041,8 +1105,9 @@ fn maybe_compact(
     // The usage report covered everything except the assistant we just pushed.
     // A round whose counts never arrived is priced from the text instead (the
     // same chars/4 math `prune_seed_to_fit` runs), because a gateway that omits
-    // usage must not silently switch the window gate off.
-    let mut estimate = compact::estimate_tokens(history, usage_marker);
+    // usage must not silently switch the window gate off. The prefix pass
+    // already estimated an unchanged history, so reuse it.
+    let mut estimate = estimate.unwrap_or_else(|| compact::estimate_tokens(history, usage_marker));
     if compact::should_compact(estimate, trigger) {
         // pressure confirmed: prune oversized tool results first — it costs no
         // model call and may relieve enough to skip summarization entirely.
@@ -1052,6 +1117,10 @@ fn maybe_compact(
         let pruned = compact::prune_tool_results(history);
         if pruned.count > 0 {
             estimate = estimate.saturating_sub(pruned.freed_tokens);
+            after.cache_stable = None;
+            if let Some(bg) = background.as_mut() {
+                bg.note_history_changed();
+            }
             (sink.on_update)(AgentUpdate::ToolResultsPruned {
                 count: pruned.count,
             });
@@ -1080,8 +1149,8 @@ fn maybe_compact(
         }
     } else if !compact::should_compact(estimate, trigger) {
         if background
-            .as_ref()
-            .is_some_and(|summary| !summary.matches(history))
+            .as_mut()
+            .is_some_and(|summary| !summary.matches_cached(history))
         {
             if let Some(bg) = background.as_mut()
                 && let Some(Ok((_summary, usage))) = bg.try_take()
@@ -1267,9 +1336,13 @@ fn compact_now(
         return Err("no turn boundary can be dropped without orphaning a tool result".to_string());
     };
     let mut summary_usage = None;
-    let prepared = if ch.focus.is_none() {
+    let background_matches = ch.focus.is_none()
+        && background
+            .as_mut()
+            .is_some_and(|bg| bg.matches_cached(history));
+    let prepared = if background_matches {
         match background.as_mut() {
-            Some(bg) if bg.matches(history) => match bg.try_take() {
+            Some(bg) => match bg.try_take() {
                 Some(Ok((summary, usage))) if !summary.trim().is_empty() && bg.cut() > 0 => {
                     Some((bg.cut(), summary, usage))
                 }
@@ -1279,7 +1352,7 @@ fn compact_now(
                 }
                 _ => None,
             },
-            _ => None,
+            None => None,
         }
     } else {
         None
@@ -1952,6 +2025,138 @@ fn finish_call(
         error: out.error,
         attachments: out.attachments,
     });
+}
+
+#[cfg(test)]
+mod efficiency_tests {
+    use super::*;
+
+    #[test]
+    fn price_and_rewrite_reuses_estimate_when_history_is_unchanged() {
+        let cfg = compact::CompactConfig {
+            trigger_tokens: Some(1_000),
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
+        };
+        let mut history = vec![Msg::user("small")];
+        let outcome = price_and_rewrite(&mut history, None, Some(&cfg), None, &mut |_| {});
+        assert!(!outcome.changed);
+        assert_eq!(
+            outcome.estimate,
+            Some(compact::estimate_tokens(&history, None))
+        );
+
+        let mut history = vec![
+            Msg::user_with(
+                "old",
+                vec![crate::providers::Attachment {
+                    mime_type: "image/png".into(),
+                    base64_data: String::new(),
+                    filename: Some("old.png".into()),
+                    path: None,
+                    url: None,
+                }],
+            ),
+            Msg::user_with(
+                "mid",
+                vec![crate::providers::Attachment {
+                    mime_type: "image/png".into(),
+                    base64_data: String::new(),
+                    filename: Some("mid.png".into()),
+                    path: None,
+                    url: None,
+                }],
+            ),
+            Msg::user_with(
+                "new",
+                vec![crate::providers::Attachment {
+                    mime_type: "image/png".into(),
+                    base64_data: String::new(),
+                    filename: Some("new.png".into()),
+                    path: None,
+                    url: None,
+                }],
+            ),
+            Msg::user("x".repeat(4_000)),
+        ];
+        let outcome = price_and_rewrite(&mut history, None, Some(&cfg), None, &mut |_| {});
+        assert!(outcome.changed);
+        assert_eq!(outcome.estimate, None, "a rewrite needs a fresh estimate");
+        assert!(matches!(&history[0], Msg::User { attachments, .. } if attachments.is_empty()));
+    }
+
+    #[test]
+    fn cache_anchor_clears_on_image_or_text_rewrite() {
+        let unchanged = PrefixRewrite {
+            estimate: Some(10),
+            changed: false,
+        };
+        let mut cache_stable = Some(4);
+        note_prefix_changes(false, &unchanged, &mut cache_stable, &mut None);
+        assert_eq!(cache_stable, Some(4));
+        note_prefix_changes(true, &unchanged, &mut cache_stable, &mut None);
+        assert_eq!(cache_stable, None);
+
+        let mut cache_stable = Some(4);
+        let changed = PrefixRewrite {
+            estimate: None,
+            changed: true,
+        };
+        note_prefix_changes(false, &changed, &mut cache_stable, &mut None);
+        assert_eq!(cache_stable, None);
+    }
+
+    #[test]
+    fn pressure_prune_clears_the_cache_anchor() {
+        let model = crate::providers::ResolvedModel {
+            provider_name: "mock".into(),
+            kind: "openai-compat".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            model_id: "m".into(),
+            backend: None,
+            context_window: Some(100_000),
+            options: Vec::new(),
+        };
+        let cfg = compact::CompactConfig {
+            trigger_tokens: Some(2_000),
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
+        };
+        let mut history = vec![
+            Msg::user("task"),
+            Msg::tool_result("call", "read", "x".repeat(40_000)),
+        ];
+        let mut skip_round = false;
+        let hooks = crate::agent::ext::Extensions::empty();
+        let mut ch = CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip_round,
+            reason: "trigger",
+            focus: None,
+        };
+        let mut retry = CompactRetry::default();
+        let mut ignore = |_| {};
+        let mut sink = StallSink::new(&mut retry, &mut ignore);
+        let mut background = None;
+        let after = maybe_compact_with_estimate(
+            &model,
+            &mut history,
+            None,
+            Some(&cfg),
+            Some(2),
+            None,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+        assert_eq!(after.cache_stable, None);
+        assert!(
+            matches!(&history[1], Msg::ToolResult { content, .. } if content.contains("chars of the middle were cut"))
+        );
+    }
 }
 
 #[cfg(test)]

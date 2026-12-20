@@ -20,27 +20,48 @@ const IMAGE_BYTES_KEPT: usize = 8 * 1024 * 1024;
 
 /// Drop the pixels from images older than the newest `IMAGE_TURNS_KEPT` user
 /// turns — from tool results too, since a screenshot can enter as a `read`
-/// result and belongs to the turn it ran in.
-pub(crate) fn budget_images(msgs: &mut [Msg]) {
-    let start = image_window_start(msgs).unwrap_or(0);
-    for m in &mut msgs[..start] {
-        drop_images(m);
-    }
+/// result and belongs to the turn it ran in. Returns whether any pixels were
+/// dropped.
+pub(crate) fn budget_images(msgs: &mut [Msg]) -> bool {
+    let mut changed = false;
+    let mut turns_left = IMAGE_TURNS_KEPT;
     let mut remaining = IMAGE_BYTES_KEPT;
-    for m in msgs[start..].iter_mut().rev() {
-        let attachments = match m {
-            Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => attachments,
-            _ => continue,
+    for msg in msgs.iter_mut().rev() {
+        let keep_pixels = turns_left > 0;
+        let is_user = matches!(msg, Msg::User { .. });
+        let attachments = match msg {
+            Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => {
+                Some(attachments)
+            }
+            _ => None,
         };
-        for attachment in attachments.iter_mut().rev().filter(|a| a.is_image()) {
-            let bytes = attachment.base64_data.len().saturating_mul(3) / 4;
-            if bytes > remaining {
-                attachment.base64_data.clear();
+        if let Some(attachments) = attachments {
+            if keep_pixels {
+                for attachment in attachments.iter_mut().rev().filter(|a| a.is_image()) {
+                    let bytes = attachment.base64_data.len().saturating_mul(3) / 4;
+                    if bytes > remaining {
+                        if !attachment.base64_data.is_empty() {
+                            attachment.base64_data.clear();
+                            changed = true;
+                        }
+                    } else {
+                        remaining -= bytes;
+                    }
+                }
             } else {
-                remaining -= bytes;
+                for attachment in attachments.iter_mut().filter(|a| a.is_image()) {
+                    if !attachment.base64_data.is_empty() {
+                        attachment.base64_data.clear();
+                        changed = true;
+                    }
+                }
             }
         }
+        if is_user && turns_left > 0 {
+            turns_left -= 1;
+        }
     }
+    changed
 }
 
 /// Where the kept image window starts: the index of the `IMAGE_TURNS_KEPT`-th
@@ -65,14 +86,65 @@ pub(super) fn image_window_start(msgs: &[Msg]) -> Option<usize> {
     None
 }
 
-/// Leave an attachment's provenance and take only its pixels.
-fn drop_images(m: &mut Msg) {
-    let attachments = match m {
-        Msg::User { attachments, .. } => attachments,
-        Msg::ToolResult { attachments, .. } => attachments,
-        _ => return,
-    };
-    for a in attachments.iter_mut().filter(|a| a.is_image()) {
-        a.base64_data.clear();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image_turn(text: &str) -> Msg {
+        Msg::User {
+            text: text.into(),
+            attachments: vec![crate::core::attachments::from_bytes(
+                Some("image/png"),
+                vec![1, 2, 3],
+            )],
+        }
+    }
+
+    #[test]
+    fn budget_reports_its_change_once_and_clears_old_turns() {
+        let mut msgs = vec![
+            image_turn("one"),
+            Msg::assistant("ok"),
+            image_turn("two"),
+            image_turn("three"),
+        ];
+        assert!(budget_images(&mut msgs));
+        assert!(!budget_images(&mut msgs), "second pass is a no-op");
+        match &msgs[0] {
+            Msg::User { attachments, .. } => assert!(attachments[0].base64_data.is_empty()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn byte_budget_drops_over_cap_images_in_the_kept_window() {
+        let payload = vec![0u8; IMAGE_BYTES_KEPT];
+        let big = Msg::User {
+            text: "new".into(),
+            attachments: vec![crate::core::attachments::from_bytes(
+                Some("image/png"),
+                payload,
+            )],
+        };
+        let mut msgs = vec![image_turn("old"), big, image_turn("newer")];
+        assert!(budget_images(&mut msgs));
+        match &msgs[1] {
+            Msg::User { attachments, .. } => {
+                assert!(
+                    attachments[0].base64_data.is_empty(),
+                    "over the kept byte cap"
+                )
+            }
+            _ => unreachable!(),
+        }
+        match &msgs[2] {
+            Msg::User { attachments, .. } => {
+                assert!(
+                    !attachments[0].base64_data.is_empty(),
+                    "newest image survives"
+                )
+            }
+            _ => unreachable!(),
+        }
     }
 }

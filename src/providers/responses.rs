@@ -76,6 +76,7 @@ fn build_body_with_force(
     force_stream: Option<bool>,
 ) -> Result<Value, String> {
     let last_result = last_result_index(input.history);
+    let supports_images = m.supports_images();
     // mid-conversation effort: the thinking level rides `configuration_update`
     // input items instead of the `reasoning` parameter, whose change would
     // invalidate the provider's prompt cache. One item precedes every reply
@@ -113,7 +114,7 @@ fn build_body_with_force(
                 flush_images(&mut items, &mut pending_images);
                 items.push(json!({
                     "role": "user",
-                    "content": user_content(m.supports_images(), text, attachments)?
+                    "content": user_content(supports_images, text, attachments)?
                 }));
             }
             Msg::Assistant {
@@ -177,7 +178,7 @@ fn build_body_with_force(
                 ..
             } => {
                 let mut output = content.clone();
-                if !attachments.is_empty() && !m.supports_images() {
+                if !attachments.is_empty() && !supports_images {
                     output.push_str("\n[image omitted: current model does not support images]");
                 }
                 items.push(json!({
@@ -186,7 +187,7 @@ fn build_body_with_force(
                     "output": output,
                 }));
                 if let Some(parts) =
-                    super::tool_result_images(m.supports_images(), attachments, attachment_part)?
+                    super::tool_result_images(supports_images, attachments, attachment_part)?
                 {
                     pending_images.extend(parts);
                 }
@@ -204,7 +205,7 @@ fn build_body_with_force(
     if !input.prompt.is_empty() || !input.attachments.is_empty() {
         items.push(json!({
             "role": "user",
-            "content": user_content(m.supports_images(), input.prompt, input.attachments)?,
+            "content": user_content(supports_images, input.prompt, input.attachments)?,
         }));
     }
     if mid_convo {
