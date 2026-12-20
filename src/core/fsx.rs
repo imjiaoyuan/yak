@@ -82,8 +82,47 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>, sync: bool) 
 /// user dir holds API keys, conversation transcripts and pasted screenshots.
 /// An existing directory is tightened too, so an install from before this
 /// rule gets fixed on the next open rather than staying exposed.
+/// On Windows an access-denied failure gets one integrity-label repair
+/// attempt (see `platform::repair_write_integrity`) before surfacing.
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)?;
+    match std::fs::create_dir_all(path) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && crate::platform::repair_write_integrity(
+                    path,
+                    &crate::core::paths::home_dir().unwrap_or_default(),
+                ) =>
+        {
+            // the deepest existing ancestor inside the user profile carried a
+            // Windows integrity label above this terminal's; it is now at the
+            // process level, so the creation succeeds
+            #[cfg(windows)]
+            if let Some(repaired) = path.ancestors().skip(1).find(|p| p.is_dir()) {
+                eprintln!(
+                    "note: lowered the Windows integrity label of {} so this terminal can write into it",
+                    repaired.display()
+                );
+            }
+            std::fs::create_dir_all(path)?;
+        }
+        Err(e) => {
+            #[cfg(windows)]
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                let deepest = path.ancestors().skip(1).find(|p| p.is_dir());
+                let deepest = deepest.unwrap_or(path);
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}; the Windows integrity label of {0} may sit above this terminal's \
+                         (lower it with: icacls \"{0}\" /setintegritylevel (OI)(CI)L)",
+                        deepest.display()
+                    ),
+                ));
+            }
+            return Err(e);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -4,6 +4,7 @@
 //! `windows-sys` crate is added.
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -358,6 +359,193 @@ pub fn paste_clipboard_image() -> Result<Clip, String> {
     Ok(Clip::Bytes(bytes))
 }
 
+const SE_FILE_OBJECT: u32 = 1;
+const LABEL_SECURITY_INFORMATION: u32 = 0x0010;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetNamedSecurityInfoW(
+        object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        security_descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn SetNamedSecurityInfoW(
+        object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> u32;
+    fn OpenProcessToken(process: *mut c_void, desired_access: u32, token: *mut *mut c_void) -> i32;
+    fn GetTokenInformation(
+        token: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn GetSidSubAuthority(sid: *mut c_void, index: u32) -> *mut u32;
+    fn GetSidSubAuthorityCount(sid: *mut c_void) -> *mut u8;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn LocalFree(mem: *mut c_void) -> *mut c_void;
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// The last sub-authority of a SID is the integrity RID (0x1000 low,
+/// 0x2000 medium, 0x3000 high).
+unsafe fn sid_integrity_rid(sid: *mut c_void) -> Option<u32> {
+    unsafe {
+        if sid.is_null() {
+            return None;
+        }
+        let count = *GetSidSubAuthorityCount(sid) as u32;
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(sid, count - 1))
+    }
+}
+
+fn process_integrity_rid() -> Option<u32> {
+    unsafe {
+        // GetCurrentProcess() always returns this documented pseudo handle.
+        let process = -2isize as *mut c_void;
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        // The sizing call fails on purpose and fills `needed`.
+        let _ = GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        let mut rid = None;
+        if needed > 0 {
+            let mut buffer = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            ) != 0
+            {
+                // TOKEN_MANDATORY_LABEL opens with the label SID pointer.
+                let sid = std::ptr::read(buffer.as_ptr() as *const *mut c_void);
+                rid = sid_integrity_rid(sid);
+            }
+        }
+        let _ = CloseHandle(token);
+        rid
+    }
+}
+
+fn object_integrity_rid(path: &Path) -> Option<u32> {
+    let wide = wide_path(path);
+    unsafe {
+        let mut sacl = std::ptr::null_mut();
+        let mut security_descriptor = std::ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sacl,
+            &mut security_descriptor,
+        );
+        if status != 0 || sacl.is_null() {
+            if !security_descriptor.is_null() {
+                let _ = LocalFree(security_descriptor);
+            }
+            return None;
+        }
+        // ACL: revision and size bytes, WORD ACE count at offset 2, ACEs at
+        // offset 8. A label SACL's first ACE is SYSTEM_MANDATORY_LABEL_ACE:
+        // a 4-byte header and a 4-byte mask before the SID.
+        let ace_count = std::ptr::read((sacl as *const u16).add(1));
+        let mut rid = None;
+        if ace_count > 0 {
+            let sid = (sacl as *const u8).add(8).add(8) as *mut c_void;
+            rid = sid_integrity_rid(sid);
+        }
+        let _ = LocalFree(security_descriptor);
+        rid
+    }
+}
+
+fn set_integrity_label(path: &Path, rid: u32) -> bool {
+    let wide = wide_path(path);
+    // A one-sub-authority SID with identifier authority 16: S-1-16-<rid>.
+    let mut sid = [0u8; 12];
+    sid[0] = 1; // SID_REVISION
+    sid[1] = 1; // sub-authority count
+    sid[7] = 16; // identifier authority (the last of its six bytes)
+    sid[8..12].copy_from_slice(&rid.to_le_bytes());
+    unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            sid.as_ptr() as *mut c_void,
+        ) == 0
+    }
+}
+
+/// Lower the mandatory integrity label that blocks a write into `path`.
+///
+/// A directory labeled above this process's own integrity level denies every
+/// write with access denied even when the ACL grants full control — the case
+/// when the user directory was created by a more trusted process (an
+/// installer, an elevated shell) and yak runs from a restricted terminal.
+/// The owner of an object may always rewrite its label, so the repair sets
+/// the deepest existing ancestor inside `boundary` (the user profile) to
+/// this process's own level and lets creation retry. Everything else — a
+/// foreign owner, a directory outside the profile, a matching or missing
+/// label — returns `false` and the original error surfaces.
+pub fn repair_write_integrity(path: &Path, boundary: &Path) -> bool {
+    let Some(target) = path.ancestors().skip(1).find(|p| p.is_dir()) else {
+        return false;
+    };
+    if !target.starts_with(boundary) {
+        return false;
+    }
+    let Some(process_rid) = process_integrity_rid() else {
+        return false;
+    };
+    let Some(object_rid) = object_integrity_rid(&target) else {
+        return false;
+    };
+    if object_rid <= process_rid {
+        return false;
+    }
+    set_integrity_label(&target, process_rid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +572,33 @@ mod tests {
         let size = term_size();
         assert!(size.cols > 0);
         assert!(size.rows > 0);
+    }
+
+    #[test]
+    fn integrity_repair_round_trips_the_label_and_respects_the_guard() {
+        // Windows forbids assigning a label above the caller's own level, so
+        // a test process cannot create the blocked state it repairs; what is
+        // verifiable here is the FFI read/write pair and the refusal to touch
+        // a label at or below the process level. The real blocked-then-healed
+        // path was exercised against a trusted installer's directory.
+        let Some(process_rid) = process_integrity_rid() else {
+            return;
+        };
+        let dir = crate::core::testutil::scratch_dir("integrity-repair");
+        let boundary = match crate::core::paths::home_dir() {
+            Some(home) if dir.starts_with(&home) => home,
+            // the scratch temp dir must live inside the profile for the
+            // boundary check; elsewhere the repair rightly refuses
+            _ => return,
+        };
+        assert!(set_integrity_label(&dir, process_rid));
+        assert_eq!(object_integrity_rid(&dir), Some(process_rid));
+        let nested = dir.join("blocked");
+        // at the process level the label is not the blocker: the repair must
+        // leave it alone and report nothing done
+        assert!(!repair_write_integrity(&nested, &boundary));
+        assert_eq!(object_integrity_rid(&dir), Some(process_rid));
+        assert!(std::fs::create_dir_all(&nested).is_ok());
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
     }
 }
