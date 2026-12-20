@@ -196,7 +196,8 @@ def handle(msg, state):
     if kind == "initialize":
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
         migrate_legacy(state["user_dir"])
-        return {"events": ["agent_start", "turn_end"], "commands": ["usage"]}
+        return {"events": ["agent_start", "turn_end"], "commands": ["usage"],
+                "context_fields": []}
     if kind == "event":
         params = msg.get("params") or {}
         name = msg.get("name")
@@ -255,7 +256,8 @@ def main():
         elif kind == "initialize":
             print(json.dumps({"id": mid, "result": reply or {}}), flush=True)
         elif kind == "event":
-            print(json.dumps({"id": mid, "result": None}), flush=True)
+            if msg.get("reply_expected") is not False:
+                print(json.dumps({"id": mid, "result": None}), flush=True)
 
 
 if __name__ == "__main__":

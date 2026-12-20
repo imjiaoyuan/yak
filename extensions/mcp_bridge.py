@@ -132,12 +132,17 @@ so DNS, TLS, proxy and SSE waits are all bounded by that kill, not by a
 socket idle timeout.
 """
 
+import time
+
+PROCESS_STARTED = time.monotonic()
+
 import contextlib
 import base64
 import fnmatch
 import hashlib
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -147,7 +152,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -163,6 +167,18 @@ except ImportError:  # posix
 
 INIT_TIMEOUT = 10.0     # seconds: a server's initialize handshake
 CALL_TIMEOUT = 30.0     # seconds: one tools/call round
+# Shared cold-start cancellation budget, read from the plugin sidecar's
+# `startup_budget` (or YAK_MCP_STARTUP_BUDGET for an override). It bounds the
+# whole concurrent mount-time handshake phase so the bridge can answer the
+# host's initialize before the host's sidecar `initialize_timeout_secs`; it does
+# not replace each server's own `init_timeout` on individual requests.
+STARTUP_BUDGET_ENV = "YAK_MCP_STARTUP_BUDGET"
+STARTUP_BUDGET_FIELD = "startup_budget"
+HOST_INITIALIZE_FIELD = "initialize_timeout_secs"
+HOST_INITIALIZE_DEFAULT = 10.0
+STARTUP_CLEANUP_GRACE = 2.5
+STARTUP_STOP_TIMEOUT = 1.5
+HOST_REPLY_SAFETY = 2.0
 CONFIG_NAME = "config.json"
 CACHE_NAME = "cache.json"
 RESOURCE_BYTES = 48000   # one rendered resource read: text cut to this size
@@ -870,10 +886,7 @@ class Server:
         value = self.spec.get(key)
         if value is None:
             return default
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-            raise RuntimeError(
-                f"server '{self.name}': {key} must be a positive number of seconds")
-        return float(value)
+        return _positive_seconds(value, f"server '{self.name}': {key}")
 
     def _transport_request(self, method, params, timeout, cancel=None):
         """Keep the three-argument transport contract for callers (and the
@@ -920,6 +933,8 @@ class Server:
     def start(self, cancel=None):
         """Connect, initialize, tools/list. Returns the tool list (may be
         empty) or raises with a reason the caller dims."""
+        if self._cancelled(cancel):
+            raise RuntimeError("call cancelled")
         kind = str(self.spec.get("type") or "").lower()
         has_url = self.spec.get("url") is not None
         has_cmd = self.spec.get("command") is not None
@@ -936,6 +951,13 @@ class Server:
         else:
             raise RuntimeError("entry needs 'command' (stdio) or 'url' (http)")
         self.transport.open()
+        if self._cancelled(cancel):
+            transport, self.transport = self.transport, None
+            try:
+                transport.close(timeout=0.5)
+            except Exception:
+                pass
+            raise RuntimeError("call cancelled")
         params = {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
@@ -1588,6 +1610,194 @@ def render_resource(result):
 
 
 
+def _sidecar_path():
+    stem = os.path.splitext(os.path.abspath(__file__))[0]
+    return stem + ".yak.json"
+
+
+def load_sidecar_settings():
+    """The bridge's own optional sidecar: only startup-budget keys are read
+    here; the host reads its own manifest fields independently. A malformed
+    sidecar fails loudly instead of silently dropping an agreed budget."""
+    path = _sidecar_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"cannot read sidecar {path}: {e}") from None
+    if not isinstance(value, dict):
+        raise RuntimeError(f"sidecar {path} must contain a JSON object")
+    return value
+
+
+def _positive_seconds(value, source):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise RuntimeError(f"{source} must be a finite positive number of seconds")
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise RuntimeError(f"{source} must be a finite positive number of seconds") from None
+    if not math.isfinite(seconds):
+        raise RuntimeError(f"{source} must be a finite positive number of seconds")
+    return seconds
+
+
+def _validate_budget_fit(budget, host_timeout):
+    """The shared budget plus the worst-case cleanup/reply reserve must fit
+    inside the host's initialize deadline after the time already spent in
+    module import, config/cache loading and server setup. This cannot prove
+    every process startup is fast enough, but rejects an explicitly impossible
+    config."""
+    if budget is None:
+        return
+    if host_timeout is None:
+        host_timeout = HOST_INITIALIZE_DEFAULT
+    elapsed = time.monotonic() - PROCESS_STARTED
+    reserve = STARTUP_CLEANUP_GRACE + STARTUP_STOP_TIMEOUT + HOST_REPLY_SAFETY
+    if budget + reserve > host_timeout - elapsed:
+        raise RuntimeError(
+            f"startup budget {budget:g}s plus {reserve:g}s cleanup/safety "
+            f"reserve does not fit within {HOST_INITIALIZE_FIELD} budget "
+            f"{host_timeout:g}s after {elapsed:.2f}s of startup; lower "
+            f"{STARTUP_BUDGET_FIELD} (or {STARTUP_BUDGET_ENV}) or raise "
+            f"{HOST_INITIALIZE_FIELD}")
+
+
+def startup_budget_settings():
+    """Return (shared_startup_budget_or_None, host_initialize_timeout).
+    The budget is explicit: env YAK_MCP_STARTUP_BUDGET overrides the sidecar
+    `startup_budget`; absent both means no bridge-side cap. The host timeout
+    defaults to the host's 10s spawn+initialize budget when the sidecar field
+    is unset."""
+    sidecar = load_sidecar_settings()
+    host_timeout = HOST_INITIALIZE_DEFAULT
+    if HOST_INITIALIZE_FIELD in sidecar:
+        host_timeout = _positive_seconds(
+            sidecar[HOST_INITIALIZE_FIELD], f"sidecar {HOST_INITIALIZE_FIELD}")
+    env = os.environ.get(STARTUP_BUDGET_ENV)
+    if env is not None:
+        try:
+            budget = float(env)
+        except ValueError:
+            raise RuntimeError(
+                f"{STARTUP_BUDGET_ENV} must be a finite positive number of seconds") from None
+        budget = _positive_seconds(budget, STARTUP_BUDGET_ENV)
+    elif STARTUP_BUDGET_FIELD in sidecar:
+        budget = _positive_seconds(
+            sidecar[STARTUP_BUDGET_FIELD], f"sidecar {STARTUP_BUDGET_FIELD}")
+    else:
+        budget = None
+    return budget, host_timeout
+
+
+def stop_server_set(servers, timeout=STARTUP_STOP_TIMEOUT):
+    """Close several servers in parallel with one bounded overall wait."""
+    threads = []
+    for srv in servers:
+        thread = threading.Thread(
+            target=srv.stop, args=(max(0.05, min(1.0, timeout)),), daemon=True)
+        thread.start()
+        threads.append(thread)
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def start_cold_servers(entries, budget):
+    """Start cache-miss servers concurrently, each with its own Server
+    init_timeout. When `budget` is set, it is one shared cancellation token
+    for the whole mount-time phase; exceeding it aborts startup loudly
+    instead of letting the host kill the bridge mid-handshake. Returns
+    (results, budget_exceeded, unfinished_names). Results map name to
+    (listing, has_resources, error); workers never write the cache."""
+    if not entries:
+        return {}, False, []
+    cancel = CancelToken()
+    condition = threading.Condition()
+    results = {}
+    state = {"pending": len(entries)}
+
+    def worker(name, srv):
+        listing, resources, error = None, False, None
+        try:
+            listing = srv.start(cancel)
+            resources = bool(getattr(srv, "has_resources", False))
+        except Exception as e:       # start failures are reported per server
+            error = str(e) or type(e).__name__
+            try:
+                srv.stop(timeout=1.0)
+            except Exception:
+                pass
+        with condition:
+            results[name] = (listing, resources, error)
+            state["pending"] -= 1
+            condition.notify_all()
+
+    threads = []
+    for name, srv in entries:
+        thread = threading.Thread(target=worker, args=(name, srv), daemon=True)
+        thread.start()
+        threads.append(thread)
+    deadline = time.monotonic() + budget if budget is not None else None
+    with condition:
+        while state["pending"]:
+            if deadline is None:
+                condition.wait()
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            condition.wait(remaining)
+    exceeded = deadline is not None and state["pending"] > 0
+    unfinished = []
+    if exceeded:
+        with condition:
+            unfinished = [name for name, _srv in entries if name not in results]
+        cancel.cancel("startup budget exceeded")
+        cleanup_deadline = time.monotonic() + STARTUP_CLEANUP_GRACE
+        with condition:
+            while state["pending"]:
+                remaining = cleanup_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                condition.wait(remaining)
+        # Stop successful workers, and best-effort stop any still-running
+        # worker's server; every worker thread is daemon so a stuck transport
+        # can never hold the bridge open past this bounded cleanup window.
+        with condition:
+            started = [srv for name, srv in entries
+                       if name in results and results[name][2] is None]
+            stuck = [srv for name, srv in entries if name not in results]
+        stop_server_set(started + stuck, timeout=STARTUP_STOP_TIMEOUT)
+        return results, True, unfinished
+    join_deadline = time.monotonic() + 1.0
+    for thread in threads:
+        thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
+    return results, False, []
+
+
+def reply_initialize_error(message):
+    """Read the pending host initialize frame and answer with an explicit
+    error so the host reports the startup failure instead of timing out."""
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("type") == "shutdown":
+            return
+        if msg.get("type") == "initialize":
+            sys.stdout.write(json.dumps({"id": msg.get("id"), "error": message}) + "\n")
+            sys.stdout.flush()
+            return
+        if msg.get("id") is not None:
+            sys.stdout.write(json.dumps(
+                {"id": msg.get("id"), "error": message}) + "\n")
+            sys.stdout.flush()
+
+
 def command_exists(cmd):
     """Mount-time precheck for a stdio server. The cached listing used to
     ride over a vanished binary: a rotted entry burned its tokens every
@@ -1603,8 +1813,17 @@ def main():
     global USER_DIR
     cfg = load_config()
     cache = load_cache()
+    try:
+        startup_budget, host_timeout = startup_budget_settings()
+    except RuntimeError as e:
+        message = f"invalid MCP bridge startup budget configuration: {e}"
+        log(message)
+        reply_initialize_error(message)
+        return
     servers = {}
     tools = []
+    entries = []
+    cold = []
     dirty = set()
     cfg_admits = {}
     for name, spec in cfg.items():
@@ -1641,32 +1860,47 @@ def main():
                 # a warm cache skips the handshake, so the capability rides
                 # the entry: the mounted tool set is then the same cold or warm
                 srv.has_resources = True
+        info = {"name": name, "spec": spec, "srv": srv, "admit": admit,
+                "key": key, "listing": listing}
         if listing is None:
             if spec.get("defer") is True:
-                # a cold deferred server starts on its first search or call:
-                # mounting costs no handshake and no child, and fills the
-                # cache then. Its resource capability is not known yet, so
-                # the two resource tools mount prospectively and decide at
-                # call time.
-                servers[name] = srv
-                tools.extend(resource_tools(name))
-                tools.extend(deferred_tools(name))
-                continue
-            try:
-                listing = srv.start()
-            except RuntimeError as e:
-                log(f"server '{name}' skipped: {e}")
-                srv.stop()
-                continue
-            cache[name] = {"key": key, "tools": listing,
-                           "resources": srv.has_resources}
-            dirty.add(name)
-        servers[name] = srv
-        if getattr(srv, "has_resources", False):
+                info["kind"] = "cold_deferred"
+            else:
+                info["kind"] = "cold"
+                cold.append((name, srv))
+        else:
+            info["kind"] = "warm"
+        entries.append(info)
+    for stale in [name for name in cache if name not in cfg]:
+        cache.pop(stale, None)
+        dirty.add(stale)
+
+    try:
+        _validate_budget_fit(startup_budget, host_timeout)
+    except RuntimeError as e:
+        message = f"invalid MCP bridge startup budget configuration: {e}"
+        log(message)
+        reply_initialize_error(message)
+        return
+    results, exceeded, unfinished = start_cold_servers(cold, startup_budget)
+    if exceeded:
+        names = ", ".join(unfinished) if unfinished else "configured servers"
+        message = (
+            f"MCP bridge cold-start budget {startup_budget:g}s exceeded while "
+            f"starting {names}; no tools were mounted — raise "
+            f"{STARTUP_BUDGET_FIELD} (or {STARTUP_BUDGET_ENV}) and the sidecar "
+            f"{HOST_INITIALIZE_FIELD} to fit the configured servers")
+        message += f" (host initialize budget {host_timeout:g}s)"
+        log(message)
+        reply_initialize_error(message)
+        return
+
+    def append_tools(name, spec, srv, listing, admit, prospective_resources):
+        if prospective_resources or getattr(srv, "has_resources", False):
             tools.extend(resource_tools(name))
         if spec.get("defer") is True:
             tools.extend(deferred_tools(name))
-            continue
+            return
         for t in listing or []:
             tname = t.get("name")
             if not isinstance(tname, str) or not tname:
@@ -1687,10 +1921,35 @@ def main():
                 "server": name,
                 "tool": tname,
             })
+
+    for info in entries:
+        name, spec, srv = info["name"], info["spec"], info["srv"]
+        kind = info["kind"]
+        if kind == "cold_deferred":
+            # a cold deferred server starts on its first search or call:
+            # mounting costs no handshake and no child, and fills the cache
+            # then. Its resource capability is not known yet, so the two
+            # resource tools mount prospectively and decide at call time.
+            servers[name] = srv
+            tools.extend(resource_tools(name))
+            tools.extend(deferred_tools(name))
+            continue
+        if kind == "cold":
+            listing, resources, error = results.get(
+                name, (None, False, "cold start did not produce a result"))
+            if error is not None:
+                log(f"server '{name}' skipped: {error}")
+                continue
+            srv.has_resources = resources
+            info["listing"] = listing
+            cache[name] = {"key": info["key"], "tools": listing,
+                           "resources": resources}
+            dirty.add(name)
+            servers[name] = srv
+            append_tools(name, spec, srv, listing, info["admit"], False)
+            continue
         servers[name] = srv
-    for stale in [name for name in cache if name not in cfg]:
-        cache.pop(stale, None)
-        dirty.add(stale)
+        append_tools(name, spec, srv, info["listing"], info["admit"], False)
     if dirty:
         save_cache(cache, changed=dirty)
 

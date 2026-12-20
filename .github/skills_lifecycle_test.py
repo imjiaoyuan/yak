@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -89,6 +90,36 @@ class TempProject(unittest.TestCase):
         with self.assertRaises(MANAGE) as caught:
             call(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
+
+
+class SkillDiscoveryTests(TempProject):
+    def test_discovery_stops_after_frontmatter_without_reading_the_body(self):
+        header = "---\nname: alpha\ndescription: |\n  Read alpha.\n  Keep details in the body.\n---\n"
+
+        class HeaderOnly(io.StringIO):
+            def read(self, *args):
+                raise AssertionError("discovery must not read the whole skill")
+
+            def __next__(self):
+                if self.tell() >= len(header):
+                    raise AssertionError("discovery read beyond the frontmatter")
+                return super().__next__()
+
+        with patch.object(Path, "open", return_value=HeaderOnly(header + "Large body.\n" * 1000)):
+            parsed = SKILLS["parse_skill_md"](self.root / "SKILL.md", "fallback")
+        self.assertEqual(parsed["name"], "alpha")
+        self.assertEqual(parsed["description"], "Read alpha.\nKeep details in the body.")
+
+    def test_discovery_metadata_matches_the_existing_frontmatter_parser(self):
+        for text in (
+            skill_md("alpha"),
+            "---\n\nname: alpha\ndescription: >\n  Fold this\n  description.\n---\nBody\n",
+            "---\nname: alpha\ndescription: Short.\n--- body on delimiter line\n",
+        ):
+            path = self.root / "SKILL.md"
+            path.write_text(text, encoding="utf-8")
+            parsed = SKILLS["parse_skill_md"](path, "fallback")
+            self.assertEqual(parsed["description"], SKILLS["parse_frontmatter"](text)["description"])
 
 
 class ReferenceFileTests(TempProject):

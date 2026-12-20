@@ -126,7 +126,7 @@ class SessionContextTests(unittest.TestCase):
             if args[0] == "status":
                 return " M a.py"
             if args[0] == "log":
-                return "Add rule" if "%s" in args[-1] else "1 hour ago"
+                return "Add rule" + chr(0) + "1 hour ago"
             return None
         return git
 
@@ -140,6 +140,33 @@ class SessionContextTests(unittest.TestCase):
         self.assertIn('last commit "Add rule" (1 hour ago)', text)
         self.assertIn("commit.md: Keep commits small.", text)
         self.assertIn("style.md: Use two spaces.", text)
+
+    def test_commit_subject_and_age_share_one_git_process(self):
+        calls = []
+        fake = self.fake_git()
+
+        def git(args, cwd):
+            calls.append(args)
+            return fake(args, cwd)
+
+        self.globals["git"] = git
+        text = self.module["git_line"](self.make_project({}))
+        self.assertIn('last commit "Add rule" (1 hour ago)', text)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[-1], ["log", "-1", "--format=%s%x00%cr"])
+
+    def test_commit_record_handles_empty_and_carriage_return_subjects(self):
+        project = self.make_project({})
+        fake = self.fake_git()
+        for subject in ("", "foo\rbar"):
+            def git(args, cwd):
+                return subject + chr(0) + "1 hour ago" if args[0] == "log" else fake(args, cwd)
+            self.globals["git"] = git
+            text = self.module["git_line"](project)
+            if subject:
+                self.assertIn('last commit "foo" (1 hour ago)', text)
+            else:
+                self.assertNotIn("last commit", text)
 
     def test_rules_are_capped_in_count_and_length(self):
         rules = {"r%d.md" % i: ("x" * 2000) for i in range(6)}

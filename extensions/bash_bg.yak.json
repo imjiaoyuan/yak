@@ -1,0 +1,84 @@
+{
+  "lazy": {
+    "description": "Start background shell jobs and inspect, read or kill their process trees.",
+    "tools": [
+      {
+        "name": "bash_bg",
+        "description": "Start a shell command in the background and return its job id immediately. Output (stdout+stderr) goes to a log read with bash_bg_read; the job is terminated when the session ends unless detach is true.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "shell command to run"
+            },
+            "cwd": {
+              "type": "string",
+              "description": "working directory (defaults to the session cwd)"
+            },
+            "detach": {
+              "type": "boolean",
+              "description": "keep the job running after this session ends (default false)"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        },
+        "tier": "exec"
+      },
+      {
+        "name": "bash_bg_list",
+        "description": "List background jobs — this session's plus records left by earlier sessions: id, state (running, exited with its exit code, or dead), pid, cwd, command, detached mark.",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "required": []
+        },
+        "tier": "read"
+      },
+      {
+        "name": "bash_bg_read",
+        "description": "Read a background job's captured output with a line window (like the built-in read tool).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "job id from bash_bg or bash_bg_list"
+            },
+            "offset": {
+              "type": "integer",
+              "description": "1-based first line (default 1)"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "max lines (default 200)"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        },
+        "tier": "read"
+      },
+      {
+        "name": "bash_bg_kill",
+        "description": "Terminate a running background job and its whole process tree.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "job id from bash_bg or bash_bg_list"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        },
+        "tier": "exec"
+      }
+    ]
+  }
+}

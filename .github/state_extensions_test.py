@@ -68,8 +68,9 @@ class UsageTrackerTests(unittest.TestCase):
     def test_a_turn_end_appends_to_the_plugin_ledger(self):
         module = self.module
         state = {}
-        module["handle"]({"type": "initialize", "id": 1,
-                          "params": {"user_dir": self.user}}, state)
+        init = module["handle"]({"type": "initialize", "id": 1,
+                                 "params": {"user_dir": self.user}}, state)
+        self.assertEqual(init["context_fields"], [])
         module["handle"]({"type": "event", "name": "agent_start",
                           "params": {"model": "mock-model-1", "cwd": "/w"}}, state)
         module["handle"]({"type": "event", "name": "turn_end",

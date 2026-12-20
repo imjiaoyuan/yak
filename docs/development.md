@@ -35,6 +35,26 @@ cargo test --release benchmark_short_process_completion_latency -- --ignored --n
 
 Run it without other builds or tests competing for the machine, and compare the same shell, build profile and host. It does not call a model or load extensions. These numbers measure local tool overhead, not end-to-end model latency; do not enforce timing thresholds in CI.
 
+### Startup, request-size and streaming benchmarks
+
+Measure fresh-process startup and request sizes against an in-process local SSE server:
+
+```bash
+cargo build --release
+python .github/efficiency_bench.py target/release/yak
+python .github/efficiency_bench.py target/release/yak --samples 15 --plugins memory kernel bash_bg
+```
+
+The harness isolates both user state and cwd. It compares the core alone, selected bundled plugins as shipped, and the same plugins with lazy declarations removed. Every sample starts a new process; filesystem caches are not flushed. It reports median/p95 time to the first mock request, median total process time, and UTF-8 request, system-content and tool-schema byte counts (which must stay identical across samples). Byte counts are not provider token counts or billing estimates; the mock does not measure prompt-cache savings. Use only trusted plugins whose initialization is appropriate for a benchmark. Compare the same build profile and plugin set without competing builds or tests; the eager comparison is a benchmark fixture, not an installation change.
+
+The ignored SSE benchmark separates framing from the read-worker/channel path:
+
+```bash
+cargo test --release benchmark_sse_short_frames -- --ignored --nocapture --test-threads=1
+```
+
+It uses in-memory events, not network or model generation time. Keep the per-line consumer acknowledgement: it prevents another blocking body read after a terminal or rejected frame. Faster buffered reads must not weaken cancellation, byte-level idle detection or completion handling.
+
 ### Compaction cut-search benchmark
 
 Compare the retained-suffix search with the previous full suffix-table algorithm on synthetic 1000-message ASCII and mixed Chinese/ASCII histories, keeping 20k tokens. The benchmark alternates old/new execution order across 30 samples per algorithm and checks identical cuts:
@@ -44,6 +64,17 @@ cargo test --release benchmark_compaction_cut_search -- --ignored --nocapture --
 ```
 
 This measures the cut search only, not a summarizer request. A window that requires the entire history still needs a full scan; gains come from not pricing the dropped prefix when the recent window fits.
+
+### Context and request-assembly benchmarks
+
+```bash
+cargo test --release benchmark_json_token_estimate -- --ignored --nocapture --test-threads=1
+cargo test --release benchmark_context_measure -- --ignored --nocapture --test-threads=1
+cargo test --release benchmark_background_prefix_recheck -- --ignored --nocapture --test-threads=1
+cargo test --release benchmark_request_body_build_and_serialization -- --ignored --nocapture --test-threads=1
+```
+
+These isolate local estimation, prefix validation and request assembly; they do not measure provider latency. JSON token estimation must remain equivalent to estimating the compact serialized JSON, including escapes and wide characters. A cached background-prefix match is valid only until a history rewrite invalidates it. Request assembly and final JSON serialization are reported separately so avoiding repeated capability lookups is not confused with eliminating wire serialization.
 
 ### Edit-planning benchmark
 
