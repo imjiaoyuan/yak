@@ -344,11 +344,26 @@ pub struct StyleStream {
     /// fence content bytes already printed (a leading backtick run is
     /// held while it may still be a closing fence)
     fence_flushed: usize,
+    /// incremental backtick-prefix state of the current fence content line
+    fence_hold: FenceHold,
     /// the two-space fence indent written for this content line
     fence_indented: bool,
     /// an unclosed inline marker is holding its span (plain chars can
     /// then skip the scan pass entirely)
     marker_open: bool,
+}
+
+/// Incremental state of a fence content line's opening prefix: the line is
+/// held while it may still be a closing fence (leading whitespace and then
+/// only backticks), and streams as content as soon as anything else arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceHold {
+    /// only leading whitespace so far
+    Indent,
+    /// leading whitespace followed by a run of backticks
+    Backticks,
+    /// a non-backtick content char arrived: this is a content line
+    Content,
 }
 
 enum St {
@@ -388,6 +403,7 @@ impl StyleStream {
             st: St::Classify,
             in_fence: false,
             fence_flushed: 0,
+            fence_hold: FenceHold::Indent,
             fence_indented: false,
             marker_open: false,
         }
@@ -420,7 +436,7 @@ impl StyleStream {
             } else {
                 self.line.push(ch);
                 if self.in_fence {
-                    self.fence_feed(rendered);
+                    self.fence_feed(ch, rendered);
                 } else {
                     self.advance(rendered);
                 }
@@ -448,10 +464,7 @@ impl StyleStream {
         match self.st {
             St::Table(at) => {
                 if at < self.line.len() {
-                    let rest = self.line[at..].to_string();
-                    for ch in rest.chars() {
-                        self.putc(ch, out);
-                    }
+                    self.emit_line_from(at, out);
                     self.st = St::Table(self.line.len());
                 }
             }
@@ -494,12 +507,7 @@ impl StyleStream {
         }
         match self.st {
             St::Inline(at) => self.scan_inline(at, out, true),
-            St::Table(at) => {
-                let rest = self.line[at..].to_string();
-                for ch in rest.chars() {
-                    self.putc(ch, out);
-                }
-            }
+            St::Table(at) => self.emit_line_from(at, out),
             _ => {}
         }
     }
@@ -563,12 +571,7 @@ impl StyleStream {
                 self.finish_classification(out);
             }
             St::Classify => self.finish_classification(out),
-            St::Table(at) => {
-                let rest = self.line[at..].to_string();
-                for ch in rest.chars() {
-                    self.putc(ch, out);
-                }
-            }
+            St::Table(at) => self.emit_line_from(at, out),
             St::Inline(at) => self.scan_inline(at, out, true),
         }
         self.end_row(out);
@@ -620,6 +623,7 @@ impl StyleStream {
         self.ctx.clear();
         self.st = St::Classify;
         self.fence_flushed = 0;
+        self.fence_hold = FenceHold::Indent;
         self.fence_indented = false;
         self.marker_open = false;
     }
@@ -631,20 +635,26 @@ impl StyleStream {
     /// backticks is held whole — it may still turn out to be the closing
     /// fence, which must not print as content (the indent is held with it,
     /// so a fence nested in a list item leaves no stray spaces behind).
-    fn fence_feed(&mut self, out: &mut String) {
-        if self.line.trim_start().chars().all(|c| c == '`') {
-            return; // still only indent + backticks: hold
+    fn fence_feed(&mut self, ch: char, out: &mut String) {
+        if self.fence_hold != FenceHold::Content {
+            self.fence_hold = match (self.fence_hold, ch) {
+                (FenceHold::Indent, c) if c.is_whitespace() => FenceHold::Indent,
+                (FenceHold::Indent, '`') => FenceHold::Backticks,
+                (FenceHold::Backticks, '`') => FenceHold::Backticks,
+                _ => FenceHold::Content,
+            };
+            if self.fence_hold != FenceHold::Content {
+                return; // still only indent + backticks: hold
+            }
         }
         if !self.fence_indented {
             self.fence_indented = true;
             self.putc(' ', out);
             self.putc(' ', out);
         }
-        while self.fence_flushed < self.line.len() {
-            let rest = self.line[self.fence_flushed..].to_string();
-            let ch = rest.chars().next().unwrap();
-            self.putc(ch, out);
-            self.fence_flushed += ch.len_utf8();
+        if self.fence_flushed < self.line.len() {
+            self.emit_line_from(self.fence_flushed, out);
+            self.fence_flushed = self.line.len();
         }
     }
 
@@ -678,11 +688,9 @@ impl StyleStream {
                 self.putc(' ', out);
                 self.putc(' ', out);
             }
-            while self.fence_flushed < self.line.len() {
-                let rest = self.line[self.fence_flushed..].to_string();
-                let ch = rest.chars().next().unwrap();
-                self.putc(ch, out);
-                self.fence_flushed += ch.len_utf8();
+            if self.fence_flushed < self.line.len() {
+                self.emit_line_from(self.fence_flushed, out);
+                self.fence_flushed = self.line.len();
             }
         }
         self.end_row(out);
@@ -1008,6 +1016,16 @@ impl StyleStream {
     }
 
     // row emitter
+
+    /// Emit the buffered part of the current line from byte `from` through
+    /// the row emitter without cloning the remaining suffix per character.
+    fn emit_line_from(&mut self, from: usize, out: &mut String) {
+        let line = std::mem::take(&mut self.line);
+        for ch in line[from..].chars() {
+            self.putc(ch, out);
+        }
+        self.line = line;
+    }
 
     /// Write one character: lazy row start (margin + open codes), tab
     /// stops from the absolute column, hard wrap with the continuation

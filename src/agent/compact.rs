@@ -171,8 +171,97 @@ pub(crate) fn text_tokens(text: &str) -> u64 {
     ascii.div_ceil(4) + wide
 }
 
+/// Token cost of a compact JSON value without allocating its serialized
+/// string: the same ASCII/CJK estimate `text_tokens` gives the serialized
+/// form, counted directly from the value (numbers format through a counting
+/// `fmt::Write` sink).
+pub(crate) fn json_tokens(value: &serde_json::Value) -> u64 {
+    let mut counter = JsonTokenCounter::default();
+    counter.value(value);
+    counter.ascii.div_ceil(4) + counter.wide
+}
+
+#[derive(Default)]
+struct JsonTokenCounter {
+    ascii: u64,
+    wide: u64,
+}
+
+struct AsciiCounter(u64);
+
+impl std::fmt::Write for AsciiCounter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 += text.len() as u64;
+        Ok(())
+    }
+}
+
+impl JsonTokenCounter {
+    fn ascii(&mut self, count: u64) {
+        self.ascii += count;
+    }
+
+    fn ch(&mut self, ch: char) {
+        if crate::core::render_md::char_width(ch) >= 2 {
+            self.wide += 1;
+        } else {
+            self.ascii += 1;
+        }
+    }
+
+    fn string(&mut self, text: &str) {
+        self.ascii(2);
+        if text.is_ascii() && !text.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+            self.ascii(text.len() as u64);
+            return;
+        }
+        for ch in text.chars() {
+            match ch {
+                '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => self.ascii(2),
+                c if (c as u32) < 0x20 => self.ascii(6),
+                c => self.ch(c),
+            }
+        }
+    }
+
+    fn value(&mut self, value: &serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::Null => self.ascii(4),
+            Value::Bool(true) => self.ascii(4),
+            Value::Bool(false) => self.ascii(5),
+            Value::Number(number) => {
+                let mut sink = AsciiCounter(0);
+                let _ = std::fmt::Write::write_fmt(&mut sink, format_args!("{number}"));
+                self.ascii(sink.0);
+            }
+            Value::String(text) => self.string(text),
+            Value::Array(items) => {
+                self.ascii(2);
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.ascii(1);
+                    }
+                    self.value(item);
+                }
+            }
+            Value::Object(map) => {
+                self.ascii(2);
+                for (i, (key, item)) in map.iter().enumerate() {
+                    if i > 0 {
+                        self.ascii(1);
+                    }
+                    self.string(key);
+                    self.ascii(1);
+                    self.value(item);
+                }
+            }
+        }
+    }
+}
+
 /// Rough token cost of one message (text estimate plus a per-message overhead).
-fn msg_tokens(msg: &Msg) -> u64 {
+pub(crate) fn msg_tokens(msg: &Msg) -> u64 {
     let text: &str = match msg {
         Msg::User { text, .. } | Msg::Summary { text } => text,
         Msg::Assistant {
@@ -183,9 +272,7 @@ fn msg_tokens(msg: &Msg) -> u64 {
         } => {
             let calls: u64 = tool_calls
                 .iter()
-                .map(|c| {
-                    text_tokens(&c.name) + text_tokens(&c.arguments.to_string()) + 8 // tool-call overhead
-                })
+                .map(|c| text_tokens(&c.name) + json_tokens(&c.arguments) + 8) // tool-call overhead
                 .sum();
             // a replayed thinking trace rides the wire (and the context
             // window) like any other content; pricing it keeps the
@@ -276,6 +363,10 @@ fn strip_attachments(mut message: Msg) -> Msg {
 pub struct BackgroundSummary {
     cut: usize,
     fingerprint: [u8; 32],
+    /// The prefix matched at start or on the last recheck; the loop clears
+    /// this whenever a rewrite pass may have touched history, so waiting
+    /// rounds do not reserialize and rehash an unchanged prefix.
+    verified: bool,
     receiver: std::sync::mpsc::Receiver<Result<(String, Option<Usage>), String>>,
 }
 
@@ -303,13 +394,34 @@ impl BackgroundSummary {
         Some(BackgroundSummary {
             cut,
             fingerprint,
+            verified: true,
             receiver,
         })
+    }
+
+    /// Report that a rewrite pass may have changed the history prefix.
+    pub fn note_history_changed(&mut self) {
+        self.verified = false;
     }
 
     /// Whether the current history still begins with the summarized prefix.
     pub fn matches(&self, history: &[Msg]) -> bool {
         self.cut <= history.len() && prefix_fingerprint(&history[..self.cut]) == self.fingerprint
+    }
+
+    /// Check the prefix, reusing the last successful check while no caller
+    /// has reported a rewrite. A shorter history invalidates the cache so a
+    /// later growth must rehash instead of reusing the old verification.
+    pub fn matches_cached(&mut self, history: &[Msg]) -> bool {
+        if history.len() < self.cut {
+            self.verified = false;
+            return false;
+        }
+        if self.verified {
+            return true;
+        }
+        self.verified = self.matches(history);
+        self.verified
     }
 
     /// Non-blocking result poll; `None` means the worker is still running.
@@ -568,7 +680,7 @@ pub const KEEP_ATTACHMENT_MESSAGES: usize = 2;
 /// saved input tokens apply to every subsequent request; the one-time
 /// prefix shift costs a single cache miss. Idempotent: trimmed messages
 /// carry no attachments, so a second pass changes nothing.
-pub fn trim_old_attachments(history: &mut [Msg]) {
+pub fn trim_old_attachments(history: &mut [Msg]) -> bool {
     let with_attachments: Vec<usize> = history
         .iter()
         .enumerate()
@@ -586,6 +698,7 @@ pub fn trim_old_attachments(history: &mut [Msg]) {
         .iter()
         .copied()
         .collect();
+    let mut changed = false;
     for (i, msg) in history.iter_mut().enumerate() {
         if keep.contains(&i) {
             continue;
@@ -619,7 +732,9 @@ pub fn trim_old_attachments(history: &mut [Msg]) {
             "\n\n[earlier attachments dropped from context: {}]",
             names.join(", ")
         ));
+        changed = true;
     }
+    changed
 }
 
 /// Pruning sizes (the compaction-tool-result-pruner defaults, in chars
@@ -1014,6 +1129,7 @@ mod tests {
         let mut bg = BackgroundSummary {
             cut: 1,
             fingerprint: prefix_fingerprint(&history[..1]),
+            verified: true,
             receiver,
         };
         assert_eq!(bg.cut(), 1);
@@ -1028,6 +1144,102 @@ mod tests {
         extended.push(Msg::assistant("more"));
         assert!(bg.matches(&extended));
         drop(history);
+    }
+
+    #[test]
+    fn cached_background_check_rechecks_after_a_reported_change_and_keeps_usage() {
+        let usage = Usage {
+            input: 12,
+            output: 3,
+            cached: 0,
+            cached_write: 0,
+        };
+        let history = vec![Msg::user("hello"), Msg::assistant("world")];
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let mut bg = BackgroundSummary {
+            cut: 1,
+            fingerprint: prefix_fingerprint(&history[..1]),
+            verified: true,
+            receiver,
+        };
+        assert!(bg.matches_cached(&history));
+        tx.send(Ok(("summary".into(), Some(usage)))).unwrap();
+        let mut changed = history.clone();
+        if let Msg::User { text, .. } = &mut changed[0] {
+            *text = "changed".into();
+        }
+        bg.note_history_changed();
+        assert!(
+            !bg.matches_cached(&changed),
+            "a reported rewrite must invalidate the cached match"
+        );
+        assert_eq!(
+            bg.try_take(),
+            Some(Ok(("summary".into(), Some(usage)))),
+            "a stale summary's usage stays available to the caller"
+        );
+        let mut extended = history.clone();
+        extended.push(Msg::assistant("more"));
+        let mut bg = BackgroundSummary {
+            cut: 1,
+            fingerprint: prefix_fingerprint(&history[..1]),
+            verified: true,
+            receiver: std::sync::mpsc::channel().1,
+        };
+        bg.note_history_changed();
+        assert!(bg.matches_cached(&extended));
+        assert!(bg.matches_cached(&extended));
+    }
+
+    #[test]
+    fn cached_background_check_resets_when_history_shrinks() {
+        let history = vec![Msg::user("hello"), Msg::assistant("world")];
+        let (_tx, receiver) = std::sync::mpsc::channel();
+        let mut bg = BackgroundSummary {
+            cut: 2,
+            fingerprint: prefix_fingerprint(&history),
+            verified: true,
+            receiver,
+        };
+        assert!(!bg.matches_cached(&history[..1]));
+        let mut regrown = history.clone();
+        if let Msg::Assistant { text, .. } = &mut regrown[1] {
+            *text = "changed".into();
+        }
+        assert!(
+            !bg.matches_cached(&regrown),
+            "a later growth must rehash after the shortened history"
+        );
+    }
+
+    #[test]
+    fn json_tokens_matches_serializing_the_value() {
+        let controls: String = (0u8..=0x1f).map(char::from).collect();
+        let values = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-12.5),
+            json!("plain"),
+            json!("quote \" slash \\ newline \n tab \t nul \u{0000}"),
+            json!(controls),
+            json!("\u{7f}"),
+            json!("中文 é narrow"),
+            json!("👩‍👩‍👧‍👦 e\u{301} 中文"),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            serde_json::from_str::<serde_json::Value>("1e300").unwrap(),
+            serde_json::from_str::<serde_json::Value>("-1.5e-300").unwrap(),
+            json!({"a": [1, 2, {"b": "x"}], "empty": []}),
+        ];
+        for value in values {
+            assert_eq!(
+                json_tokens(&value),
+                text_tokens(&value.to_string()),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -1128,7 +1340,7 @@ mod tests {
             Msg::user_with("third", vec![att()]),
             Msg::user_with("fourth", vec![att()]),
         ];
-        trim_old_attachments(&mut history);
+        assert!(trim_old_attachments(&mut history));
         let count = |h: &[Msg]| {
             h.iter()
                 .filter(|m| match m {
@@ -1156,7 +1368,7 @@ mod tests {
         }
         // idempotent: a second pass changes nothing (the note is not doubled)
         let before = format!("{:?}", history);
-        trim_old_attachments(&mut history);
+        assert!(!trim_old_attachments(&mut history));
         assert_eq!(before, format!("{:?}", history));
     }
 
@@ -1295,5 +1507,76 @@ mod tests {
         );
         assert_eq!(summary, "summary\n\n[active task list]\n[>] edit the file");
         assert_eq!(append_preserved("summary".to_string(), &[]), "summary");
+    }
+
+    #[test]
+    #[ignore = "manual background-prefix fingerprint benchmark"]
+    fn benchmark_background_prefix_recheck() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let prefix: Vec<_> = (0..800)
+            .map(|i| user(&format!("turn {i} {}", "x".repeat(1_000))))
+            .collect();
+        let mut full = Vec::new();
+        let mut cached = Vec::new();
+        for sample in 0..30 {
+            let (_tx, receiver) = std::sync::mpsc::channel();
+            let mut bg = BackgroundSummary {
+                cut: prefix.len(),
+                fingerprint: prefix_fingerprint(&prefix),
+                verified: true,
+                receiver,
+            };
+            let started = Instant::now();
+            if sample % 2 == 0 {
+                black_box(prefix_fingerprint(black_box(&prefix)));
+                full.push(started.elapsed());
+            } else {
+                black_box(bg.matches_cached(black_box(&prefix)));
+                cached.push(started.elapsed());
+            }
+        }
+        full.sort_unstable();
+        cached.sort_unstable();
+        println!(
+            "prefix fingerprint, 800 msgs (~800KB): full p50={:?}; cached p50={:?}",
+            full[7], cached[7]
+        );
+    }
+
+    #[test]
+    #[ignore = "manual JSON token-estimate benchmark"]
+    fn benchmark_json_token_estimate() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let value = json!({
+            "type": "object",
+            "properties": (0..40).map(|i| (format!("key_{i}"), json!({
+                "type": "string",
+                "description": "A moderately sized schema description with some 中文 text",
+                "enum": ["one", "two", "three"]
+            }))).collect::<serde_json::Map<_, _>>(),
+            "required": ["key_0", "key_1"]
+        });
+        let mut serialized = Vec::new();
+        let mut direct = Vec::new();
+        for sample in 0..30 {
+            if sample % 2 == 0 {
+                let started = Instant::now();
+                black_box(text_tokens(&black_box(&value).to_string()));
+                serialized.push(started.elapsed());
+            } else {
+                let started = Instant::now();
+                black_box(json_tokens(black_box(&value)));
+                direct.push(started.elapsed());
+            }
+        }
+        serialized.sort_unstable();
+        direct.sort_unstable();
+        assert_eq!(json_tokens(&value), text_tokens(&value.to_string()));
+        println!(
+            "json tokens: serialize+scan p50={:?}; direct p50={:?}",
+            serialized[7], direct[7]
+        );
     }
 }

@@ -322,6 +322,38 @@ fn live_fence_close_needs_the_full_line() {
 }
 
 #[test]
+fn live_fence_prefix_state_handles_indent_backticks_and_unicode() {
+    // leading whitespace then content streams once the non-backtick arrives
+    assert_eq!(
+        live("```\n  ``x\n```\n尾\n"),
+        format!("{G}```{R}\n{CB}    ``x{R}\n{G}```{R}\n尾\n")
+    );
+    // backticks followed by a space are content, not a closing fence
+    assert_eq!(
+        live("```\n` x\n```\n"),
+        format!("{G}```{R}\n{CB}  ` x{R}\n{G}```{R}\n")
+    );
+    // full-width space indentation counts like replay's trim, both for a
+    // closing fence and for content
+    assert_eq!(
+        live("```\n\u{3000}```\n尾\n"),
+        format!("{G}```{R}\n{G}```{R}\n尾\n")
+    );
+    assert_eq!(
+        live("```\n\u{3000}中\n```\n"),
+        format!("{G}```{R}\n{CB}  \u{3000}中{R}\n{G}```{R}\n")
+    );
+    // a closing run longer than the opener still closes
+    assert_eq!(
+        live("```\n````\n尾\n"),
+        format!("{G}```{R}\n{G}```{R}\n尾\n")
+    );
+    // a long Unicode line with embedded backticks matches replay exactly
+    let doc = format!("```\n  {}\n```\n", "中`a ".repeat(120));
+    assert_eq!(live(&doc), render(&doc));
+}
+
+#[test]
 fn live_fence_inside_a_list_item_closes() {
     // the fence is indented inside a list item: the closing run must
     // still be recognized, and the indent held back with it, or the
@@ -383,6 +415,12 @@ fn live_table_rows_pass_through_verbatim() {
 fn live_tables_without_separator_fall_back_verbatim() {
     let t = "| a | b |\n| 1 | 2 |\n";
     assert_eq!(live(t), t);
+}
+
+#[test]
+fn live_table_rows_stream_unicode_and_markup_verbatim() {
+    let row = "| 中 | `a` | **b** |\n";
+    assert_eq!(live(row), row);
 }
 
 #[test]
@@ -1023,4 +1061,47 @@ fn osc8_open_sanitizes_and_gates() {
     // only http(s) targets ride
     assert_eq!(crate::theme::osc8_open("file:///etc/passwd"), "");
     assert_eq!(crate::theme::osc8_open("javascript:alert(1)"), "");
+}
+
+/// Long-line streaming benchmark (ignored in CI). Measures the per-char
+/// streaming path on a long fenced line, a long all-backtick fence prefix
+/// and a long table row:
+/// `cargo test --release benchmark_long_line_streaming -- --ignored --nocapture`
+#[test]
+#[ignore = "long-line allocation benchmark; run with --release --ignored --nocapture"]
+fn benchmark_long_line_streaming() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    const N: usize = 20_000;
+    const ROUNDS: usize = 5;
+    let fence = format!("```\n{}\n```\n", "中a b ` c ".repeat(N / 9));
+    let backticks = format!("```\n{}x\n```\n", "`".repeat(N));
+    let table = format!("|{}|\n", "中|a ".repeat(N / 4));
+    let plain = format!("{}\n", "中a b c ".repeat(N / 7));
+    for (name, doc) in [
+        ("fence-content", &fence),
+        ("fence-backticks", &backticks),
+        ("table-row", &table),
+        ("plain-line", &plain),
+    ] {
+        let stream = || {
+            let mut s = StyleStream::indented(0, p());
+            let mut out = String::new();
+            s.push_delta(doc, &mut out);
+            s.finish(&mut out);
+            black_box(out);
+        };
+        stream(); // warm up
+        let start = Instant::now();
+        for _ in 0..ROUNDS {
+            stream();
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "{name}: {} bytes, {ROUNDS} rounds in {:.3?} ({:.3} ms/round)",
+            doc.len(),
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / ROUNDS as f64
+        );
+    }
 }

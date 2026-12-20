@@ -598,7 +598,8 @@ fn read_sse(
 #[derive(Default)]
 struct SseFrame {
     event: String,
-    data: Vec<String>,
+    data: String,
+    has_data: bool,
 }
 
 impl SseFrame {
@@ -610,18 +611,28 @@ impl SseFrame {
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" => self.event = value.to_string(),
-            "data" => self.data.push(value.to_string()),
+            "event" => {
+                self.event.clear();
+                self.event.push_str(value);
+            }
+            "data" => {
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
+            }
             _ => {}
         }
     }
 
     fn flush(&mut self, on_data: &mut impl FnMut(&str, &str)) {
-        if !self.data.is_empty() {
-            on_data(&self.event, &self.data.join("\n"));
+        if self.has_data {
+            on_data(&self.event, &self.data);
         }
         self.event.clear();
         self.data.clear();
+        self.has_data = false;
     }
 }
 
@@ -962,6 +973,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local SSE framing and read-worker latency benchmark"]
+    fn benchmark_sse_short_frames() {
+        use std::hint::black_box;
+        const FRAMES: usize = 100_000;
+        let mut framing = Vec::new();
+        let mut transport = Vec::new();
+        for _ in 0..12 {
+            let mut frame = SseFrame::default();
+            let mut count = 0;
+            let start = Instant::now();
+            for _ in 0..FRAMES {
+                frame.line(black_box("event: message"), &mut |_, _| unreachable!());
+                frame.line(
+                    black_box("data: {\"delta\":\"你好\"}"),
+                    &mut |_, _| unreachable!(),
+                );
+                frame.line("", &mut |event, data| {
+                    black_box((event, data));
+                    count += 1;
+                });
+            }
+            framing.push(start.elapsed());
+            assert_eq!(count, FRAMES);
+
+            let bytes = "data: {\"delta\":\"你好\"}\n\n".repeat(1_000).into_bytes();
+            let mut count = 0;
+            let start = Instant::now();
+            read_sse(
+                std::io::Cursor::new(bytes),
+                &mut |_, data| {
+                    black_box(data);
+                    count += 1;
+                    count == 1_000
+                },
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            transport.push(start.elapsed());
+            assert_eq!(count, 1_000);
+        }
+        framing.sort();
+        transport.sort();
+        eprintln!(
+            "SSE median: framing {FRAMES} events {:?}; read-worker 1000 events {:?}",
+            framing[framing.len() / 2],
+            transport[transport.len() / 2]
+        );
+    }
+
+    #[test]
     fn sse_fields_preserve_spaces_and_reset_between_events() {
         let mut frame = SseFrame::default();
         let mut events = Vec::new();
@@ -985,6 +1046,31 @@ mod tests {
                 ("custom".into(), " spaced\n".into()),
                 ("".into(), "next".into())
             ]
+        );
+    }
+
+    #[test]
+    fn empty_sse_data_dispatches_once_and_reuses_buffers_without_stale_fields() {
+        let mut frame = SseFrame::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &str, data: &str| events.push((event.to_owned(), data.to_owned()));
+        for line in [
+            "event: replaced",
+            "event: 中文",
+            "data:",
+            "",
+            "",
+            "data:",
+            "data: next",
+            "data:",
+        ] {
+            frame.line(line, &mut emit);
+        }
+        frame.flush(&mut emit);
+        frame.flush(&mut emit);
+        assert_eq!(
+            events,
+            vec![("中文".into(), "".into()), ("".into(), "\nnext\n".into())]
         );
     }
 

@@ -241,18 +241,9 @@ impl Session {
 
     /// One occupancy projection for terminal extensions and RPC clients.
     pub fn context_stats(&self) -> crate::agent::context::ContextStats {
-        let tools: Vec<_> = self
-            .tools
-            .iter()
-            .map(|tool| crate::providers::ToolDef {
-                name: tool.name().to_string(),
-                description: tool.description().to_string(),
-                parameters: tool.parameters(),
-            })
-            .collect();
-        crate::agent::context::measure(
+        crate::agent::context::measure_registry(
             self.system.as_deref(),
-            &tools,
+            &self.tools,
             &self.seed,
             self.context_marker,
             self.model.as_ref().and_then(|m| m.context_window),
