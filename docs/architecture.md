@@ -287,7 +287,7 @@ The startup banner is the bold identity line plus dim label rows (work · contex
 
 ## Storage ownership
 
-All core state resolves under `user_dir()` (`~/.yak` on every platform, relocated by `YAK_USER_PATH`); the compact path map is in [AGENTS.md](../AGENTS.md#storage-layout). `core/fsx::create_private_dir_all` and `write_private` create owner-only directories/files (0700/0600 on Unix), protecting transcripts, screenshots, spilled command output and credentials. Existing user directories and files are tightened on subsequent use rather than leaving older installs exposed; Unix permission tightening is best-effort on filesystems without mode support.
+All core state resolves under `user_dir()` (`~/.yak` on every platform, relocated by `YAK_USER_PATH`); the compact path map is in [AGENTS.md](../AGENTS.md#storage-layout). `core/fsx::create_private_dir_all` and `write_private` create owner-only directories/files (0700/0600 on Unix), protecting transcripts, screenshots, spilled command output and credentials. Existing user directories and files are tightened on subsequent use rather than leaving older installs exposed; Unix permission tightening is best-effort on filesystems without mode support. On Windows, when creating a state directory fails with access denied, `core/fsx` asks `platform::repair_write_integrity` to lower, once, a mandatory integrity label that sits above the running terminal's own level on the deepest existing ancestor inside the user profile — the owner can always rewrite a label, so a user directory created by a more trusted process (an installer, an elevated shell) heals without elevation; every other denial surfaces with a hint naming the `icacls` repair.
 
 ### Configuration and auxiliary state
 
