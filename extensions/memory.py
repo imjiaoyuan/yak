@@ -199,6 +199,8 @@ def _walk_project(cwd=None):
     path = os.path.abspath(cwd or os.getcwd())
     while True:
         yak = os.path.join(path, ".yak")
+        if os.path.realpath(yak) == os.path.realpath(user_dir()):
+            return None, False
         if os.path.isdir(yak):
             return yak, True
         if os.path.exists(os.path.join(path, ".git")):
@@ -307,6 +309,14 @@ def load_memory(path):
     return text, storage.digest(data)
 
 
+MEMORY_POLICY = (
+    "Write only when explicitly asked. "
+    "Global memory is for cross-project preferences, working style and stable environment; "
+    "project facts must use project=true (.yak/YAK.md; create .yak at the project root if needed). "
+    "Keep durable essentials only, one short line per fact, not task logs."
+)
+
+
 def memory_section(path, tag):
     try:
         text, _ = load_memory(path)
@@ -328,14 +338,7 @@ def memory_section(path, tag):
             else:
                 body = text
     return (
-        "Memory: durable, reusable facts about the user (preferences, "
-        "environment, ways of working) live in the file below. Append with "
-        "the `memory` tool only after the user explicitly asks in the "
-        "current request — never on your own judgment, and never state the "
-        "filesystem or git already say. Project-scoped facts use "
-        "project=true; global is only for machine-wide facts. One short "
-        "line per fact, essentials only. Never secrets or one-off task "
-        "details.\n"
+        f"Memory: {MEMORY_POLICY}\n"
         f'<{tag} path="{path}">\n{body}\n</{tag}>'
     )
 
@@ -345,18 +348,15 @@ def system_section(params):
     migrate_legacy_memory(root)
     parts = [memory_section(os.path.join(root, "YAK.md"), "user_memory")]
     project_path = project_memory_path(params.get("cwd") or os.getcwd())
-    if project_path and os.path.exists(project_path):
+    if project_path:
         parts.append(memory_section(project_path, "project_memory"))
     return "\n\n".join(parts)
 
 
 DESCRIPTION = (
     "Maintain durable memory, injected into every future session. "
-    "action=add appends one fact and requires the user's explicit ask in "
-    "the current request — never write on your own judgment. Prefer "
-    "project=true (this project's .yak/YAK.md); global (the user's YAK.md) "
-    "only for machine-wide facts. Keep each entry one short line, "
-    "essentials only. action=list returns the content, its sha256 and the "
+    + MEMORY_POLICY
+    + " action=add appends one fact. action=list returns the content, its sha256 and the "
     "recorded facts. patch replaces one exact old_text with text, remove "
     "deletes one exact old_text, and compact rewrites the whole file from "
     "content; those three require expected_hash (the sha256 list returned) "
@@ -383,8 +383,9 @@ TOOLS = [
                 "project": {
                     "type": "boolean",
                     "description": (
-                        "Write to this project's .yak/YAK.md instead of the "
-                        "global memory (default false)"
+                        "Required true for project-specific facts: use this project's "
+                        ".yak/YAK.md, creating .yak if needed. False (default) is "
+                        "only for enduring cross-project preferences and environment."
                     ),
                 },
                 "old_text": {
