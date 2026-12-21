@@ -182,6 +182,10 @@ HOST_REPLY_SAFETY = 2.0
 CONFIG_NAME = "config.json"
 CACHE_NAME = "cache.json"
 RESOURCE_BYTES = 48000   # one rendered resource read: text cut to this size
+TOOL_RESULT_BYTES = 48000  # bounded tool-result text before spilling the full text
+SEARCH_BUDGET_BYTES = 32 * 1024
+SEARCH_DEFAULT_LIMIT = 8
+SEARCH_MAX_LIMIT = 25
 # Images a tool result may carry, and the byte cap on each: the same shape
 # the host enforces, checked here first so the model reads why a picture is
 # missing instead of the whole call failing.
@@ -1146,8 +1150,6 @@ def text_of(result):
     structured = (result or {}).get("structuredContent")
     if isinstance(structured, (dict, list)):
         piece = json.dumps(structured, ensure_ascii=False)
-        if len(piece) > RESOURCE_BYTES:
-            piece = piece[:RESOURCE_BYTES] + " …[structuredContent truncated]"
         text = f"{text}\n[structuredContent]\n{piece}" if text else piece
     return text, bool((result or {}).get("isError")), images
 
@@ -1181,8 +1183,9 @@ def schema_defaults(schema):
 
 
 def attachment_dir():
-    """Where a saved image goes: the host's tmp dir, which the thread store's
-    paths point back into and the weekly sweep owns (owner 0700)."""
+    """Where a saved image or spilled tool result goes: the host's tmp dir,
+    which the thread store's paths point back into and the weekly sweep owns
+    (owner 0700)."""
     root = USER_DIR or os.environ.get("YAK_USER_PATH") or os.path.join(
         os.path.expanduser("~"), ".yak")
     path = os.path.join(root, "tmp")
@@ -1262,6 +1265,73 @@ def _slug(name):
 
 def target_note(error):
     return f"the attachment directory is unusable ({error})"
+
+
+def _utf8_len(text):
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _truncate_utf8(text, limit):
+    raw = text.encode("utf-8", "surrogatepass")
+    if len(raw) <= limit:
+        return text, len(raw)
+    cut = raw[:max(0, limit)]
+    while cut:
+        try:
+            return cut.decode("utf-8", "surrogatepass"), len(raw)
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return "", len(raw)
+
+
+def _spill_output(server, tool, text):
+    target = attachment_dir()
+    server_part = (_slug(server)[:48].rstrip("-.") or "server")
+    tool_part = (_slug(tool or "result")[:48].rstrip("-.") or "result")
+    name = f"mcp-{server_part}-{tool_part}-{os.urandom(8).hex()}.log"
+    path = os.path.join(target, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_BINARY", 0), 0o600)
+    handle = None
+    try:
+        handle = os.fdopen(fd, "wb")
+        with handle as f:
+            f.write(text.encode("utf-8", "surrogatepass"))
+    except BaseException:
+        if handle is None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def bound_tool_output(server, tool, text):
+    """Keep one tool result comfortably under the host's 1 MiB frame limit.
+    The full text is spilled under the host's tmp dir first; the visible cut
+    says how much was shown and where the rest lives."""
+    total = _utf8_len(text)
+    if total <= TOOL_RESULT_BYTES:
+        return text
+    try:
+        path = _spill_output(server, tool, text)
+    except OSError as e:
+        message = (f"mcp server '{server}' tool '{tool}' returned {total} bytes, "
+                   f"over the {TOOL_RESULT_BYTES}-byte bridge output cap, and the "
+                   f"full output could not be saved: {e}")
+        log(message)
+        raise RuntimeError(message) from None
+    prefix = f"\n[truncated {server}/{tool} output: showing first "
+    suffix = f" of {total} UTF-8 bytes; full output saved at {path}]"
+    reserve = _utf8_len(prefix + str(total) + suffix)
+    visible, _ = _truncate_utf8(text, max(0, TOOL_RESULT_BYTES - reserve))
+    kept = _utf8_len(visible)
+    return visible + f"{prefix}{kept}{suffix}"
 
 
 def _script_dir():
@@ -1501,6 +1571,165 @@ def search_rank(tool, query):
     return score
 
 
+def _tool_schema(tool):
+    schema = tool.get("inputSchema")
+    if isinstance(schema, dict):
+        return schema
+    return {"type": "object", "properties": {},
+            "additionalProperties": True}
+
+
+def _string_arg(args, name, default=""):
+    value = args.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"search \"{name}\" must be a string")
+    return value
+
+
+def _count_arg(args, name, default):
+    value = args.get(name)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"search \"{name}\" must be a non-negative integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    raise ValueError(f"search \"{name}\" must be a non-negative integer")
+
+
+def _detail_arg(args):
+    value = args.get("detail")
+    if value is None or value == "full":
+        return False
+    if value == "summary":
+        return True
+    raise ValueError(f"search \"detail\" must be \"full\" or \"summary\", got {value!r}")
+
+
+def _deferred_matches(listing, server, query):
+    query_lower = query.strip().lower()
+    terms = query_lower.split()
+
+    def haystack(tool):
+        name = str(tool.get("name") or "")
+        desc = str(tool.get("description") or "")
+        return (f"{server} {name} {desc} {server}/{name} "
+                f"{server}__{name}").lower()
+
+    matched = []
+    for tool in listing:
+        if terms and not all(term in haystack(tool) for term in terms):
+            continue
+        matched.append(tool)
+
+    def rank(tool):
+        name = str(tool.get("name") or "").lower()
+        if query_lower in (name, f"{server.lower()}/{name}",
+                           f"{server.lower()}__{name}"):
+            return 0
+        if query_lower == server.lower():
+            return 1
+        return 2
+
+    matched.sort(key=lambda tool: (rank(tool), -search_rank(tool, query)))
+    return matched
+
+
+def _render_search_entry(server, tool):
+    name = tool.get("name") or "?"
+    desc = tool.get("description") or f"{server} tool {name}"
+    schema = json.dumps(_tool_schema(tool), ensure_ascii=False,
+                        separators=(",", ":"))
+    return f"{server}/{name}  [exec]\n  {desc}\n  parameters: {schema}\n"
+
+
+def _render_search_summary(server, tool):
+    name = tool.get("name") or "?"
+    desc = tool.get("description") or f"{server} tool {name}"
+    first = (desc.splitlines() or ["?"])[0][:160]
+    return f"{server}/{name}  [exec] — {first}\n"
+
+
+def validate_arguments(schema, args):
+    """Minimal required/basic-type validation before forwarding a deferred
+    call. Complex constraints stay authoritative on the MCP server; this
+    never coerces or invents values."""
+    if not isinstance(args, dict):
+        return "arguments must be a JSON object"
+    return _validate_object(schema, args, "")
+
+
+def _validate_object(schema, obj, prefix):
+    if not isinstance(schema, dict):
+        return None
+    props = schema.get("properties")
+    props = props if isinstance(props, dict) else {}
+    required = schema.get("required")
+    required = required if isinstance(required, list) else []
+    for name in required:
+        if isinstance(name, str) and name not in obj:
+            return f"missing required argument '{prefix}{name}'"
+    for name, value in obj.items():
+        spec = props.get(name)
+        if isinstance(spec, dict):
+            error = _validate_value(spec, value, f"{prefix}{name}")
+            if error:
+                return error
+    return None
+
+
+def _basic_type_ok(value, ty):
+    if ty == "string":
+        return isinstance(value, str)
+    if ty == "integer":
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and math.isfinite(value) and value.is_integer()
+    if ty == "number":
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and math.isfinite(value)
+    if ty == "boolean":
+        return isinstance(value, bool)
+    if ty == "array":
+        return isinstance(value, list)
+    if ty == "object":
+        return isinstance(value, dict)
+    if ty == "null":
+        return value is None
+    return True
+
+
+def _validate_value(spec, value, path):
+    ty = spec.get("type")
+    if isinstance(ty, str):
+        allowed = [ty]
+    elif isinstance(ty, list):
+        allowed = [item for item in ty if isinstance(item, str)]
+    else:
+        allowed = []
+    if allowed and not any(_basic_type_ok(value, item) for item in allowed):
+        return f"argument '{path}' must be of type {' or '.join(allowed)}"
+    if isinstance(value, dict):
+        error = _validate_object(spec, value, path + ".")
+        if error:
+            return error
+    elif isinstance(value, list) and isinstance(spec.get("items"), dict):
+        for index, item in enumerate(value):
+            error = _validate_value(spec["items"], item, f"{path}[{index}]")
+            if error:
+                return error
+    return None
+
+
 def deferred_tools(server):
     """The two schemas a deferred server mounts instead of its real list."""
     return [
@@ -1508,20 +1737,32 @@ def deferred_tools(server):
             "name": f"{server}__search",
             "description": (
                 f"search the {server} MCP server's tools by name or purpose; "
-                "run this first, then call what it lists"
+                "returns whole parameter schemas by default for one-call use, "
+                "or compact lines with detail \"summary\"; run this first, "
+                "then call what it lists"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "words to match against tool names and descriptions; empty lists everything",
+                        "description": "case-insensitive words matched against tool names and descriptions; empty lists everything",
                     },
                     "limit": {
-                        "type": "number",
-                        "description": "max results (default 8, max 25)",
+                        "type": "integer",
+                        "description": "page size, 1-25 (default 8)",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "0-based match offset for paging through results larger than one page (default 0)",
+                    },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["full", "summary"],
+                        "description": "full (default) returns complete schemas for one-call use; summary returns compact lines without schemas, expanded by searching the exact tool identity again",
                     },
                 },
+                "required": [],
             },
             "tier": "exec",
             "server": server,
@@ -1531,12 +1772,13 @@ def deferred_tools(server):
             "name": f"{server}__call",
             "description": (
                 f"run one {server} MCP tool by name — pass a name from "
-                f"{server}__search results and its arguments"
+                f"{server}__search results and its arguments; required fields "
+                "and basic types are validated before forwarding"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "the MCP-side tool name"},
+                    "name": {"type": "string", "description": "the MCP-side tool name (or server/tool identity from search results)"},
                     "arguments": {
                         "type": "object",
                         "description": "the tool's input schema fields",
@@ -2063,46 +2305,99 @@ def main():
                 # The warm cache answers a search without touching the
                 # server: spawning it here would defeat defer.
                 args = msg.get("args") or {}
-                query = args.get("query") if isinstance(args.get("query"), str) else ""
-                limit = args.get("limit") if isinstance(args.get("limit"), (int, float)) else 8
-                limit = max(1, min(int(limit), 25))
+                if not isinstance(args, dict):
+                    reply({"id": mid, "error": "search arguments must be a JSON object"})
+                    return
+                try:
+                    query = _string_arg(args, "query").strip()
+                    limit = _count_arg(args, "limit", SEARCH_DEFAULT_LIMIT)
+                    if not 1 <= limit <= SEARCH_MAX_LIMIT:
+                        raise ValueError(
+                            f"search \"limit\" must be between 1 and "
+                            f"{SEARCH_MAX_LIMIT}, got {limit}")
+                    offset = _count_arg(args, "offset", 0)
+                    if offset < 0:
+                        raise ValueError(
+                            f"search \"offset\" must be non-negative, got {offset}")
+                    summary = _detail_arg(args)
+                except ValueError as e:
+                    reply({"id": mid, "error": str(e)})
+                    return
                 listing = listed_tools(sname, srv)
                 if not listing and not is_listed(sname, srv):
                     listing = first_listing(sname, token) or []
-                if query:
-                    ranked = sorted(
-                        (t for t in listing if search_rank(t, query) > 0),
-                        key=lambda t: search_rank(t, query),
-                        reverse=True,
-                    )
-                else:
-                    ranked = listing
-                shown = ranked[:limit]
-                if not shown:
-                    if not token.is_set():
-                        reply({"id": mid, "result": (
-                            f"no {sname} tool matches {query!r} — search a different word, "
-                            "or an empty query lists everything" if query else
-                            f"the {sname} server exposes no tools")})
+                if token.is_set():
                     return
-                lines = [f"{t.get('name')} — {(t.get('description') or f'{sname} tool {t.get('name')}').splitlines()[0][:160]}"
-                         for t in shown]
-                more = len(ranked) - len(shown)
-                if not token.is_set():
-                    reply({"id": mid, "result": "\n".join(lines) + (
-                        f"\n…+{more} more (raise limit or narrow the query)" if more > 0 else "")})
+                ranked = _deferred_matches(listing, sname, query)
+                if not ranked:
+                    reply({"id": mid, "result": (
+                        f"no {sname} tool matches {query!r} — search a different word, "
+                        "or an empty query lists everything" if query else
+                        f"the {sname} server exposes no tools")})
+                    return
+                total = len(ranked)
+                if offset >= total:
+                    reply({"id": mid, "result": (
+                        f"offset {offset} is past the {total} matching {sname} tools; "
+                        "start again at offset 0 or refine the query")})
+                    return
+                out = ""
+                index = offset
+                while index < total and index - offset < limit:
+                    block = (_render_search_summary(sname, ranked[index])
+                             if summary else
+                             _render_search_entry(sname, ranked[index]))
+                    size = _utf8_len(block)
+                    separator = 1 if out else 0
+                    if out and _utf8_len(out) + separator + size > SEARCH_BUDGET_BYTES:
+                        break
+                    if size > SEARCH_BUDGET_BYTES:
+                        subject = "summary" if summary else "schema"
+                        hint = ("shorten its description" if summary else
+                                "trim the tool's inputSchema")
+                        reply({"id": mid, "error": (
+                            f"the {subject} for '{sname}/{ranked[index].get('name')}' "
+                            f"is {size} bytes and does not fit the "
+                            f"{SEARCH_BUDGET_BYTES} byte {sname}__search budget; "
+                            f"{hint}")})
+                        return
+                    if separator:
+                        out += "\n"
+                    out += block
+                    index += 1
+                if index < total:
+                    out += (f"\n[matches {offset + 1}-{index} of {total}; "
+                            f"next_offset: {index}]\n")
+                else:
+                    out += (f"\n[matches {offset + 1}-{index} of {total}; "
+                            "end of results]\n")
+                if summary:
+                    out += ("call search again with a match's exact "
+                            "server/tool identity as query for its full "
+                            "schema, then call: {\"name\": \"...\", "
+                            "\"arguments\": {...}}")
+                else:
+                    out += "call with {\"name\": \"...\", \"arguments\": {...}}"
+                reply({"id": mid, "result": out})
                 return
             if deferred == "call":
                 args = msg.get("args") or {}
-                tname = args.get("name")
-                if not isinstance(tname, str) or not tname:
+                if not isinstance(args, dict):
+                    reply({"id": mid, "error": "call arguments must be a JSON object"})
+                    return
+                requested = args.get("name")
+                if not isinstance(requested, str) or not requested:
                     reply({"id": mid, "error": "call needs the tool's name (from search results)"})
                     return
                 prefix = f"{sname}__"
-                if tname.startswith(prefix):
-                    tname = tname[len(prefix):]
-                known = {t.get("name") for t in listed_tools(sname, srv)}
-                if not known and not is_listed(sname, srv):
+                suffix_prefix = f"{sname}/"
+                candidates = [requested]
+                if requested.startswith(prefix) and requested[len(prefix):]:
+                    candidates.append(requested[len(prefix):])
+                if requested.startswith(suffix_prefix) and requested[len(suffix_prefix):]:
+                    candidates.append(requested[len(suffix_prefix):])
+                listing = listed_tools(sname, srv)
+                if not listing and not is_listed(sname, srv):
                     # No usable listing yet: this is the one case where
                     # validating the name costs a handshake.
                     if not srv.ensure(token):
@@ -2113,14 +2408,33 @@ def main():
                     cache_live_listing(srv, token)
                     if token.is_set():
                         return
-                    known = {t.get("name") for t in listed_tools(sname, srv)}
-                if tname not in known:
+                    listing = listed_tools(sname, srv)
+                by_name = {t.get("name"): t for t in listing}
+                tool, tname = None, requested
+                for candidate in candidates:
+                    if candidate in by_name:
+                        tool, tname = by_name[candidate], candidate
+                        break
+                if tool is None:
                     if not token.is_set():
                         reply({"id": mid, "error": (
                             f"unknown {sname} tool {tname!r} — run {prefix}search first; "
                             "the list drifts with the server")})
                     return
-                call_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                raw_args = args.get("arguments")
+                if raw_args is None:
+                    call_args = {}
+                elif not isinstance(raw_args, dict):
+                    reply({"id": mid, "error":
+                           f"{sname}__call \"arguments\" must be a JSON object"})
+                    return
+                else:
+                    call_args = raw_args
+                error = validate_arguments(tool.get("inputSchema"), call_args)
+                if error:
+                    reply({"id": mid, "error":
+                           f"invalid arguments for {sname}/{tname}: {error}"})
+                    return
             elif deferred in ("resources", "resource"):
                 if not srv.ensure(token):
                     if not token.is_set():
@@ -2221,6 +2535,11 @@ def main():
                     f"its entry in {CONFIG_NAME} and reload]")
             if notes:
                 text = "\n".join([text] + notes) if text else "\n".join(notes)
+            try:
+                text = bound_tool_output(sname, tname, text)
+            except RuntimeError as e:
+                reply({"id": mid, "error": str(e)})
+                return
             # an isError result keeps its content as the tool output: the
             # content is the failure the server wanted the model to see.
             # Images ride the host's attachment envelope, so a screenshot
@@ -2326,6 +2645,7 @@ def main():
                                if k not in ("server", "tool")} for t in tools],
                     "commands": [],
                     "events": [],
+                    "context_fields": ["images"],
                 }})
                 initialized = True
             elif kind == "shutdown":

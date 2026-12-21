@@ -533,6 +533,21 @@ class McpHttpTests(unittest.TestCase):
         reply = self.call(bridge, 2, "remote__echo", {"text": "json"})
         self.assertEqual(reply["result"], "echo: json")
 
+    def test_a_large_http_tool_reply_is_bounded_with_a_spill_path(self):
+        big = "H" * 200000
+        server = self.make_server()
+        server.on_call = lambda call: {
+            "content": [{"type": "text", "text": big}]}
+        bridge, _ = self.mount({"remote": self.http_entry(server)})
+        reply = self.call(bridge, 2, "remote__echo", {"text": "big"})
+        result = reply["result"]
+        self.assertLess(len(result), 50000)
+        self.assertIn("[truncated remote/echo output:", result)
+        path = result.split("full output saved at ", 1)[1].split("]", 1)[0]
+        saved = Path(path)
+        self.assertEqual(saved.parent, self.root / "user" / "tmp")
+        self.assertEqual(saved.read_text(encoding="utf-8"), big)
+
     def test_a_held_open_content_length_reply_does_not_wait_for_eof(self):
         # the server ignores the request's Connection header and holds the
         # socket open after a Content-Length reply, so EOF never arrives. A
