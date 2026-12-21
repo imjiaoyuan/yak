@@ -286,17 +286,16 @@ pub(crate) fn run_with_progress(
         }
     };
 
-    let mut pipes = Pipes::new(child.stdout.take(), child.stderr.take());
-    // write the payload only after the reader threads exist, so a child
-    // that answers before consuming stdin cannot deadlock on a full pipe
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        if let Some(data) = stdin_data {
-            let _ = stdin.write_all(data.as_bytes());
-            let _ = stdin.flush();
-        }
-    }
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut pipes = Pipes::new(child.stdout.take(), child.stderr.take());
+    // deliver stdin from a worker only after the readers exist, so a child
+    // that answers before consuming stdin cannot deadlock on a full pipe and
+    // a stalled child cannot hide deadline/interrupt checks behind write_all
+    if let Some(stdin) = child.stdin.take()
+        && let Some(data) = stdin_data
+    {
+        pipes.stdin = Some(spawn_stdin_sender(stdin, data.as_bytes().to_vec()));
+    }
 
     let mut wait = COMPLETION_POLL_MIN;
     let status = loop {
@@ -403,6 +402,7 @@ struct Pipes {
     out_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     err_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    stdin: Option<std::thread::JoinHandle<()>>,
     /// set by a reader thread whenever it produced data or reached EOF; the
     /// waiting loop checks it to reset its backoff to the minimum
     activity: Arc<AtomicBool>,
@@ -455,6 +455,7 @@ impl Pipes {
             out_rx: Some(out_rx),
             err_rx: Some(err_rx),
             handles,
+            stdin: None,
             activity,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -517,7 +518,9 @@ impl Pipes {
         let t0 = std::time::Instant::now();
         let mut kill = Some(kill);
         let mut wait = COMPLETION_POLL_MIN;
-        while !self.handles.iter().all(|h| h.is_finished()) {
+        while !self.handles.iter().all(|h| h.is_finished())
+            || self.stdin.as_ref().is_some_and(|h| !h.is_finished())
+        {
             let woke = self.take_activity();
             self.drain(on_stdout_line);
             let elapsed = t0.elapsed();
@@ -541,6 +544,11 @@ impl Pipes {
                 let _ = h.join();
             }
         }
+        if let Some(h) = self.stdin.take()
+            && h.is_finished()
+        {
+            let _ = h.join();
+        }
         self.drain(on_stdout_line);
         // EOF is where the retained buffers go back to their documented cap
         tail_cap(&mut self.stdout, PIPE_TAIL_CAP);
@@ -552,6 +560,21 @@ impl Pipes {
             self.residue.clear();
         }
     }
+}
+
+/// Stdin writer thread: deliver the exact payload and close stdin. A write
+/// error (the child exited early) is ignored so its native status and output
+/// still decide the outcome; timeout/interrupt cleanup kills the tree to close
+/// the read end and release a blocked write.
+fn spawn_stdin_sender(
+    mut stdin: std::process::ChildStdin,
+    data: Vec<u8>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&data);
+        let _ = stdin.flush();
+    })
 }
 
 /// Pipe reader thread: forwards each chunk through the channel; the channel
@@ -722,6 +745,101 @@ mod tests {
         assert_eq!(outcome.code, 0);
         assert_eq!(String::from_utf8_lossy(&outcome.stdout), "out");
         assert_eq!(String::from_utf8_lossy(&outcome.stderr), "err");
+    }
+
+    fn run_with_input(
+        cwd: &Path,
+        cmd: &str,
+        stdin_data: &str,
+        timeout: u64,
+        interrupt: &AtomicBool,
+    ) -> ShellOutcome {
+        run_shell_prepared(
+            &ShellSpec::platform_default(),
+            cmd,
+            cwd,
+            Some(stdin_data),
+            timeout,
+            interrupt,
+            &mut |_| {},
+        )
+    }
+
+    fn nonreader_command() -> &'static str {
+        if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        }
+    }
+
+    #[test]
+    fn stdin_delivery_preserves_exact_bytes_output_and_native_exit_code() {
+        let cwd = crate::core::testutil::scratch_dir("platform-stdin-integrity");
+        let mut input = String::new();
+        let unit = "line one\r\n中文字符\0tail\n";
+        while input.len() < 200 * 1024 {
+            input.push_str(unit);
+        }
+        let cmd = if cfg!(windows) {
+            "$i=[Console]::OpenStandardInput();$o=[Console]::OpenStandardOutput();$i.CopyTo($o);[Console]::Error.Write('err');exit 7"
+        } else {
+            "cat; printf err >&2; exit 7"
+        };
+        let outcome = run_with_input(&cwd, cmd, &input, 30, &AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(&cwd);
+        assert_eq!(outcome.code, 7);
+        assert_eq!(outcome.stdout, input.as_bytes());
+        assert_eq!(outcome.stderr, b"err");
+        assert!(!outcome.interrupted);
+        assert!(!outcome.timed_out);
+    }
+
+    #[test]
+    fn large_stdin_to_nonreader_times_out_without_blocking_delivery() {
+        let cwd = crate::core::testutil::scratch_dir("platform-stdin-timeout");
+        let input = "x".repeat(2 * 1024 * 1024);
+        let started = Instant::now();
+        let outcome = run_with_input(
+            &cwd,
+            nonreader_command(),
+            &input,
+            1,
+            &AtomicBool::new(false),
+        );
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&cwd);
+        assert!(outcome.timed_out);
+        assert!(!outcome.interrupted);
+        assert_eq!(outcome.code, -1);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "timeout took {elapsed:?}, stdin delivery blocked deadline checks"
+        );
+    }
+
+    #[test]
+    fn large_stdin_to_nonreader_honors_interrupt_during_delivery() {
+        let cwd = crate::core::testutil::scratch_dir("platform-stdin-interrupt");
+        let input = "x".repeat(2 * 1024 * 1024);
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&interrupt);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            setter.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let outcome = run_with_input(&cwd, nonreader_command(), &input, 30, &interrupt);
+        let elapsed = started.elapsed();
+        let _ = trigger.join();
+        let _ = std::fs::remove_dir_all(&cwd);
+        assert!(outcome.interrupted);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.code, -1);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "interrupt took {elapsed:?}, stdin delivery blocked cancellation"
+        );
     }
 
     #[test]
