@@ -35,7 +35,7 @@ pub(super) type Catalog = Arc<Vec<LazyEntry>>;
 /// `(plugin, tool)` pairs a `--tools` selection permits. `None` means the
 /// session passed no filter at all (or selected the dispatcher itself): the
 /// catalog is unrestricted.
-type Allowed = std::collections::HashSet<(String, String)>;
+type Allowed = std::collections::HashMap<String, std::collections::HashSet<String>>;
 
 fn target_matches(entry: &LazyEntry, selected: &str) -> bool {
     selected == entry.tool.name
@@ -55,7 +55,10 @@ fn selection(catalog: &[LazyEntry], targets: &[String], restrict: bool) -> Optio
     for name in targets {
         for entry in catalog {
             if target_matches(entry, name) {
-                allowed.insert((entry.plugin.clone(), entry.tool.name.clone()));
+                allowed
+                    .entry(entry.plugin.clone())
+                    .or_default()
+                    .insert(entry.tool.name.clone());
             }
         }
     }
@@ -65,7 +68,9 @@ fn selection(catalog: &[LazyEntry], targets: &[String], restrict: bool) -> Optio
 fn permits(allowed: &Mutex<Option<Allowed>>, entry: &LazyEntry) -> bool {
     match &*crate::core::sync::lock(allowed) {
         None => true,
-        Some(set) => set.contains(&(entry.plugin.clone(), entry.tool.name.clone())),
+        Some(set) => set
+            .get(&entry.plugin)
+            .is_some_and(|tools| tools.contains(&entry.tool.name)),
     }
 }
 
@@ -76,6 +81,19 @@ fn permits(allowed: &Mutex<Option<Allowed>>, entry: &LazyEntry) -> bool {
 const SEARCH_BUDGET_BYTES: usize = 32 * 1024;
 const SEARCH_DEFAULT_LIMIT: usize = 8;
 const SEARCH_MAX_LIMIT: usize = 25;
+/// Names shown in an unknown-target or no-match diagnostic before the total
+/// count and a query/pagination hint take over.
+const ERROR_SAMPLE_NAMES: usize = 8;
+
+fn sampled_names(names: &[&str]) -> String {
+    let shown = &names[..names.len().min(ERROR_SAMPLE_NAMES)];
+    let mut out = shown.join(", ");
+    let remaining = names.len() - shown.len();
+    if remaining > 0 {
+        out.push_str(&format!(", and {remaining} more"));
+    }
+    out
+}
 
 fn string_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     match args.get(name) {
@@ -119,15 +137,23 @@ fn summary_arg(args: &Value) -> Result<bool, String> {
     }
 }
 
+fn matches_identity(query_lower: &str, plugin_lower: &str, tool_lower: &str) -> bool {
+    query_lower == tool_lower
+        || query_lower
+            .strip_prefix(plugin_lower)
+            .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix("__")))
+            == Some(tool_lower)
+}
+
 /// Exact tool identity first, then exact plugin name, then everything else;
 /// the stable sort keeps declaration order inside each tier.
 fn query_rank(entry: &LazyEntry, query_lower: &str) -> u8 {
+    if query_lower.is_empty() && !entry.plugin.is_empty() && !entry.tool.name.is_empty() {
+        return 2;
+    }
     let plugin = entry.plugin.to_lowercase();
     let tool = entry.tool.name.to_lowercase();
-    if query_lower == tool
-        || query_lower == format!("{plugin}/{tool}")
-        || query_lower == format!("{plugin}__{tool}")
-    {
+    if matches_identity(query_lower, &plugin, &tool) {
         0
     } else if query_lower == plugin {
         1
@@ -139,6 +165,7 @@ fn query_rank(entry: &LazyEntry, query_lower: &str) -> u8 {
 /// One whole search hit: identity, descriptions and the complete compact
 /// schema, never a partial JSON value.
 fn render_entry(entry: &LazyEntry) -> String {
+    use std::fmt::Write as _;
     let mut block = format!(
         "{}/{}  [{}]\n",
         entry.plugin,
@@ -146,13 +173,13 @@ fn render_entry(entry: &LazyEntry) -> String {
         tier_label(entry.tool.tier)
     );
     if !entry.plugin_description.is_empty() {
-        block.push_str(&format!("  plugin: {}\n", entry.plugin_description));
+        let _ = writeln!(block, "  plugin: {}", entry.plugin_description);
     }
     if !entry.tool.description.is_empty() {
-        block.push_str(&format!("  {}\n", entry.tool.description));
+        let _ = writeln!(block, "  {}", entry.tool.description);
     }
     let schema = serde_json::to_string(&entry.tool.schema).unwrap_or_else(|_| "{}".to_string());
-    block.push_str(&format!("  parameters: {schema}\n"));
+    let _ = writeln!(block, "  parameters: {schema}");
     block
 }
 
@@ -233,29 +260,45 @@ fn resolve<'a>(
                 .to_string(),
         );
     }
-    let plugin_entries: Vec<&LazyEntry> = catalog.iter().filter(|e| e.plugin == plugin).collect();
-    if plugin_entries.is_empty() {
+    let mut found_plugin = false;
+    for entry in catalog {
+        if entry.plugin != plugin {
+            continue;
+        }
+        found_plugin = true;
+        if entry.tool.name == tool {
+            return Ok(entry);
+        }
+    }
+    if !found_plugin {
         let mut plugins: Vec<&str> = catalog.iter().map(|e| e.plugin.as_str()).collect();
         plugins.sort_unstable();
         plugins.dedup();
+        let total = plugins.len();
+        let listed = if total == 0 {
+            "no lazy plugins available".to_string()
+        } else {
+            format!(
+                "{total} lazy plugin{} available: {}",
+                if total == 1 { "" } else { "s" },
+                sampled_names(&plugins)
+            )
+        };
         return Err(format!(
-            "unknown lazy plugin '{plugin}' (available: {}); use extension_search",
-            plugins.join(", ")
+            "unknown lazy plugin '{plugin}' ({listed}); use extension_search with a query to find the plugin, or an empty query with detail \"summary\" and offset/limit to browse"
         ));
     }
-    match plugin_entries.iter().find(|e| e.tool.name == tool) {
-        Some(entry) => Ok(entry),
-        None => {
-            let tools: Vec<&str> = plugin_entries
-                .iter()
-                .map(|e| e.tool.name.as_str())
-                .collect();
-            Err(format!(
-                "lazy plugin '{plugin}' has no tool '{tool}' (tools: {})",
-                tools.join(", ")
-            ))
-        }
-    }
+    let tools: Vec<&str> = catalog
+        .iter()
+        .filter(|e| e.plugin == plugin)
+        .map(|e| e.tool.name.as_str())
+        .collect();
+    let total = tools.len();
+    Err(format!(
+        "lazy plugin '{plugin}' has no tool '{tool}' ({total} tool{} available: {}); use extension_search with query \"{plugin}\" and detail \"summary\" (offset/limit to page) to see its tools",
+        if total == 1 { "" } else { "s" },
+        sampled_names(&tools)
+    ))
 }
 
 /// The catalog's argument object: the dispatch pair plus the target's own
@@ -360,13 +403,16 @@ impl Tool for LazySearchTool {
             Err(e) => return ToolOutput::err(e),
         };
         let query_lower = query.to_lowercase();
-        let terms: Vec<String> = query_lower.split_whitespace().map(str::to_string).collect();
+        let terms: Vec<&str> = query_lower.split_whitespace().collect();
         let mut matched: Vec<&LazyEntry> = self
             .catalog
             .iter()
             .filter(|entry| {
                 if !permits(&self.allowed, entry) {
                     return false;
+                }
+                if terms.is_empty() {
+                    return true;
                 }
                 let haystack = format!(
                     "{} {} {} {} {}/{} {}__{}",
@@ -380,10 +426,10 @@ impl Tool for LazySearchTool {
                     entry.tool.name
                 )
                 .to_lowercase();
-                terms.iter().all(|term| haystack.contains(term))
+                terms.iter().all(|term| haystack.contains(*term))
             })
             .collect();
-        matched.sort_by_key(|entry| query_rank(entry, &query_lower));
+        matched.sort_by_cached_key(|entry| query_rank(entry, &query_lower));
         if matched.is_empty() {
             let mut plugins: Vec<&str> = self
                 .catalog
@@ -393,9 +439,18 @@ impl Tool for LazySearchTool {
                 .collect();
             plugins.sort_unstable();
             plugins.dedup();
+            let total = plugins.len();
+            let listed = if total == 0 {
+                "0 lazy plugins enabled".to_string()
+            } else {
+                format!(
+                    "{total} lazy plugin{} enabled: {}",
+                    if total == 1 { "" } else { "s" },
+                    sampled_names(&plugins)
+                )
+            };
             return ToolOutput::ok(format!(
-                "no lazy extension tools match {query:?}\nlazy plugins: {}",
-                plugins.join(", ")
+                "no lazy extension tools match {query:?}\n{listed}\ntry a shorter or different query, or extension_search with an empty query and detail \"summary\" (pagination via limit/offset) to browse them"
             ));
         }
         let total = matched.len();
@@ -780,5 +835,166 @@ mod tests {
         assert!(follow_up.content.contains("gamma/echo"));
         assert!(follow_up.content.contains("parameters:"));
         assert!(!follow_up.content.contains("beta/echo"));
+    }
+
+    fn large_catalog(count: usize) -> Vec<LazyEntry> {
+        (0..count)
+            .map(|i| {
+                entry(
+                    &format!("plugin-{i:03}"),
+                    "large catalog plugin",
+                    &format!("tool-{i:03}"),
+                    &format!("the tool-{i:03} capability"),
+                    json!({"type": "object"}),
+                )
+            })
+            .collect()
+    }
+
+    fn call_tool(catalog: Vec<LazyEntry>) -> LazyCallTool {
+        LazyCallTool {
+            catalog: Arc::new(catalog),
+            exposed: "extension_call".to_string(),
+            allowed: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn lazy_target_errors_bound_large_catalog_lists_with_totals_and_hints() {
+        let call = call_tool(large_catalog(100));
+        let Err(unknown_plugin) =
+            call.delegated_call(&json!({"plugin": "ghost", "tool": "tool-000", "args": {}}))
+        else {
+            panic!("an unknown plugin must be refused");
+        };
+        assert!(
+            unknown_plugin.contains("unknown lazy plugin 'ghost'"),
+            "{unknown_plugin}"
+        );
+        assert!(
+            unknown_plugin.contains("100 lazy plugins available"),
+            "{unknown_plugin}"
+        );
+        assert!(unknown_plugin.contains("plugin-000"), "{unknown_plugin}");
+        assert!(!unknown_plugin.contains("plugin-099"), "{unknown_plugin}");
+        assert!(
+            unknown_plugin.contains("extension_search")
+                && unknown_plugin.contains("query")
+                && unknown_plugin.contains("offset/limit"),
+            "{unknown_plugin}"
+        );
+        assert!(unknown_plugin.len() < 600, "{}", unknown_plugin.len());
+
+        let many_tools: Vec<LazyEntry> = (0..100)
+            .map(|i| {
+                entry(
+                    "big",
+                    "big plugin",
+                    &format!("tool-{i:03}"),
+                    "capability",
+                    json!({"type": "object"}),
+                )
+            })
+            .collect();
+        let call = call_tool(many_tools);
+        let Err(unknown_tool) =
+            call.delegated_call(&json!({"plugin": "big", "tool": "missing", "args": {}}))
+        else {
+            panic!("an unknown tool must be refused");
+        };
+        assert!(
+            unknown_tool.contains("has no tool 'missing'"),
+            "{unknown_tool}"
+        );
+        assert!(
+            unknown_tool.contains("100 tools available"),
+            "{unknown_tool}"
+        );
+        assert!(unknown_tool.contains("tool-000"), "{unknown_tool}");
+        assert!(!unknown_tool.contains("tool-099"), "{unknown_tool}");
+        assert!(
+            unknown_tool.contains("extension_search")
+                && unknown_tool.contains("query \"big\"")
+                && unknown_tool.contains("offset/limit"),
+            "{unknown_tool}"
+        );
+        assert!(unknown_tool.len() < 600, "{}", unknown_tool.len());
+    }
+
+    #[test]
+    fn lazy_search_no_match_bounds_large_plugin_list_with_total_and_suggestions() {
+        let tool = search(large_catalog(100));
+        let out = run(&tool, json!({"query": "zzz"}));
+        assert!(!out.is_error(), "{}", out.content);
+        assert!(
+            out.content
+                .contains("no lazy extension tools match \"zzz\""),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("100 lazy plugins enabled"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("plugin-000"), "{}", out.content);
+        assert!(!out.content.contains("plugin-099"), "{}", out.content);
+        assert!(
+            out.content.contains("query")
+                && out.content.contains("summary")
+                && out.content.contains("limit/offset"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.len() < 700, "{}", out.content.len());
+    }
+
+    #[test]
+    fn lazy_search_no_match_counts_only_permitted_plugins() {
+        let tool = search(large_catalog(20));
+        let selected = vec!["plugin-003".to_string()];
+        *crate::core::sync::lock(&tool.allowed) = selection(&tool.catalog, &selected, true);
+        let out = run(&tool, json!({"query": "zzz"}));
+        assert!(!out.is_error(), "{}", out.content);
+        assert!(
+            out.content.contains("1 lazy plugin enabled"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("plugin-003"), "{}", out.content);
+        assert!(!out.content.contains("plugin-004"), "{}", out.content);
+    }
+
+    #[test]
+    fn lazy_search_large_catalog_pages_with_total_and_detail_limits() {
+        let tool = search(large_catalog(100));
+        let full = run(&tool, json!({}));
+        assert!(!full.is_error(), "{}", full.content);
+        assert!(
+            full.content.contains("matches 1-8 of 100"),
+            "{}",
+            full.content
+        );
+        assert!(full.content.contains("next_offset: 8"), "{}", full.content);
+        assert!(full.content.contains("plugin-000"), "{}", full.content);
+        assert!(!full.content.contains("plugin-010"), "{}", full.content);
+
+        let summary = run(&tool, json!({"detail": "summary", "limit": 25}));
+        assert!(!summary.is_error(), "{}", summary.content);
+        assert!(
+            summary.content.contains("matches 1-25 of 100"),
+            "{}",
+            summary.content
+        );
+        assert!(
+            summary.content.contains("next_offset: 25"),
+            "{}",
+            summary.content
+        );
+        assert!(
+            !summary.content.contains("parameters:"),
+            "{}",
+            summary.content
+        );
     }
 }
