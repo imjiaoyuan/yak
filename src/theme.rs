@@ -222,6 +222,36 @@ impl Cursor {
         if self.rows_live { "\x1b[?25h" } else { "" }
     }
 
+    /// Save and restore the output cursor while painting the fixed input row.
+    pub fn save_position(&self) -> &'static str {
+        if self.rows_live { "\x1b7" } else { "" }
+    }
+
+    pub fn restore_position(&self) -> &'static str {
+        if self.rows_live { "\x1b8" } else { "" }
+    }
+
+    /// Limit normal output scrolling to the rows above the input bar.
+    pub fn scroll_region(&self, bottom: usize) -> String {
+        if self.rows_live {
+            format!("\x1b[1;{bottom}r")
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn reset_scroll_region(&self) -> &'static str {
+        if self.rows_live { "\x1b[r" } else { "" }
+    }
+
+    pub fn position(&self, row: usize, col: usize) -> String {
+        if self.rows_live {
+            format!("\x1b[{row};{col}H")
+        } else {
+            String::new()
+        }
+    }
+
     /// Move to 1-based column `col` of the current row (`ESC [ n G`).
     pub fn column(&self, col: usize) -> String {
         if !self.rows_live {

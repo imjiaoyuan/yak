@@ -7,7 +7,7 @@ use crate::agent::approval;
 use crate::agent::compact::CompactConfig;
 use crate::agent::{
     AgentOptions, AgentUpdate, ApprovalRequest, ApprovalResponse, RunCallbacks, RunRequest,
-    run_agent,
+    SteerPoint, SteerResult, run_agent,
 };
 use crate::core::threads::{self, StoredTurn, ThreadLock};
 use crate::providers::{Msg, ResolvedModel};
@@ -16,6 +16,7 @@ use crate::providers::{Msg, ResolvedModel};
 /// the preallocated turn id every persisted round under it uses.
 #[derive(Default)]
 struct EventMeta {
+    task_id: Option<String>,
     thread: Option<String>,
     turn: Option<String>,
 }
@@ -407,6 +408,24 @@ impl Session {
         prompt: &str,
         attachments: Vec<crate::providers::Attachment>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_terminal(prompt, attachments, None)
+    }
+
+    pub fn run_task_live(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        input: &crate::term::lineedit::LiveInput,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_terminal(prompt, attachments, Some(input))
+    }
+
+    fn run_task_terminal(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        input: Option<&crate::term::lineedit::LiveInput>,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
         if self.unattended_allow && !self.extensions.has_gate() {
             eprintln!(
                 "{}--approval allow with no gate plugin installed: every tool call runs \
@@ -697,16 +716,52 @@ impl Session {
                 }
             }
         };
-        // the terminal has no live input surface mid-run (the KeyWatcher
-        // swallows everything but the interrupt keys), so nothing can steer
-        let mut no_steering = || None;
-        // esc or ctrl-c during a running task requests a cooperative
-        // interrupt; the watcher is paused around approval prompts, which
-        // read the same stdin
-        let mut watcher = crate::term::lineedit::KeyWatcher::start();
+        let supports_pdf = model.kind == "anthropic";
+        let mut steering = |point| {
+            let Some(input) = input else {
+                return SteerResult::Empty;
+            };
+            if point == SteerPoint::Probe {
+                return if input.has_steering() {
+                    SteerResult::Pending
+                } else {
+                    SteerResult::Empty
+                };
+            }
+            let messages = input.take_steering(point == SteerPoint::Finish);
+            if messages.is_empty() {
+                return SteerResult::Empty;
+            }
+            view.borrow_mut().pause();
+            let p = crate::theme::err();
+            let mut batch = Vec::with_capacity(messages.len());
+            for text in messages {
+                eprintln!("\n{}→ user supplement{}", p.bold, p.reset);
+                eprintln!(
+                    "{}",
+                    crate::core::render_md::wrap_block(
+                        &text,
+                        crate::term::columns().max(20).saturating_sub(2),
+                        2
+                    )
+                );
+                let mut attachments = Vec::new();
+                crate::agent::repl::attach_local_files(&text, &mut attachments, supports_pdf);
+                batch.push((text, attachments));
+            }
+            view.borrow_mut().resume_wait();
+            SteerResult::Messages(batch)
+        };
+        // Approval prompts retain exclusive ownership of stdin, while the
+        // composer's queued messages and unfinished draft remain intact.
+        let start_watcher = || match input {
+            Some(input) => crate::term::lineedit::KeyWatcher::start_with_input(Some(input.clone())),
+            None => crate::term::lineedit::KeyWatcher::start(),
+        };
+        let mut watcher = start_watcher();
         let mut on_approval = |req: ApprovalRequest| {
-            // keystrokes have no meaning while the watcher runs, so stopping
-            // it just hands the terminal back to the approval prompt
+            // Pause the composer and hand stdin exclusively to the approval
+            // prompt. Its saved draft and queued supplements survive.
             watcher.stop();
             // silence the spinner and close the thinking trace so the
             // banner lands on a clean line
@@ -719,7 +774,7 @@ impl Session {
             if !unattended_allow && !matches!(answer, ApprovalResponse::Deny) {
                 *approved_echo.borrow_mut() = Some((req.tool.to_string(), req.preview.to_string()));
             }
-            watcher = crate::term::lineedit::KeyWatcher::start();
+            watcher = start_watcher();
             answer
         };
         let result = self.run_task_core(
@@ -730,7 +785,7 @@ impl Session {
                 on_round_start: &mut || {},
                 on_round_end: &mut |_, _| {},
                 on_approval: &mut on_approval,
-                steer: &mut no_steering,
+                steer: &mut steering,
             },
             &mut |_| {},
             None,
@@ -793,6 +848,7 @@ impl Session {
         view.borrow_mut().terminal_md(2);
         let started = std::time::Instant::now();
         let identity = TaskIdentity {
+            task_id: None,
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),
@@ -925,13 +981,21 @@ impl Session {
     pub fn run_task_streamed_pub(
         &mut self,
         prompt: &str,
+        task_id: &str,
         attachments: Vec<crate::providers::Attachment>,
         wire: &mut dyn FnMut(&serde_json::Value),
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+        steer: &mut dyn FnMut(SteerPoint) -> SteerResult,
     ) -> Result<(), String> {
-        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, true)
-            .map(|_| ())
+        self.run_task_streamed_impl(
+            prompt,
+            attachments,
+            wire,
+            approval_sink,
+            steer,
+            Some(task_id),
+        )
+        .map(|_| ())
     }
 
     /// The `--json` shape of [`Self::run_task_streamed`]: stdout events,
@@ -966,7 +1030,7 @@ impl Session {
         };
         // a one-shot task has no input surface while it runs: nothing
         // can arrive to steer it
-        let mut no_steering = || None;
+        let mut no_steering = |_| SteerResult::Empty;
         self.run_task_streamed(
             prompt,
             attachments,
@@ -982,9 +1046,9 @@ impl Session {
         attachments: Vec<crate::providers::Attachment>,
         wire: &mut dyn FnMut(&serde_json::Value),
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+        steer: &mut dyn FnMut(SteerPoint) -> SteerResult,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
-        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, false)
+        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, None)
     }
 
     fn run_task_streamed_impl(
@@ -993,12 +1057,16 @@ impl Session {
         attachments: Vec<crate::providers::Attachment>,
         wire: &mut dyn FnMut(&serde_json::Value),
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
-        enrich_events: bool,
+        steer: &mut dyn FnMut(SteerPoint) -> SteerResult,
+        task_id: Option<&str>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
         // No KeyWatcher: stdin and approval delivery belong to the caller.
         let wire = std::cell::RefCell::new(wire);
-        let event_meta = std::cell::RefCell::new(EventMeta::default());
+        let enrich_events = task_id.is_some();
+        let event_meta = std::cell::RefCell::new(EventMeta {
+            task_id: task_id.map(str::to_string),
+            ..EventMeta::default()
+        });
         let cwd = self.cwd.clone();
         let mut reasoning = String::new();
         let mut on_update = |update: AgentUpdate| {
@@ -1008,6 +1076,7 @@ impl Session {
             let mut event = event_json(&update);
             if enrich_events {
                 let meta = event_meta.borrow();
+                event["task_id"] = serde_json::json!(meta.task_id);
                 event["thread"] = serde_json::json!(meta.thread);
                 event["turn"] = serde_json::json!(meta.turn);
             }
@@ -1032,18 +1101,26 @@ impl Session {
         );
         match result {
             Ok(outcome) => {
-                wire.borrow_mut()(&serde_json::json!({
+                let mut event = serde_json::json!({
                     "type": "result", "thread": self.conversation_id,
                     "text": &outcome.final_text, "usage": usage_json(outcome.usage.as_ref()),
                     "interrupted": outcome.interrupted,
-                }));
+                });
+                if enrich_events {
+                    event["task_id"] = serde_json::json!(event_meta.borrow().task_id);
+                }
+                wire.borrow_mut()(&event);
                 Ok((outcome, reasoning))
             }
             Err(failure) => {
-                wire.borrow_mut()(&serde_json::json!({
+                let mut event = serde_json::json!({
                     "type": "error", "thread": self.conversation_id,
                     "message": &failure.message, "text": &failure.text,
-                }));
+                });
+                if enrich_events {
+                    event["task_id"] = serde_json::json!(event_meta.borrow().task_id);
+                }
+                wire.borrow_mut()(&event);
                 Err(failure.message)
             }
         }
@@ -1111,7 +1188,14 @@ impl Session {
         // remaining auxiliary billing to that round; anything left after the
         // last round becomes an append-only usage-only turn.
         let pending_billing = std::cell::Cell::new(crate::core::http::Usage::default());
+        let task_id = event_meta
+            .and_then(|meta| meta.borrow().task_id.clone())
+            .unwrap_or_else(crate::core::db::ulid);
+        if let Some(meta) = event_meta {
+            meta.borrow_mut().task_id = Some(task_id.clone());
+        }
         let identity = TaskIdentity {
+            task_id: Some(&task_id),
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),

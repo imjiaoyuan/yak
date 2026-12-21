@@ -281,13 +281,39 @@ pub fn build_body(
     }
     // Build defaults for an explicitly selected effort first. Raw wire
     // options below have the last word, including thinking and max_tokens.
-    if let Some(level) = input.reasoning
-        && let Some(budget) = super::thinking_budget(level)
-    {
-        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-        let max = body["max_tokens"].as_u64().unwrap_or(8192);
-        if max <= budget {
-            body["max_tokens"] = json!(budget + 4096);
+    if let Some(level) = input.reasoning {
+        match super::behavior_option(m, "thinking_style").as_deref() {
+            Some("deepseek") => {
+                body["thinking"] =
+                    json!({"type": if level == "none" { "disabled" } else { "enabled" }});
+                if level != "none" {
+                    body["output_config"] = json!({"effort": level});
+                }
+            }
+            Some("adaptive_toggle") => {
+                body["thinking"] =
+                    json!({"type": if level == "none" { "disabled" } else { "adaptive" }});
+            }
+            Some("adaptive") => {
+                body["thinking"] = json!({"type": "adaptive"});
+                body["output_config"] = json!({"effort": level});
+            }
+            Some("gateway" | "openrouter") => {
+                if level == "none" {
+                    body["thinking"] = json!({"type": "disabled"});
+                } else {
+                    body["output_config"] = json!({"effort": level});
+                }
+            }
+            _ => {
+                if let Some(budget) = super::thinking_budget(level) {
+                    body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    let max = body["max_tokens"].as_u64().unwrap_or(8192);
+                    if max <= budget {
+                        body["max_tokens"] = json!(budget + 4096);
+                    }
+                }
+            }
         }
     }
     super::apply_options(&mut body, &m.options);

@@ -1916,6 +1916,7 @@ def main():
     check_memory_initialization_errors(binary)
     check_unattended_approval(binary)
     check_rpc(binary)
+    check_rpc_midtask_steering(binary)
     check_codex(binary)
     check_plugin_regressions()
     print("e2e smoke passed")
@@ -2169,6 +2170,169 @@ def check_rpc(binary):
         srv.shutdown()
         srv.server_close()
     print("rpc e2e passed (prompt, remote approval+ack, steer, events, history, sessions, models)")
+
+
+
+def check_rpc_midtask_steering(binary):
+    """Steering during inference and a running tool stays in one task."""
+    import queue
+    import threading
+
+    requests = []
+    gates = [threading.Event() for _ in range(6)]
+    seen = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body["messages"])
+            n = len(requests)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def chunk(delta, finish=None):
+                self.wfile.write(b"data: " + json.dumps({"choices": [
+                    {"index": 0, "delta": delta, "finish_reason": finish}]}).encode() + b"\n\n")
+                self.wfile.flush()
+
+            if n == 2:
+                command = ("Start-Sleep -Milliseconds 1100; Write-Output tool-done"
+                           if os.name == "nt" else "sleep 1; echo tool-done")
+                calls = [
+                    {"index": 0, "id": "running-call", "type": "function",
+                     "function": {"name": "bash", "arguments": json.dumps({"command": command})}},
+                    {"index": 1, "id": "stale-call", "type": "function",
+                     "function": {"name": "write", "arguments": json.dumps(
+                         {"path": "stale.txt", "content": "stale"})}},
+                ]
+                chunk({"tool_calls": calls})
+                chunk({}, "tool_calls")
+            else:
+                chunk({"content": f"round {n}"})
+                if n in (1, 3, 5, 6):
+                    assert gates[n-1].wait(20), n
+                chunk({}, "stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="yak-steering-ci-") as tmp:
+            user, work = os.path.join(tmp, "user"), os.path.join(tmp, "work")
+            os.makedirs(user)
+            os.makedirs(work)
+            with open(os.path.join(user, "config.json"), "w") as f:
+                json.dump({"providers": {"mock": {"kind": "openai-compat",
+                    "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                    "api_key": "sk-x", "models": ["m"]}},
+                    "models": {"default": "mock/m"}}, f)
+            proc = subprocess.Popen([binary, "--rpc", "--approval", "allow"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", cwd=work,
+                env={**os.environ, "YAK_USER_PATH": user})
+            output = queue.Queue()
+
+            def read():
+                for line in proc.stdout:
+                    output.put(json.loads(line))
+                output.put(None)
+
+            threading.Thread(target=read, daemon=True).start()
+
+            def expect(predicate):
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    try:
+                        event = output.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    assert event is not None, seen[-8:]
+                    seen.append(event)
+                    if predicate(event):
+                        return event
+                raise AssertionError(seen[-12:])
+
+            def send(kind, ident, message=None, **fields):
+                envelope = {"type": kind, "id": ident, **fields}
+                if message is not None:
+                    envelope["message"] = message
+                proc.stdin.write(json.dumps(envelope) + "\n")
+                proc.stdin.flush()
+                return expect(lambda e: e.get("id") == ident)
+
+            def request_started(n):
+                deadline = time.monotonic() + 20
+                while len(requests) < n and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert len(requests) == n, len(requests)
+
+            try:
+                expect(lambda e: e.get("type") == "session")
+                assert send("prompt", "p", "initial task")["success"]
+                request_started(1)
+                a = send("steer", "s1", "supplement-one", message_id="one")
+                task = a["data"]["task_id"]
+                assert a["data"]["target"] == "current_task", a
+                assert send("steer", "s2", "supplement-two", task_id=task,
+                            attachments=["data:image/png;base64,iVBORw0KGgo="])["success"]
+                assert send("steer", "retry", "supplement-one", message_id="one")["success"]
+                assert send("prompt", "p2", "supplement-three")["data"]["target"] == "current_task"
+                assert send("follow_up", "f", "separate task")["data"]["target"] == "next_task"
+                gates[0].set()
+                expect(lambda e: e.get("type") == "tool_start")
+                assert send("steer", "s3", "new direction: do not create stale.txt",
+                            task_id=task)["success"]
+                request_started(3)
+                gates[2].set()
+                expect(lambda e: e.get("type") == "turn_end")
+                assert send("steer", "s4", "final supplement", task_id=task)["success"]
+                result = expect(lambda e: e.get("type") == "result")
+                assert result["task_id"] == task and result["text"] == "round 4", result
+                assert not os.path.exists(os.path.join(work, "stale.txt"))
+                content = json.dumps(requests[1])
+                assert content.count("supplement-one") == 1, content
+                assert "data:image/png;base64,iVBORw0KGgo=" in content, content
+                assert content.index("supplement-one") < content.index("supplement-two") < content.index("supplement-three")
+                assert "tool-done" in json.dumps(requests[2]) and "new direction" in json.dumps(requests[2])
+                assert "final supplement" in json.dumps(requests[3])
+                assert all(e["task_id"] == task for e in seen if e.get("task_id"))
+                request_started(5)
+                assert not send("steer", "old", "stale steering", task_id=task)["success"]
+                assert send("steer", "old-retry", "supplement-one", message_id="one",
+                            task_id=task)["data"]["task_id"] == task
+                gates[4].set()
+                later = expect(lambda e: e.get("type") == "result")
+                assert later["task_id"] != task, later
+                assert "separate task" in json.dumps(requests[4])
+                assert not send("steer", "idle", "unexpected task")["success"]
+                assert len(requests) == 5
+                assert send("prompt", "cancel-task", "cancel this task")["success"]
+                request_started(6)
+                assert send("steer", "cancel-supplement", "retain this supplement")["success"]
+                assert send("interrupt", "cancel")["success"]
+                gates[5].set()
+                stopped = expect(lambda e: e.get("type") == "result")
+                assert stopped["interrupted"], stopped
+                assert any(e.get("type") == "steer_unprocessed" and
+                           e["message"] == "retain this supplement" for e in seen), seen[-12:]
+                assert len(requests) == 6
+            finally:
+                for gate in gates:
+                    gate.set()
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("rpc mid-task steering e2e passed (batch, deduplication, live tool, final response, task identity)")
 
 
 if __name__ == "__main__":

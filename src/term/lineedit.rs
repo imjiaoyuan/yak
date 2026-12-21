@@ -64,13 +64,24 @@ impl Nav {
 
 pub struct LineEditor {
     history: Vec<String>,
+    draft: String,
+    draft_cursor: usize,
 }
 
 impl LineEditor {
     pub fn new() -> LineEditor {
         LineEditor {
             history: load_history(),
+            draft: String::new(),
+            draft_cursor: 0,
         }
+    }
+
+    /// Recover the unfinished draft from the running-task composer.
+    pub fn restore_draft(&mut self, draft: String, cursor: usize) {
+        self.draft = draft;
+        self.draft_cursor = cursor;
+        self.history = load_history();
     }
 
     /// Read one line with editing. Tab completes bash-style via `completer`:
@@ -99,8 +110,11 @@ impl LineEditor {
         let _ = out.flush();
         let mut line = InputLine::new();
 
-        let mut buf = String::new();
-        let mut cursor = 0usize; // byte offset into buf
+        let mut buf = std::mem::take(&mut self.draft);
+        let mut cursor = self.draft_cursor.min(buf.len());
+        if !buf.is_empty() {
+            line.draw(&mut out, prompt, &buf, cursor, is_command);
+        }
         let mut nav = Nav::live(self.history.len());
         // single-entry kill buffer: ctrl+k/u/w and alt+d/backspace write,
         // ctrl+y pastes it back (it survives submit and clear)
@@ -1613,12 +1627,474 @@ fn clamp_top(sel: usize, len: usize, budget: usize, top: usize) -> usize {
     top
 }
 
-/// Watches stdin during a running task: a bare ESC (0x1b) requests the same
-/// cooperative interrupt as ctrl-c; every other keystroke is swallowed.
-/// There is no input surface while a task runs (no echo, no buffer, no
-/// queue): typing mid-run does nothing, and the next message is composed
-/// after the task ends in the full line editor. Polls with VMIN=0/VTIME=1
-/// so stop() joins within ~100ms; restores cooked mode on the way out.
+/// The REPL's drafts and already-submitted messages outlive a task and any
+/// approval prompt. Only the active watcher reads stdin.
+#[derive(Clone, Default)]
+pub struct LiveInput {
+    state: std::sync::Arc<std::sync::Mutex<LiveInputState>>,
+}
+
+#[derive(Default)]
+struct LiveInputState {
+    draft: String,
+    cursor: usize,
+    pending: std::collections::VecDeque<String>,
+    next_tasks: std::collections::VecDeque<String>,
+    accepting: bool,
+    receipt: String,
+    commands: Vec<String>,
+    history: Vec<String>,
+    history_index: usize,
+    stashed: String,
+}
+
+impl LiveInput {
+    pub fn set_commands(&self, commands: &[String], skills: &[String]) {
+        let mut state = crate::core::sync::lock(&self.state);
+        state.commands = commands.to_vec();
+        state.commands.push("next".into());
+        state
+            .commands
+            .extend(skills.iter().map(|skill| format!("skill:{skill}")));
+    }
+
+    pub fn take_draft(&self) -> (String, usize) {
+        let mut state = crate::core::sync::lock(&self.state);
+        let cursor = std::mem::take(&mut state.cursor);
+        (std::mem::take(&mut state.draft), cursor)
+    }
+
+    pub fn pop(&self) -> Option<String> {
+        crate::core::sync::lock(&self.state).next_tasks.pop_front()
+    }
+
+    pub fn begin_task(&self) {
+        let mut state = crate::core::sync::lock(&self.state);
+        state.accepting = true;
+        state.receipt.clear();
+    }
+
+    pub fn has_steering(&self) -> bool {
+        !crate::core::sync::lock(&self.state).pending.is_empty()
+    }
+
+    /// Finish and submission share this lock: a message accepted by the
+    /// running task is always drained before a normal completion.
+    pub fn take_steering(&self, finishing: bool) -> Vec<String> {
+        let mut state = crate::core::sync::lock(&self.state);
+        if finishing && state.pending.is_empty() && state.accepting {
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            state = crate::core::sync::lock(&self.state);
+            if state.pending.is_empty() {
+                state.accepting = false;
+            }
+        }
+        let messages: Vec<_> = state.pending.drain(..).collect();
+        if !messages.is_empty() {
+            state.receipt = format!("Applying {} supplement(s) to this task", messages.len());
+        }
+        messages
+    }
+
+    /// Cancellation, errors and hard limits leave unprocessed supplements in
+    /// an editable draft. They never silently start an independent task.
+    pub fn end_task(&self) -> usize {
+        let mut state = crate::core::sync::lock(&self.state);
+        state.accepting = false;
+        let count = state.pending.len();
+        if count > 0 {
+            let mut remaining = state.pending.drain(..).collect::<Vec<_>>().join("\n\n");
+            if !state.draft.is_empty() {
+                remaining.push_str("\n\n");
+                remaining.push_str(&state.draft);
+            }
+            state.draft = remaining;
+            state.cursor = state.draft.len();
+        }
+        count
+    }
+}
+
+impl LiveInputState {
+    fn insert(&mut self, text: &str) {
+        self.draft.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.history_index = self.history.len();
+    }
+
+    fn submit(&mut self) {
+        let message = std::mem::take(&mut self.draft);
+        self.cursor = 0;
+        if !message.trim().is_empty() {
+            if record_history(&mut self.history, &message) {
+                append_history(&message);
+            }
+            let text = message.trim();
+            if let Some(next) = text.strip_prefix("/next ") {
+                self.receipt = format!("Next task: {next}");
+                self.next_tasks.push_back(next.to_string());
+            } else if text == "/next" {
+                self.receipt = "Usage: /next <new task>".into();
+            } else if text.starts_with('!')
+                || (text.starts_with('/') && !crate::agent::repl::path_like(text))
+            {
+                self.receipt = format!("Command after task: {text}");
+                self.next_tasks.push_back(message);
+            } else if self.accepting && !crate::core::http::interrupted() {
+                self.receipt = format!("Accepted supplement: {text}");
+                self.pending.push_back(message);
+            } else {
+                self.receipt = "Task finishing; draft retained for the idle prompt".into();
+                self.draft = message;
+                self.cursor = self.draft.len();
+            }
+        }
+        self.history_index = self.history.len();
+        self.stashed.clear();
+    }
+
+    fn previous(&mut self) {
+        if self.history_index == self.history.len() {
+            self.stashed = self.draft.clone();
+        }
+        if self.history_index > 0 {
+            self.history_index -= 1;
+            self.draft = self.history[self.history_index].clone();
+            self.cursor = self.draft.len();
+        }
+    }
+
+    fn next(&mut self) {
+        if self.history_index < self.history.len() {
+            self.history_index += 1;
+            self.draft = self
+                .history
+                .get(self.history_index)
+                .cloned()
+                .unwrap_or_else(|| self.stashed.clone());
+            self.cursor = self.draft.len();
+        }
+    }
+
+    fn backspace(&mut self) {
+        if let Some((start, _)) = self.draft[..self.cursor].char_indices().next_back() {
+            self.draft.replace_range(start..self.cursor, "");
+            self.cursor = start;
+        }
+    }
+
+    fn delete(&mut self) {
+        if let Some(ch) = self.draft[self.cursor..].chars().next() {
+            self.draft
+                .replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
+        }
+    }
+
+    fn left(&mut self) {
+        self.cursor = self.draft[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+    }
+
+    fn right(&mut self) {
+        self.cursor += self.draft[self.cursor..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+    }
+
+    fn complete(&mut self) {
+        if !self.draft.starts_with('/') || self.draft.contains(char::is_whitespace) {
+            return;
+        }
+        let choices: Vec<String> = self
+            .commands
+            .iter()
+            .map(|name| format!("/{name}"))
+            .filter(|name| name.starts_with(&self.draft))
+            .collect();
+        let prefix = common_prefix(&choices);
+        if prefix.len() > self.draft.len() {
+            self.draft = prefix;
+            self.cursor = self.draft.len();
+        }
+    }
+
+    /// One visible line with a horizontally scrolling caret; multiline
+    /// drafts retain their real newlines, represented here by a return glyph.
+    fn receipt_frame(&self, cols: usize) -> String {
+        use crate::core::render_md::char_width;
+        let note = if self.receipt.is_empty() {
+            "Enter: supplement  /next: new task  Esc: cancel"
+        } else {
+            &self.receipt
+        };
+        let mut width = 0;
+        note.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take_while(|&ch| {
+                width += char_width(ch);
+                width < cols
+            })
+            .collect()
+    }
+
+    fn frame(&self, cols: usize) -> String {
+        use crate::core::render_md::char_width;
+        let count = format!("> [{} pending] ", self.pending.len());
+        let prefix = if self.pending.is_empty() || count.len() + 3 > cols {
+            "> ".to_string()
+        } else {
+            count
+        };
+        let limit = cols.saturating_sub(prefix.len() + 2);
+        let printable = |ch: char| {
+            if ch == '\n' {
+                '↵'
+            } else if ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        };
+        let mut before = Vec::new();
+        let mut width = 0;
+        for ch in self.draft[..self.cursor].chars().rev().map(printable) {
+            let w = char_width(ch);
+            if width + w > limit {
+                break;
+            }
+            width += w;
+            before.push(ch);
+        }
+        let mut result = prefix;
+        result.extend(before.into_iter().rev());
+        result.push('▏');
+        for ch in self.draft[self.cursor..].chars().map(printable) {
+            let w = char_width(ch);
+            if width + w > limit {
+                break;
+            }
+            width += w;
+            result.push(ch);
+        }
+        result
+    }
+}
+
+/// Keep the physical cursor in the output scroll region and use a painted
+/// caret inside the reserved last row. Drawing is serialized with the
+/// spinner, lane updates and streamed stdout.
+struct LiveFooter {
+    rows: usize,
+    /// Previously reserved rows can become visible again when the window grows.
+    stale_rows: Vec<usize>,
+}
+
+impl LiveFooter {
+    fn new() -> Option<Self> {
+        use std::io::IsTerminal;
+        if !crate::theme::cursor().rows_live || !std::io::stdout().is_terminal() {
+            return None;
+        }
+        let rows = super::rows();
+        if rows < 5 {
+            return None;
+        }
+        let _guard = crate::core::sync::lock(crate::theme::row_lock());
+        let c = crate::theme::cursor();
+        // Reserve an acknowledgement row and a composer row, even when
+        // the output cursor was already at the terminal bottom.
+        eprint!(
+            "\n\n{}{}{}{}",
+            c.up(2),
+            c.save_position(),
+            c.scroll_region(rows - 2),
+            c.restore_position()
+        );
+        let _ = std::io::stderr().flush();
+        Some(Self {
+            rows,
+            stale_rows: Vec::new(),
+        })
+    }
+
+    fn draw(&mut self, input: &LiveInput) {
+        let (receipt, frame) = {
+            let state = crate::core::sync::lock(&input.state);
+            let cols = super::columns();
+            (state.receipt_frame(cols), state.frame(cols))
+        };
+        let _guard = crate::core::sync::lock(crate::theme::row_lock());
+        let c = crate::theme::cursor();
+        let rows = super::rows().max(5);
+        let margins = if self.rows != rows {
+            for old in [self.rows - 1, self.rows] {
+                if !self.stale_rows.contains(&old) {
+                    self.stale_rows.push(old);
+                }
+            }
+            self.rows = rows;
+            let mut repaint = c.scroll_region(rows - 2);
+            self.stale_rows.retain(|&old| {
+                if old < rows - 1 {
+                    repaint.push_str(&c.position(old, 1));
+                    repaint.push_str(c.clear_line);
+                }
+                old > rows
+            });
+            repaint
+        } else {
+            String::new()
+        };
+        let p = crate::theme::err();
+        eprint!(
+            "{}{}{margins}{}{}{}{receipt}{}{}{}{}{frame}{}{}",
+            c.hide(),
+            c.save_position(),
+            c.position(rows - 1, 1),
+            c.clear_line,
+            p.dim,
+            p.reset,
+            c.position(rows, 1),
+            c.clear_line,
+            p.bold,
+            p.reset,
+            c.restore_position()
+        );
+        let _ = std::io::stderr().flush();
+    }
+}
+
+impl Drop for LiveFooter {
+    fn drop(&mut self) {
+        let _guard = crate::core::sync::lock(crate::theme::row_lock());
+        let c = crate::theme::cursor();
+        eprint!(
+            "{}{}{}{}{}{}{}{}",
+            c.save_position(),
+            c.reset_scroll_region(),
+            c.position(super::rows().saturating_sub(1), 1),
+            c.clear_line,
+            c.position(super::rows(), 1),
+            c.clear_line,
+            c.restore_position(),
+            c.show()
+        );
+        let _ = std::io::stderr().flush();
+    }
+}
+
+/// Reads one complete UTF-8 scalar from the existing raw terminal parser.
+fn live_char(term: &mut RawTerm, b: u8) -> Option<char> {
+    let extra = if b < 0x80 {
+        0
+    } else if b & 0xE0 == 0xC0 {
+        1
+    } else if b & 0xF0 == 0xE0 {
+        2
+    } else {
+        3
+    };
+    let mut bytes = vec![b];
+    for _ in 0..extra {
+        bytes.push(term.next_byte().key()?);
+    }
+    std::str::from_utf8(&bytes).ok()?.chars().next()
+}
+
+/// Handle an input key without ever writing the draft into the output stream.
+fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    if b == 0x03 {
+        crate::core::http::request_interrupt();
+        return;
+    }
+    if b == 0x1b {
+        match term.escape_seq() {
+            Some(Esc::FocusIn) => super::set_focused(true),
+            Some(Esc::FocusOut) => super::set_focused(false),
+            None | Some(Esc::Alone | Esc::Key(27, _) | Esc::Key(99, 5)) => {
+                crate::core::http::request_interrupt()
+            }
+            Some(Esc::PasteStart) => {
+                let mut bytes = Vec::new();
+                let mut idle = 0;
+                while !stop.load(Ordering::Relaxed) && idle < 50 {
+                    match term.next_byte() {
+                        RawByte::Timeout => idle += 1,
+                        RawByte::Key(0x1b) => {
+                            if matches!(term.escape_seq(), Some(Esc::PasteEnd)) {
+                                break;
+                            }
+                        }
+                        RawByte::Key(b'\r') => {
+                            bytes.push(b'\n');
+                            idle = 0;
+                        }
+                        RawByte::Key(ch) if ch >= 0x20 || ch == b'\n' || ch == b'\t' => {
+                            bytes.push(ch);
+                            idle = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                crate::core::sync::lock(&input.state).insert(&String::from_utf8_lossy(&bytes));
+            }
+            Some(key) => {
+                let mut state = crate::core::sync::lock(&input.state);
+                match key {
+                    Esc::Left => state.left(),
+                    Esc::Right => state.right(),
+                    Esc::Home => state.cursor = 0,
+                    Esc::End => state.cursor = state.draft.len(),
+                    Esc::Delete => state.delete(),
+                    Esc::Up => state.previous(),
+                    Esc::Down => state.next(),
+                    Esc::AltEnter | Esc::Key(13, 2 | 3 | 5) => state.insert("\n"),
+                    Esc::Key(13, 1) => state.submit(),
+                    Esc::Key(cp, 1 | 2 | 7) if cp >= 32 => {
+                        if let Some(ch) = char::from_u32(cp) {
+                            state.insert(&ch.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+    let mut state = crate::core::sync::lock(&input.state);
+    match b {
+        b'\r' => state.submit(),
+        b'\n' => state.insert("\n"),
+        b'\t' => state.complete(),
+        0x7f | 0x08 => state.backspace(),
+        0x04 => state.delete(),
+        0x01 => state.cursor = 0,
+        0x05 => state.cursor = state.draft.len(),
+        0x02 => state.left(),
+        0x06 => state.right(),
+        0x10 => state.previous(),
+        0x0e => state.next(),
+        0x15 => {
+            let end = state.cursor;
+            state.draft.replace_range(..end, "");
+            state.cursor = 0;
+        }
+        b if b >= 0x20 => {
+            if let Some(ch) = live_char(term, b) {
+                state.insert(&ch.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Watches stdin during a running task. REPL tasks keep a live composer;
+/// one-shot terminal tasks retain the original interrupt-only watcher.
 pub struct KeyWatcher {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -1626,12 +2102,26 @@ pub struct KeyWatcher {
 
 impl KeyWatcher {
     pub fn start() -> KeyWatcher {
+        Self::start_with_input(None)
+    }
+
+    pub fn start_with_input(input: Option<LiveInput>) -> KeyWatcher {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let Some(mut term) = RawTerm::acquire(1, 0) else {
             return KeyWatcher { stop, handle: None };
         };
         let flag = stop.clone();
+        // Establish the initial scroll margin before the agent starts writing.
+        let mut footer = input.as_ref().and_then(|_| LiveFooter::new());
         let handle = std::thread::spawn(move || {
+            let input = input.filter(|_| footer.is_some());
+            if let Some(input) = &input {
+                let mut state = crate::core::sync::lock(&input.state);
+                state.history = load_history();
+                state.history_index = state.history.len();
+            }
+            let _paste = input.as_ref().map(|_| PasteMode::new());
+            let _kitty = input.as_ref().map(|_| KittyKeys::new());
             // focus reports ride the watcher's own stdin read: the mode is
             // held exactly while this thread reads the terminal, never while
             // a child process owns it
@@ -1639,6 +2129,13 @@ impl KeyWatcher {
             loop {
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
+                }
+                if let (Some(input), Some(footer)) = (&input, footer.as_mut()) {
+                    footer.draw(input);
+                    if let RawByte::Key(b) = term.next_byte() {
+                        live_key(&mut term, input, b, &flag);
+                    }
+                    continue;
                 }
                 match term.next_byte() {
                     RawByte::Timeout => continue,
@@ -1670,8 +2167,8 @@ impl KeyWatcher {
         }
     }
 
-    /// Stop the watcher and join its thread. Keystrokes typed mid-run were
-    /// swallowed by design, so there is nothing to hand back.
+    /// Stop the watcher and restore the full terminal. The composer state
+    /// is owned by the REPL and survives this handoff.
     pub fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
@@ -1701,6 +2198,40 @@ fn plain_read(prompt: &str) -> LineResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_draft_edits_unicode_and_keeps_complete_text_outside_the_viewport() {
+        let mut state = LiveInputState::default();
+        state.insert("补充abc");
+        state.left();
+        state.backspace();
+        state.insert("中");
+        assert_eq!(state.draft, "补充a中c");
+        assert!(state.frame(12).contains('▏'));
+        assert!(crate::core::render_md::cell_width(&state.frame(12)) < 12);
+        assert_eq!(state.draft, "补充a中c");
+    }
+
+    #[test]
+    fn live_steering_drains_in_order_and_leaves_commands_for_the_repl() {
+        let input = LiveInput::default();
+        input.begin_task();
+        {
+            let mut state = crate::core::sync::lock(&input.state);
+            state
+                .pending
+                .extend(["first", "second", "third"].map(str::to_string));
+            state.next_tasks.push_back("/thinking".into());
+            state.draft = "unfinished draft".into();
+            state.cursor = state.draft.len();
+        }
+        assert_eq!(input.take_steering(true), ["first", "second", "third"]);
+        assert!(crate::core::sync::lock(&input.state).accepting);
+        assert!(input.take_steering(true).is_empty());
+        assert!(!crate::core::sync::lock(&input.state).accepting);
+        assert_eq!(input.pop().as_deref(), Some("/thinking"));
+        assert_eq!(input.take_draft().0, "unfinished draft");
+    }
 
     #[test]
     fn enter_breaks_after_a_lone_trailing_backslash() {

@@ -92,7 +92,7 @@ The first run needs a model. Add a provider block to `~/.yak/config.json` by han
 }
 ```
 
-Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds. Install the repository's `providers` plugin and run `/reload`; it owns the `codex` and `gemini` kinds and adds `/login` and `/logout`, including an interactive provider chooser for the table above and ChatGPT sign-in:
+Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. Type `/th`, Tab, Enter to open the active model’s thinking selector, choose with the arrow keys and confirm with Enter. While a task runs, the bottom input row stays available; Enter submits a supplement to the current task, and `/next <task>` explicitly queues a separate task. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds. Install the repository's `providers` plugin and run `/reload`; it owns the `codex` and `gemini` kinds and adds `/login` and `/logout`, including an interactive provider chooser for the table above and ChatGPT sign-in:
 
 ```bash
 mkdir -p ~/.yak/extensions && curl -fsSL https://github.com/imjiaoyuan/yak/archive/refs/heads/main.tar.gz | tar -xz -C ~/.yak/extensions --strip-components=2 "yak-main/extensions/providers"

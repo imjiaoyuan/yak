@@ -95,7 +95,9 @@ impl Renderer {
     fn flush_pending(&mut self) {
         if !self.pending.is_empty() {
             let out = std::mem::take(&mut self.pending);
+            let _guard = crate::core::sync::lock(crate::theme::row_lock());
             print!("{out}");
+            let _ = std::io::stdout().flush();
             self.dangling = !out.ends_with('\n');
             crate::term::screen()
                 .dangling

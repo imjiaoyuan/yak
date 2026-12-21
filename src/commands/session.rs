@@ -208,24 +208,10 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         eprintln!("Warning: {warning}");
     }
 
-    // reasoning effort: CLI > the stored global; invalid values are a hard
-    // error on the CLI and a warning from config
-    let thinking: Option<String> = match args.opt(&["thinking"]) {
-        Some(level) => crate::providers::parse_thinking_level(level)?,
-        None => {
-            let level = settings.default_thinking.clone();
-            match level.as_deref() {
-                Some(level) if crate::providers::is_valid_reasoning_level(level) => {
-                    Some(level.to_string())
-                }
-                Some(level) => {
-                    eprintln!("Warning: invalid thinking '{level}' in config, ignored");
-                    None
-                }
-                None => None,
-            }
-        }
-    };
+    let requested_thinking = args
+        .opt(&["thinking"])
+        .map(str::to_string)
+        .or_else(|| settings.default_thinking.clone());
 
     // extensions: the background connect from the top joins here. A failed
     // extension warns and mounts nothing, never aborting the session. The
@@ -247,7 +233,30 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     extensions.set_required()?;
     if let Some(model) = model.as_mut() {
         extensions.attach_model_provider(model)?;
+        if requested_thinking
+            .as_deref()
+            .is_some_and(|level| !matches!(level, "off" | "default"))
+        {
+            model.refresh_thinking_levels();
+        }
     }
+    let thinking = match requested_thinking.as_deref() {
+        None => None,
+        Some(level) => {
+            let parsed = match model.as_ref().filter(|model| model.has_thinking_profile()) {
+                Some(model) => model.parse_thinking(level),
+                None => crate::providers::parse_thinking_level(level),
+            };
+            match parsed {
+                Ok(value) => value,
+                Err(error) if args.opt(&["thinking"]).is_some() => return Err(error),
+                Err(error) => {
+                    eprintln!("Warning: {error}; using model default");
+                    None
+                }
+            }
+        }
+    };
     let system = crate::agent::system_prompt::build_system_prompt(
         &cwd,
         args.opt(&["system-prompt"]),

@@ -128,7 +128,7 @@ fn failed_usage_fixture(
         vec![],
         &mut |event| events.push(event.clone()),
         &mut |_| ApprovalResponse::Deny,
-        &mut || None,
+        &mut |_| crate::agent::SteerResult::Empty,
     );
     // a recoverable stream succeeds whether it was resent (nothing visible)
     // or continued from its partial answer
@@ -210,6 +210,7 @@ fn persist_test_round(session: &mut Session, messages: &[Msg]) {
         &mut session.branch_parent,
         &mut session.persist_error,
         &TaskIdentity {
+            task_id: None,
             model: session.model.as_ref().expect("test session has a model"),
             cwd: &session.cwd,
             system: session.system.as_deref(),
@@ -1602,6 +1603,7 @@ fn a_branch_parent_is_consumed_once() {
         &mut parent,
         &mut persist_error,
         &TaskIdentity {
+            task_id: None,
             model: &model,
             cwd: &dir,
             system: None,
@@ -2778,7 +2780,7 @@ fn synchronous_compaction_usage_reaches_the_session_total_once() {
             vec![],
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("the compacted task completes");
     server.join().unwrap();

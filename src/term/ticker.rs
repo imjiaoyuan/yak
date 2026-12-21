@@ -117,6 +117,7 @@ impl Ticker {
             // only retract a row this ticker actually wrote: an erase under a
             // settled answer, or on an empty row, is a redraw of its own
             if self.painted.load(std::sync::atomic::Ordering::Relaxed) {
+                let _guard = crate::core::sync::lock(crate::theme::row_lock());
                 eprint!(
                     "{}{}",
                     crate::theme::cursor().clear_line,

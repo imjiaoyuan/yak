@@ -27,6 +27,7 @@ const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const WAIT_OBJECT_0: u32 = 0;
+const KEY_EVENT: u16 = 0x0001;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -35,6 +36,18 @@ unsafe extern "system" {
     fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
     fn ReadConsoleW(h: *mut c_void, buf: *mut u16, len: u32, read: *mut u32, _: *mut c_void)
     -> i32;
+    fn PeekConsoleInputW(
+        h: *mut c_void,
+        record: *mut ConsoleInputRecord,
+        len: u32,
+        read: *mut u32,
+    ) -> i32;
+    fn ReadConsoleInputW(
+        h: *mut c_void,
+        record: *mut ConsoleInputRecord,
+        len: u32,
+        read: *mut u32,
+    ) -> i32;
     fn GetConsoleScreenBufferInfo(h: *mut c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
@@ -61,6 +74,15 @@ struct ConsoleScreenBufferInfo {
     attributes: u16,
     window: SmallRect,
     maximum_window_size: ConsoleCoord,
+}
+
+/// INPUT_RECORD has a WORD event type, natural alignment, and a 16-byte
+/// event union. For KEY_EVENT its first DWORD is the key-down BOOL.
+#[repr(C)]
+struct ConsoleInputRecord {
+    event_type: u16,
+    padding: u16,
+    event: [u32; 4],
 }
 
 /// Win32 raw terminal state.
@@ -114,17 +136,41 @@ impl RawTerm {
     }
 
     fn read_code_unit(&mut self) -> Option<u16> {
-        if unsafe { WaitForSingleObject(self.handle, 100) } != WAIT_OBJECT_0 {
-            return None;
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = 100u32.saturating_sub(start.elapsed().as_millis() as u32);
+            if remaining == 0
+                || unsafe { WaitForSingleObject(self.handle, remaining) } != WAIT_OBJECT_0
+            {
+                return None;
+            }
+            // The wait handle is signaled for every console input record,
+            // including resize, focus and key-up events. ReadConsoleW filters
+            // those records and can then block awaiting an actual character.
+            // Remove non-character events without extending the poll deadline.
+            let mut record = ConsoleInputRecord {
+                event_type: 0,
+                padding: 0,
+                event: [0; 4],
+            };
+            let mut read = 0;
+            if unsafe { PeekConsoleInputW(self.handle, &mut record, 1, &mut read) } == 0
+                || read == 0
+            {
+                return None;
+            }
+            let virtual_key = (record.event[1] >> 16) as u16;
+            let modifier_only = matches!(virtual_key, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
+                && record.event[2] >> 16 == 0;
+            if record.event_type != KEY_EVENT || record.event[0] == 0 || modifier_only {
+                let _ = unsafe { ReadConsoleInputW(self.handle, &mut record, 1, &mut read) };
+                continue;
+            }
+            let mut unit = 0u16;
+            let ok =
+                unsafe { ReadConsoleW(self.handle, &mut unit, 1, &mut read, std::ptr::null_mut()) };
+            return (ok != 0 && read != 0).then_some(unit);
         }
-        let mut unit = 0u16;
-        let mut read = 0u32;
-        let ok =
-            unsafe { ReadConsoleW(self.handle, &mut unit, 1, &mut read, std::ptr::null_mut()) };
-        if ok == 0 || read == 0 {
-            return None;
-        }
-        Some(unit)
     }
 
     fn push_unit(&mut self, unit: u16) -> RawByte {

@@ -26,6 +26,7 @@ import time
 
 PORT = 8199
 seen = {}
+live_release = threading.Event()
 
 
 def write_thread(user_dir, thread_id, cwd, prompt):
@@ -64,6 +65,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         seen["last_model"] = body.get("model")
         seen["last_auth"] = self.headers.get("Authorization")
+        seen["last_effort"] = body.get("reasoning_effort")
         msgs = body.get("messages", [])
         if msgs:
             # the agent appends a volatile `<context>…</context>` budget note
@@ -127,8 +129,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        chunk = {"choices": [{"index": 0, "delta": {"content": "ok from mock"}}]}
-        self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        if (seen.get("prompts") or [None])[-1] == "live composer probe":
+            chunk = {"choices": [{"index": 0, "delta": {"content": "live output above composer\n"}}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+            self.wfile.flush()
+            assert live_release.wait(15), "live composer smoke did not submit input"
+            chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        else:
+            chunk = {"choices": [{"index": 0, "delta": {"content": "ok from mock"}}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
         self.wfile.write(b"data: [DONE]\n\n")
 
     def log_message(self, *a):
@@ -234,7 +244,9 @@ def hand_edited_provider_lane(binary, work, env):
                         "base_url": f"http://127.0.0.1:{PORT}/v1",
                         "api_key": "new-key", "models": ["new-flash"],
                     }},
-                    "models": {"default": "mock/old-flash"},
+                    "models": {"default": "mock/old-flash", "options": {
+                        "mock/new-flash": {"thinking_levels": '["low","high"]'},
+                    }},
                 }, f)
 
             OUT.clear()
@@ -250,7 +262,41 @@ def hand_edited_provider_lane(binary, work, env):
             read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
             assert seen["last_model"] == "new-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer new-key", seen["last_auth"]
+
+            # Frequent effort changes should stay available without switching models.
+            OUT.clear()
+            send(fd, b"/th\t")
+            read_until(fd, rb"/thinking")
+            send(fd, b"\r")
+            read_until(fd, rb"thinking:")
+            read_until(fd, rb"high")
+            send(fd, b"\x1b[B\x1b[B\r")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb">(?:\x1b\[[0-9;]*m)* ")
+            with open(config_path) as f:
+                assert json.load(f)["models"]["thinking"] == "high"
+            OUT.clear()
+            send(fd, b"verify thinking effort\r")
+            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            assert seen["last_model"] == "new-flash"
+            assert seen["last_effort"] == "high", seen["last_effort"]
+
+            # Submit two messages while a tool-free answer is still streaming.
+            # Both must become input to the same running task before it settles.
+            OUT.clear()
+            live_release.clear()
+            send(fd, b"live composer probe\r")
+            read_until(fd, rb"live output above composer")
+            send(fd, b"live supplement one\r")
+            read_until(fd, rb"1 pending")
+            send(fd, b"live supplement two\r")
+            read_until(fd, rb"2 pending")
+            live_release.set()
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
+            assert seen["prompts"][-1] == "live supplement one\n\nlive supplement two"
+            between = out_bytes().split(b"live output above composer", 1)[1].split(b"ok from mock", 1)[0]
+            assert not re.search(rb"\x1b\[1m>\x1b\[0m ", between), "the task returned to idle before steering"
         finally:
+            live_release.set()
             send(fd, b"/exit\r")
             deadline = time.time() + 5
             while time.time() < deadline:
@@ -562,9 +608,12 @@ def main():
     i = screen.find(b"ok from mock")
     assert i != -1, f"no answer on screen: {screen[-400:]!r}"
     assert screen.count(b"ok from mock") == 1, "the answer was reprinted"
+    # The fixed composer paints only the reserved row between DECSC/DECRC.
+    # Those cursor-saved frames do not erase the answer region.
+    answer_region = re.sub(rb"\x1b7.*?(?:\x1b8|$)", b"", screen[i:], flags=re.DOTALL)
     for bad in (b"\x1b[2K", b"\x1b[1A", b"\x1b[J"):
-        assert bad not in screen[i:], (
-            f"the settled answer was redrawn ({bad!r}): {screen[i:][:400]!r}"
+        assert bad not in answer_region, (
+            f"the settled answer was redrawn ({bad!r}): {answer_region[:400]!r}"
         )
 
     # history recall keeps the draft
@@ -756,10 +805,8 @@ def main():
     # the resumed history echoes the stored "ok from mock" and a "> " row
     # of its own, so the boot is settled by the real prompt glyph (bold >
     # followed by reset+space; the history row's ">" carries no reset)
-    # the key watcher keeps draining stdin while the task's trailing UI
-    # (footer, prompt redraw) lands; its stop() joins within ~100ms, so the
-    # lane holds a beat after each round's prompt before typing the next
-    # line — otherwise the first keystroke is swallowed by design
+    # The idle prompt is the barrier after the running composer hands stdin
+    # back to the regular editor.
     read_until_after(fd2, rb"local session marker", rb"\x1b\[1m>\x1b\[0m ")
     OUT.clear()
     for label in (b"second round on the tree", b"third round on the tree"):

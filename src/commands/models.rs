@@ -6,20 +6,15 @@ use crate::core::config;
 
 // interactive wizard — mode → provider → model → thinking depth
 
-/// One selection from the cascade picker: the qualified model id plus the
-/// reasoning-depth outcome. `thinking` is Some(None) when "(model default)"
-/// was picked, None when the depth step was cancelled (keep the current).
+/// The qualified model selected before choosing its thinking effort.
 pub struct ModelChoice {
     pub model: String,
-    pub thinking: Option<Option<String>>,
 }
 
-/// The provider → model → thinking cascade. Cancelling any step returns
-/// None: nothing is switched, nothing is persisted.
+/// The provider → model picker. Cancelling either step returns None.
 pub fn cascade_model_picker(
     extensions: &crate::agent::ext::Extensions,
     current: &str,
-    current_thinking: Option<&str>,
 ) -> Option<ModelChoice> {
     let cfg = config::load();
     if cfg.providers.is_empty() {
@@ -120,32 +115,45 @@ pub fn cascade_model_picker(
         .collect();
     let i = crate::term::lineedit::pick("models:", &items, false)?;
     let mid = ids[i].clone();
-    // step 3: reasoning depth; a cancel keeps the current level
-    let thinking = thinking_picker(current_thinking);
     Some(ModelChoice {
         model: format!("{pname}/{mid}"),
-        thinking,
     })
 }
 
 /// The interactive effort-level picker.
 /// Returns Some(None) when "(model default)" was chosen, None on cancel.
-pub fn thinking_picker(current: Option<&str>) -> Option<Option<String>> {
-    let mut items: Vec<String> = Vec::with_capacity(crate::providers::REASONING_LEVELS.len() + 1);
-    items.push(format!(
-        "(model default){}",
-        if current.is_none() { " ←" } else { "" }
-    ));
-    for level in crate::providers::REASONING_LEVELS {
-        items.push(format!(
-            "{level}{}",
-            if current == Some(*level) { " ←" } else { "" }
-        ));
+pub fn thinking_picker(
+    model: &crate::providers::ResolvedModel,
+    current: Option<&str>,
+) -> Option<Option<String>> {
+    let levels = model.thinking_levels();
+    if levels.is_empty() {
+        eprintln!(
+            "No documented thinking levels for {} (using model default)",
+            model.qualified_id()
+        );
     }
-    let i = crate::term::lineedit::pick("thinking:", &items, false)?;
-    Some(if i == 0 {
-        None
-    } else {
-        Some(items[i].trim_end_matches(" ←").to_string())
-    })
+    let mut choices = vec![None];
+    choices.extend(levels.into_iter().map(Some));
+    // Put the active setting first so Enter alone keeps it.
+    if let Some(index) = choices.iter().position(|level| level.as_deref() == current) {
+        let active = choices.remove(index);
+        choices.insert(0, active);
+    }
+    let items: Vec<String> = choices
+        .iter()
+        .map(|level| {
+            let label = level.as_deref().unwrap_or("(model default)");
+            format!(
+                "{label}{}",
+                if level.as_deref() == current {
+                    " ←"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    let index = crate::term::lineedit::pick("thinking:", &items, false)?;
+    Some(choices[index].clone())
 }

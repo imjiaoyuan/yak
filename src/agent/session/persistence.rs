@@ -12,6 +12,7 @@ pub(super) struct TaskFailure {
 
 /// The per-task facts every round line carries.
 pub(super) struct TaskIdentity<'a> {
+    pub(super) task_id: Option<&'a str>,
     pub(super) model: &'a crate::providers::ResolvedModel,
     pub(super) cwd: &'a std::path::Path,
     /// the assembled system prompt — stamped on the thread's first line only
@@ -55,6 +56,9 @@ pub(super) fn persist_round(
     // and filter conversations by project directory
     let mut turn_options = identity.model.options.clone();
     turn_options.push(("cwd".to_string(), identity.cwd.display().to_string()));
+    if let Some(task_id) = identity.task_id {
+        turn_options.push(("task_id".into(), task_id.into()));
+    }
     let attached: Vec<String> = messages
         .iter()
         .filter_map(|m| match m {
