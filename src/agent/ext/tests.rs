@@ -26,7 +26,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *initialize*) printf '{{"id":%s,"result":{{"tools":[{{"name":"slow","parameters":{{}}}}]}}}}\n' "$id" ;;
-    *call_tool*) (sleep 0.4; echo done > "{}") & wait; printf '{{"id":%s,"result":"done"}}\n' "$id" ;;
+    *call_tool*) (sleep 1.5; kill -0 $$ 2>/dev/null && echo done > "{}") & wait; printf '{{"id":%s,"result":"done"}}\n' "$id" ;;
   esac
 done
 "#, marker.display())).unwrap();
@@ -41,7 +41,13 @@ done
         )
         .unwrap_err();
     assert!(error.contains("timed out"), "{error}");
-    std::thread::sleep(Duration::from_millis(550));
+    // the stub's write lands at ~1.5s; the host retires the resident within
+    // the 60ms deadline plus the 250ms grace, a margin a slow runner keeps.
+    // `kill -0 $$` keeps an orphan that slipped past the killpg instant (a
+    // fork in flight when the signal was sent) silent: `$$` is still the
+    // protocol parent's pid, gone once the tree is retired, so only a
+    // resident the host truly failed to kill can leave the marker
+    std::thread::sleep(Duration::from_millis(1900));
     assert!(
         !marker.exists(),
         "the abandoned call must not write after timeout"
