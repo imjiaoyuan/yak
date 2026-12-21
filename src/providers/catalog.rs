@@ -228,7 +228,54 @@ pub(crate) fn fetch_model_list(
         .collect())
 }
 
-fn fetch_model_page(url: &str, headers: &[(String, String)]) -> Result<Value, String> {
+/// Extract effort capabilities from official model-list metadata.
+pub(super) fn model_thinking_levels(page: &Value, id: &str, source: &str) -> Option<Vec<String>> {
+    let model = page["data"]
+        .as_array()?
+        .iter()
+        .find(|model| model["id"] == id)?;
+    let levels = match source {
+        "deepseek" => &model["effort"]["supported_levels"],
+        "openrouter" => {
+            if model["reasoning"].is_null() {
+                return Some(Vec::new());
+            }
+            let Some(levels) = model["reasoning"].get("supported_efforts") else {
+                return Some(Vec::new());
+            };
+            if levels.is_null() {
+                return Some(
+                    ["minimal", "low", "medium", "high", "xhigh", "max"]
+                        .into_iter()
+                        .chain((model["reasoning"]["mandatory"] != true).then_some("none"))
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
+            levels
+        }
+        "opencode" => &model["capabilities"]["reasoning"]["effort"],
+        "vercel" => &model["reasoning_options"]
+            .as_array()?
+            .iter()
+            .find(|option| option["type"] == "effort")?["values"],
+        _ => return None,
+    };
+    let mut supported: Vec<String> = levels
+        .as_array()?
+        .iter()
+        .map(|level| level.as_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    if source == "deepseek" && !supported.iter().any(|level| level == "none") {
+        supported.insert(0, "none".into());
+    }
+    if source == "openrouter" && model["reasoning"]["mandatory"] == true {
+        supported.retain(|level| level != "none");
+    }
+    Some(supported)
+}
+
+pub(super) fn fetch_model_page(url: &str, headers: &[(String, String)]) -> Result<Value, String> {
     let agent = crate::core::http::short_agent();
     let mut request = agent.get(url);
     for (k, v) in headers {
@@ -256,6 +303,27 @@ pub fn fetch_models(kind: &str, base_url: &str, api_key: &str) -> Result<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_catalog_reports_distinct_effort_levels() {
+        let page = serde_json::json!({"data": [
+            {"id": "deepseek-flash", "effort": {"supported_levels": ["low", "high", "max"]}},
+            {"id": "google/gemini", "reasoning": {"supported_efforts": ["low", "high"], "mandatory": true}},
+            {"id": "claude", "capabilities": {"reasoning": {"effort": ["low", "medium", "high", "xhigh", "max"]}}}
+        ]});
+        assert_eq!(
+            model_thinking_levels(&page, "deepseek-flash", "deepseek").unwrap(),
+            ["none", "low", "high", "max"]
+        );
+        assert_eq!(
+            model_thinking_levels(&page, "google/gemini", "openrouter").unwrap(),
+            ["low", "high"]
+        );
+        assert_eq!(
+            model_thinking_levels(&page, "claude", "opencode").unwrap(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+    }
 
     #[test]
     fn console_protocol_urls_share_the_plan_model_list() {

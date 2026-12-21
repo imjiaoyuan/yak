@@ -25,7 +25,7 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 
 ## The interactive session
 
-Bare `yak` opens the interactive session. Slash commands cover the model and the session: `/model`, `/clear`, `/resume`, `/tree`, `/reload`, … `/help` lists every one, including your skills as `/skill:<name>` and commands installed by plugins (the `providers` plugin adds `/login` and `/logout`). Install the `export` and `status` examples for the `/export` and `/status` surfaces. `!cmd` runs a shell command directly. Tab completes command names and paths (the built-ins, your skills, extension commands and your [prompt templates](#prompt-templates) alike), and a recognized command line is echoed bold as you type it. A slash command and its argument may be separated by any whitespace (spaces, tabs or newlines). A mistyped slash command close to a registered one prints a did-you-mean and sends nothing to the model; a line that opens with a path stays ordinary task text.
+Bare `yak` opens the interactive session. Slash commands cover the model and the session: `/model`, `/thinking`, `/clear`, `/resume`, `/tree`, `/reload`, … `/help` lists every one, including your skills as `/skill:<name>` and commands installed by plugins (the `providers` plugin adds `/login` and `/logout`). Install the `export` and `status` examples for the `/export` and `/status` surfaces. `!cmd` runs a shell command directly. Tab completes command names and paths (the built-ins, your skills, extension commands and your [prompt templates](#prompt-templates) alike), and a recognized command line is echoed bold as you type it. A slash command and its argument may be separated by any whitespace (spaces, tabs or newlines). A mistyped slash command close to a registered one prints a did-you-mean and sends nothing to the model; a line that opens with a path stays ordinary task text.
 
 ### Inspect context occupancy
 
@@ -46,7 +46,7 @@ Rendering is on only for a real terminal: answers stream as markdown with a left
 ```bash
 yak -m deepseek/deepseek-chat "..."        # pick a model for this run
 yak -o temperature=0.2 -o top_p=0.9 "..."  # extra model options
-yak --thinking high "..."                  # off | minimal | low | medium | high | xhigh
+yak --thinking high "..."                  # model-specific: off | none | enabled | minimal | low | medium | high | xhigh | max
 yak -s "you are a Rust reviewer" "..."     # replace the system prompt
 yak --append-system-prompt "be terse" "..."
 yak --tools read,grep "..."                # limit the toolbox (names or * patterns; +name/-name edits the default set)
@@ -54,7 +54,7 @@ yak --max-rounds 20 "..."                  # stop the run after N model rounds (
 yak --json "..."                           # line-delimited events instead of the UI
 ```
 
-`--thinking` maps to `reasoning_effort` on OpenAI-compatible endpoints and to a thinking budget on Anthropic ones. `--max-request-bytes` caps one request body in bytes (32MB by default): lower it when a gateway in front of the model refuses less than the provider documents.
+`--thinking` uses the selected model’s documented effort and wire format. `off` restores the model default; `none` explicitly disables thinking on models that support it. `--max-request-bytes` caps one request body in bytes (32MB by default): lower it when a gateway in front of the model refuses less than the provider documents.
 
 ## Environment variables
 
@@ -350,6 +350,8 @@ Models are named `provider/model`; short aliases can be mapped in the `aliases` 
 Behavior defaults such as reasoning replay, image capability, prompt-cache-key routing and output-schema compatibility are driven by the data profiles in `src/providers/catalog.json` (matching kind/host/model patterns) and can be overridden by provider/model options; core Rust code has no vendor-specific host branches.
 
 `kind` is `openai-compat`, `anthropic` or `responses` in core, plus `gemini` and `codex` supplied by the `providers` plugin (above). For the API-key Responses API, set `kind: "responses"` with `base_url: "https://api.openai.com/v1"`; requests go to `/responses`, and `--no-stream` uses an ordinary JSON response. The Responses adapter accepts images and text attachments. `api_key` can hold the key itself or `${ENV_VAR}` to read it from the environment at request time: either works.
+
+Type `/th`, press Tab and Enter, then use the arrow keys and Enter to select the current model’s thinking depth. Esc cancels. `/thinking <level>` also works. DeepSeek, OpenRouter, OpenCode and Vercel AI Gateway refresh available effort levels from their model catalogs and fall back to the documented preset if unavailable. Unknown models offer the default; configure `models.options["provider/model"].thinking_levels` as a JSON array string for a custom endpoint.
 
 `/model` picks the model (live list, with your saved ones pinned on top of it) and its thinking depth, switches the current session, and saves the global default for future sessions. It lives in the `models` object of config.json. `-m` and `YAK_MODEL` override per run, and `--thinking` beats the stored depth. If the saved model no longer resolves, you get a warning and a fallback.
 

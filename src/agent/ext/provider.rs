@@ -131,6 +131,12 @@ fn provider_object(
     }
     let mut options = serde_json::Map::new();
     for (key, value) in &model.options {
+        if matches!(
+            key.as_str(),
+            "thinking_levels" | "thinking_style" | "thinking_live"
+        ) {
+            continue;
+        }
         options.insert(key.clone(), json!(value));
     }
     Ok(json!({
@@ -554,12 +560,22 @@ impl Extensions {
                 model.options.push((key.clone(), value.clone()));
             }
         }
-        if model.context_window.is_none() {
+        if model.context_window.is_none() || model.kind == "codex" {
             let params = json!({
                 "provider": provider_object(model, &crate::providers::provider_headers(model))?,
             });
             let result = ext.provider_call("model_info", params, ACTION_TIMEOUT)?;
-            if let Some(value) = result.get("context_window")
+            if let Some(levels) = result.get("thinking_levels").and_then(Value::as_array)
+                && levels.iter().all(Value::is_string)
+            {
+                model.options.retain(|(key, _)| key != "thinking_levels");
+                model.options.push((
+                    "thinking_levels".into(),
+                    serde_json::to_string(levels).expect("serializable levels"),
+                ));
+            }
+            if model.context_window.is_none()
+                && let Some(value) = result.get("context_window")
                 && !value.is_null()
             {
                 let window = value.as_u64().filter(|window| *window > 0).ok_or_else(|| {

@@ -126,6 +126,1314 @@
       "options": {
         "auto_prompt_cache_key": "true"
       }
+    },
+    {
+      "hosts": [
+        "api.deepseek.com"
+      ],
+      "model_prefix": "deepseek-flash",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "thinking_style": "deepseek",
+        "thinking_live": "deepseek"
+      }
+    },
+    {
+      "hosts": [
+        "api.deepseek.com"
+      ],
+      "model_prefix": "deepseek-v4",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "thinking_style": "deepseek",
+        "thinking_live": "deepseek"
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "o1",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "o3",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "o4-mini",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.1",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.2",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.3",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.4",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.5",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5-pro",
+      "options": {
+        "thinking_levels": [
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.2-pro",
+      "options": {
+        "thinking_levels": [
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "model_prefix": "gpt-5.4-pro",
+      "options": {
+        "thinking_levels": [
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "chatgpt.com"
+      ],
+      "model_prefix": "gpt-5",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-3-7",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking_style": "budget"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-sonnet-4",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking_style": "budget"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-opus-4",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking_style": "budget"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-haiku-4",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "thinking_style": "budget"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-opus-4-6",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-opus-4-7",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-sonnet-4-6",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-opus-4-8",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-opus-5",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-sonnet-5",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "model_prefix": "claude-haiku-5",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-2.5-pro",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-2.5-flash",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3-pro",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3.1-pro",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3-flash",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3.1-flash",
+      "options": {
+        "thinking_levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3.5",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3.6",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "model_prefix": "gemini-3.8",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "model_prefix": "glm-4.5",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      }
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "model_prefix": "glm-4.6",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      }
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "model_prefix": "glm-4.7",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      }
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "model_prefix": "glm-5",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      }
+    },
+    {
+      "hosts": [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai"
+      ],
+      "model_prefix": "kimi-k2.5",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      },
+      "kinds": [
+        "openai-compat"
+      ]
+    },
+    {
+      "hosts": [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai"
+      ],
+      "model_prefix": "kimi-k2.6",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      },
+      "kinds": [
+        "openai-compat"
+      ]
+    },
+    {
+      "hosts": [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai"
+      ],
+      "model_prefix": "kimi-k2.7",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "toggle"
+      },
+      "kinds": [
+        "openai-compat"
+      ]
+    },
+    {
+      "hosts": [
+        "token-plan.ap-southeast-1.maas.aliyuncs.com",
+        "token-plan.cn-beijing.maas.aliyuncs.com",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com"
+      ],
+      "model_prefix": "qwen3",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "enable_thinking"
+      }
+    },
+    {
+      "hosts": [
+        "token-plan.ap-southeast-1.maas.aliyuncs.com",
+        "token-plan.cn-beijing.maas.aliyuncs.com",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com"
+      ],
+      "model_prefix": "qwen4",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "enable_thinking"
+      }
+    },
+    {
+      "hosts": [
+        "api.groq.com"
+      ],
+      "model_prefix": "openai/gpt-oss",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.groq.com"
+      ],
+      "model_prefix": "qwen/qwen3.8",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.mistral.ai"
+      ],
+      "model_prefix": "mistral-small-2603",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.mistral.ai"
+      ],
+      "model_prefix": "mistral-medium-3-5",
+      "options": {
+        "thinking_levels": [
+          "none",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.mistral.ai"
+      ],
+      "model_prefix": "mistral-large-4",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.mistral.ai"
+      ],
+      "model_prefix": "zai-glm-5-3",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.x.ai"
+      ],
+      "model_prefix": "grok-3-mini",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.x.ai"
+      ],
+      "model_prefix": "grok-4.6",
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high"
+        ]
+      }
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "model_prefix": "gpt-6.3-astra"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "model_prefix": "gpt-5.1-codex"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "model_prefix": "gpt-5.1-codex-max"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": []
+      },
+      "model_prefix": "gpt-5-chat"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": []
+      },
+      "model_prefix": "gpt-5.1-chat"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": []
+      },
+      "model_prefix": "gpt-5.2-chat"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": []
+      },
+      "model_prefix": "gpt-5.3-chat"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": []
+      },
+      "model_prefix": "gpt-5.4-chat"
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "options": {
+        "thinking_levels": []
+      },
+      "model_prefix": "gpt-5.5-chat"
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      },
+      "model_prefix": "claude-fable-5"
+    },
+    {
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      },
+      "model_prefix": "claude-mythos-5"
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "high",
+          "max"
+        ],
+        "thinking_style": "toggle"
+      },
+      "model_prefix": "glm-5.2"
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ],
+        "thinking_style": "toggle"
+      },
+      "model_prefix": "glm-5.3"
+    },
+    {
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ],
+        "thinking_style": "toggle"
+      },
+      "model_prefix": "glm-5.4"
+    },
+    {
+      "hosts": [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "kimi-k3.1-pro",
+      "kinds": [
+        "openai-compat",
+        "responses"
+      ]
+    },
+    {
+      "hosts": [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "kimi-k3",
+      "kinds": [
+        "openai-compat",
+        "responses"
+      ]
+    },
+    {
+      "hosts": [
+        "openrouter.ai"
+      ],
+      "options": {
+        "thinking_style": "openrouter",
+        "thinking_live": "openrouter"
+      }
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_style": "gateway",
+        "thinking_live": "opencode"
+      }
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "deepseek-v4"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "deepseek-flash"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "glm-5.3"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "glm-5.4"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "kimi-k3"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "model_prefix": "claude-opus-5"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "model_prefix": "claude-sonnet-5"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "model_prefix": "claude-haiku-5"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "model_prefix": "gpt-6.3-astra"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "model_prefix": "gpt-5.2"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "model_prefix": "gpt-5.4"
+    },
+    {
+      "hosts": [
+        "opencode.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "model_prefix": "gpt-5.5"
+    },
+    {
+      "hosts": [
+        "api.minimax.io",
+        "api.minimax.cn",
+        "api-us.minimax.io"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "enabled"
+        ],
+        "thinking_style": "adaptive_toggle"
+      },
+      "model_prefix": "minimax-m3"
+    },
+    {
+      "hosts": [
+        "api.minimax.io",
+        "api.minimax.cn",
+        "api-us.minimax.io"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      },
+      "model_prefix": "minimax-m3.1-flash"
+    },
+    {
+      "hosts": [
+        "api.minimax.io",
+        "api.minimax.cn",
+        "api-us.minimax.io"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "thinking_style": "adaptive"
+      },
+      "model_prefix": "minimax-m4"
+    },
+    {
+      "hosts": [
+        "api.minimax.io",
+        "api.minimax.cn",
+        "api-us.minimax.io"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "thinking_style": "deepseek"
+      },
+      "model_prefix": "deepseek-flash"
+    },
+    {
+      "hosts": [
+        "api.cerebras.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "model_prefix": "gpt-oss"
+    },
+    {
+      "hosts": [
+        "api.cerebras.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "inkling-2-small"
+    },
+    {
+      "hosts": [
+        "api.cerebras.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "kimi-k3"
+    },
+    {
+      "hosts": [
+        "api.cerebras.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "model_prefix": "glm-5.3-flash"
+    },
+    {
+      "hosts": [
+        "api.cerebras.ai"
+      ],
+      "options": {
+        "thinking_levels": [
+          "none",
+          "high"
+        ]
+      },
+      "model_prefix": "gemma-4-31b"
+    },
+    {
+      "hosts": [
+        "ai-gateway.vercel.sh"
+      ],
+      "options": {
+        "thinking_style": "gateway",
+        "thinking_live": "vercel"
+      }
+    },
+    {
+      "hosts": [
+        "api.groq.com",
+        "api.cerebras.ai",
+        "localhost",
+        "127.0.0.1"
+      ],
+      "options": {
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "model_prefix": "gpt-oss"
     }
   ],
   "image_heuristics": {

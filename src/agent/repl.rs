@@ -450,12 +450,18 @@ fn compact_surface(names: &[String]) -> String {
 }
 
 const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/clear", "/exit", "/model", "/resume", "/tree", "/reload",
+    "/help",
+    "/clear",
+    "/exit",
+    "/model",
+    "/thinking",
+    "/resume",
+    "/tree",
+    "/reload",
 ];
 
 /// The built-in command summary on the ctrl+o help page.
-const HELP_COMMANDS_LINE: &str =
-    "commands   /model /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
+const HELP_COMMANDS_LINE: &str = "commands   /model /thinking /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
 
 /// Whether the line opens with a path rather than a command name. The first
 /// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
@@ -555,6 +561,7 @@ fn suggest_command(text: &str, commands: &[String]) -> Option<String> {
 fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> Vec<String> {
     let mut lines: Vec<String> = [
         "/model         switch model and thinking effort, saved as the global default",
+        "/thinking      choose the current model's thinking effort (or pass a level)",
         "/resume [ID]   load a past session (id/prefix, or pick)",
         "/tree          jump between branches of this session",
         "/clear         fresh session",
@@ -1057,38 +1064,73 @@ fn repl_command(
                 .as_ref()
                 .map(|m| m.qualified_id())
                 .unwrap_or_default();
-            let Some(choice) = crate::commands::models::cascade_model_picker(
-                &session.extensions,
-                &current,
-                session.thinking.as_deref(),
-            ) else {
+            let Some(choice) =
+                crate::commands::models::cascade_model_picker(&session.extensions, &current)
+            else {
                 return false;
             };
             match session.switch_model(&choice.model) {
-                Ok(()) => {
-                    session.refresh_extension_context();
-                    eprintln!(
-                        "{}model → {}{}",
-                        crate::theme::err().dim,
-                        model_label(session),
-                        crate::theme::err().reset
-                    );
-                }
+                Ok(()) => {}
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return false;
                 }
             }
-            if let Some(thinking) = choice.thinking {
+            let model = session.model.as_mut().expect("switched model");
+            model.refresh_thinking_levels();
+            let previous = session
+                .thinking
+                .as_deref()
+                .filter(|level| model.parse_thinking(level).is_ok());
+            let chosen = crate::commands::models::thinking_picker(model, previous);
+            {
+                let thinking = chosen.unwrap_or_else(|| previous.map(str::to_string));
                 session.thinking = thinking.clone();
                 session.refresh_extension_context();
                 if let Err(e) = crate::core::config::try_set_default_thinking(thinking.as_deref()) {
                     eprintln!("Warning: could not save thinking: {e}");
                 }
             }
+            eprintln!(
+                "{}model → {}{}",
+                crate::theme::err().dim,
+                model_label(session),
+                crate::theme::err().reset
+            );
             // Save the global default; directory memory belongs to extensions.
             if let Err(e) = crate::core::config::try_set_default_model(&choice.model) {
                 eprintln!("Warning: could not save the default: {e}");
+            }
+        }
+        "/thinking" => {
+            let Some(model) = session.model.as_mut() else {
+                eprintln!("No model configured. Use /model first.");
+                return false;
+            };
+            model.refresh_thinking_levels();
+            let selected = if arg.is_empty() {
+                crate::commands::models::thinking_picker(model, session.thinking.as_deref())
+            } else {
+                match model.parse_thinking(arg) {
+                    Ok(level) => Some(level),
+                    Err(error) => {
+                        eprintln!("Error: {error}");
+                        return false;
+                    }
+                }
+            };
+            if let Some(thinking) = selected {
+                session.thinking = thinking;
+                session.refresh_extension_context();
+                if let Err(e) =
+                    crate::core::config::try_set_default_thinking(session.thinking.as_deref())
+                {
+                    eprintln!("Warning: could not save thinking: {e}");
+                }
+                eprintln!(
+                    "thinking → {}",
+                    session.thinking.as_deref().unwrap_or("model default")
+                );
             }
         }
         "/clear" => {
@@ -1563,8 +1605,13 @@ mod tests {
     }
 
     #[test]
-    fn expanded_help_omits_removed_thinking_command() {
-        assert!(!HELP_COMMANDS_LINE.contains("/thinking"));
+    fn thinking_tab_completion_uses_the_builtin_command() {
+        assert_eq!(completions("/th", &[], "."), vec!["/thinking".to_string()]);
+    }
+
+    #[test]
+    fn expanded_help_includes_thinking_command() {
+        assert!(HELP_COMMANDS_LINE.contains("/thinking"));
         for kept in ["/model", "/resume", "/tree", "/clear", "/reload", "/exit"] {
             assert!(HELP_COMMANDS_LINE.contains(kept), "{kept} should be listed");
         }
@@ -1615,11 +1662,13 @@ mod tests {
             .collect();
         for gone in [
             "memory", "init", "settings", "tools", "ask", "quit", "mcp", "skills", "name",
-            "thinking", "compact",
+            "compact",
         ] {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
-        for kept in ["model", "resume", "clear", "reload", "tree", "help", "exit"] {
+        for kept in [
+            "model", "thinking", "resume", "clear", "reload", "tree", "help", "exit",
+        ] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }
     }

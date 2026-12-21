@@ -64,6 +64,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         seen["last_model"] = body.get("model")
         seen["last_auth"] = self.headers.get("Authorization")
+        seen["last_effort"] = body.get("reasoning_effort")
         msgs = body.get("messages", [])
         if msgs:
             # the agent appends a volatile `<context>…</context>` budget note
@@ -234,7 +235,9 @@ def hand_edited_provider_lane(binary, work, env):
                         "base_url": f"http://127.0.0.1:{PORT}/v1",
                         "api_key": "new-key", "models": ["new-flash"],
                     }},
-                    "models": {"default": "mock/old-flash"},
+                    "models": {"default": "mock/old-flash", "options": {
+                        "mock/new-flash": {"thinking_levels": '["low","high"]'},
+                    }},
                 }, f)
 
             OUT.clear()
@@ -250,6 +253,23 @@ def hand_edited_provider_lane(binary, work, env):
             read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
             assert seen["last_model"] == "new-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer new-key", seen["last_auth"]
+
+            # Frequent effort changes should stay available without switching models.
+            OUT.clear()
+            send(fd, b"/th\t")
+            read_until(fd, rb"/thinking")
+            send(fd, b"\r")
+            read_until(fd, rb"thinking:")
+            read_until(fd, rb"high")
+            send(fd, b"\x1b[B\x1b[B\r")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb">(?:\x1b\[[0-9;]*m)* ")
+            with open(config_path) as f:
+                assert json.load(f)["models"]["thinking"] == "high"
+            OUT.clear()
+            send(fd, b"verify thinking effort\r")
+            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            assert seen["last_model"] == "new-flash"
+            assert seen["last_effort"] == "high", seen["last_effort"]
         finally:
             send(fd, b"/exit\r")
             deadline = time.time() + 5
