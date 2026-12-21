@@ -503,7 +503,17 @@ done
             .text,
         "alive"
     );
-    // the child exited after answering: the next call must respawn it
+    // wait until the child has actually exited: the next call is a fresh
+    // dispatch whose pre-dispatch check revives the resident (an uncertain
+    // in-flight failure is never replayed)
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ext.is_alive() {
+        assert!(
+            Instant::now() < deadline,
+            "the stub should exit after its reply"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let out = ext.call_tool("ping", &json!({}), None, None, &mut |_| {});
     assert_eq!(out.unwrap().text, "alive", "respawned, not an error");
     let n: u32 = std::fs::read_to_string(&counter)
@@ -512,6 +522,251 @@ done
         .parse()
         .unwrap();
     assert!(n >= 2, "the script must have run twice, saw {n}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An eager tool call that dies after dispatch is reported, never respawned
+/// and replayed: the side effect may already have happened.
+#[cfg(unix)]
+#[test]
+fn an_eager_tool_call_that_dies_without_a_reply_is_not_replayed() {
+    let dir = crate::core::testutil::scratch_dir("ext-eager-no-replay");
+    let started = dir.join("started");
+    let effect = dir.join("effect");
+    let script = dir.join("helper");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf 'x\n' >> '{started}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"tools":[{{"name":"ping","parameters":{{}}}}]}}}}\n' "$id" ;;
+    *call_tool*) printf 'x\n' >> '{effect}'; exit 0 ;;
+  esac
+done
+"#,
+            started = started.display(),
+            effect = effect.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ext = connect_stub(&script);
+    let err = ext
+        .call_tool("ping", &json!({}), None, None, &mut |_| {})
+        .unwrap_err();
+    assert!(err.contains("not retried"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap().lines().count(),
+        1,
+        "no replay spawn"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&effect).unwrap().lines().count(),
+        1,
+        "the effect ran exactly once"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Slash commands can have side effects too; an uncertain failure is not
+/// replayed into a second execution.
+#[cfg(unix)]
+#[test]
+fn a_command_that_dies_without_a_reply_is_not_replayed() {
+    let dir = crate::core::testutil::scratch_dir("ext-command-no-replay");
+    let started = dir.join("started");
+    let effect = dir.join("effect");
+    let script = dir.join("commander");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf 'x\n' >> '{started}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *run_command*) printf 'x\n' >> '{effect}'; exit 0 ;;
+  esac
+done
+"#,
+            started = started.display(),
+            effect = effect.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ext = connect_stub(&script);
+    let err = ext.run_command("go", "", None).unwrap_err();
+    assert!(err.contains("not retried"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap().lines().count(),
+        1,
+        "no replay spawn"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&effect).unwrap().lines().count(),
+        1,
+        "the command ran exactly once"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Interpreting event hooks are dispatched once as well: a hook that crashes
+/// after taking effect must fall open/closed by its policy, not replay.
+#[cfg(unix)]
+#[test]
+fn an_event_hook_that_dies_without_a_reply_is_not_replayed() {
+    let dir = crate::core::testutil::scratch_dir("ext-event-no-replay");
+    let started = dir.join("started");
+    let effect = dir.join("effect");
+    let script = dir.join("hooked");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf 'x\n' >> '{started}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["tool_call"],"gate":true}}}}\n' "$id" ;;
+    *tool_call*) printf 'x\n' >> '{effect}'; exit 0 ;;
+  esac
+done
+"#,
+            started = started.display(),
+            effect = effect.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ext = connect_stub(&script);
+    let err = ext.fire("tool_call", &json!({"tool": "x"})).unwrap_err();
+    assert!(err.contains("not retried"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap().lines().count(),
+        1,
+        "no replay spawn"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&effect).unwrap().lines().count(),
+        1,
+        "the hook ran exactly once"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model_request reply is a real JSONL frame: a pipe reader receives one
+/// newline-terminated line and can parse it.
+#[cfg(unix)]
+#[test]
+fn a_model_request_reply_is_newline_terminated_on_a_real_pipe() {
+    struct EchoBackend;
+    impl crate::providers::ProviderBackend for EchoBackend {
+        fn wire(&self) -> crate::providers::ProviderWire {
+            crate::providers::ProviderWire::Native
+        }
+        fn prepare(
+            &self,
+            _model: &crate::providers::ResolvedModel,
+            _input: &crate::providers::PromptInput,
+            _stream: bool,
+            _extra: &[(String, String)],
+            _stale: bool,
+        ) -> Result<crate::providers::PreparedResponse, String> {
+            Err("unused".into())
+        }
+        fn stream_native(
+            &self,
+            _model: &crate::providers::ResolvedModel,
+            _input: &crate::providers::PromptInput,
+            _stream: bool,
+            _extra: &[(String, String)],
+            on_event: &mut dyn FnMut(crate::core::http::Event),
+        ) -> Result<(), String> {
+            let usage = crate::core::http::Usage {
+                input: 5,
+                output: 2,
+                cached: 1,
+                cached_write: 0,
+            };
+            on_event(crate::core::http::Event::Delta("pong".into()));
+            on_event(crate::core::http::Event::Usage(usage));
+            on_event(crate::core::http::Event::Done {
+                usage: Some(usage),
+                stop: crate::core::http::StopReason::Stop,
+            });
+            Ok(())
+        }
+    }
+    let dir = crate::core::testutil::scratch_dir("ext-model-request-jsonl");
+    let raw = dir.join("reply.raw");
+    let script = write_stub_extension(
+        "requester",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '{{"id":%s,"result":{{}}}}\n' "$id"
+      printf '{{"id":"m1","type":"model_request","v":1,"params":{{"prompt":"hi"}}}}\n'
+      IFS= read -r reply
+      printf '%s\n' "$reply" > "{}"
+      ;;
+  esac
+done
+"#,
+            raw.display()
+        ),
+    );
+    let mut model = crate::providers::testutil::model("stub");
+    model.backend = Some(Arc::new(EchoBackend));
+    let cell = empty_model_cell();
+    crate::core::sync::lock(&cell).model = Some(model);
+    let ext = connect_stub_manifest(
+        &script,
+        test_host_context(),
+        &cell,
+        Some(ExtManifest {
+            model: true,
+            ..Default::default()
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let text = loop {
+        if let Ok(text) = std::fs::read_to_string(&raw)
+            && !text.is_empty()
+        {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "model_request reply never arrived newline-terminated"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        text.ends_with('\n'),
+        "reply must end with a newline: {text:?}"
+    );
+    assert_eq!(text.lines().count(), 1, "exactly one JSONL frame: {text:?}");
+    let reply: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(reply["id"], "m1", "{reply}");
+    assert_eq!(reply["result"]["text"], "pong", "{reply}");
+    assert_eq!(reply["result"]["usage"]["input"], 5, "{reply}");
+    assert_eq!(reply["result"]["usage"]["output"], 2, "{reply}");
+    let usage = crate::core::sync::lock(&cell).usage;
+    assert_eq!(usage.input, 5);
+    assert_eq!(usage.output, 2);
+    assert_eq!(usage.cached, 1);
+    drop(ext);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -765,23 +1020,62 @@ pub(crate) fn connect_stub(path: &Path) -> Arc<Ext> {
 
 #[cfg(unix)]
 pub(crate) fn connect_stub_ctx(path: &Path, context: Arc<Mutex<Value>>) -> Arc<Ext> {
+    connect_stub_manifest(path, context, &empty_model_cell(), None)
+}
+
+#[cfg(unix)]
+pub(crate) fn connect_stub_manifest(
+    path: &Path,
+    context: Arc<Mutex<Value>>,
+    model: &ModelCell,
+    manifest: Option<ExtManifest>,
+) -> Arc<Ext> {
     let entry = ResidentFile {
         name: path.file_stem().unwrap().to_str().unwrap().to_string(),
         python: false,
         path: path.to_path_buf(),
         sidecar: None,
-        manifest: None,
+        manifest,
     };
-    let mut ext = connect_one(&entry, std::sync::Arc::clone(&context), &empty_model_cell());
+    let mut ext = connect_one(&entry, std::sync::Arc::clone(&context), model);
     for _ in 0..20 {
         let busy = matches!(crate::core::sync::lock(&ext.state).as_ref(), Err(e) if e.contains("Text file busy"));
         if !busy {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        ext = connect_one(&entry, std::sync::Arc::clone(&context), &empty_model_cell());
+        ext = connect_one(&entry, std::sync::Arc::clone(&context), model);
     }
     ext
+}
+
+/// A ready one-extension host with a model attached and `model_request`
+/// allowed, for session accounting tests.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn model_request_stub_host(
+    name: &str,
+    body: &str,
+    model: crate::providers::ResolvedModel,
+) -> Extensions {
+    let cell = empty_model_cell();
+    crate::core::sync::lock(&cell).model = Some(model);
+    let path = write_stub_extension(name, body);
+    let ext = connect_stub_manifest(
+        &path,
+        test_host_context(),
+        &cell,
+        Some(ExtManifest {
+            model: true,
+            ..Default::default()
+        }),
+    );
+    Extensions {
+        model: cell,
+        context: test_host_context(),
+        exts: vec![ext],
+        script_tools: Vec::new(),
+    }
 }
 
 /// Connect a resident that advertises `tool_call` (as a gate when `gate`)
@@ -2277,12 +2571,28 @@ fn sidecar_model_access_is_an_explicit_boolean_declaration() {
 #[test]
 fn model_requests_fail_loudly_without_a_declaration_or_a_model() {
     let cell = empty_model_cell();
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let writer = proto::Outbound::new();
+    let next_reply = || -> serde_json::Value {
+        let line = writer.pop().expect("a validation reply is written");
+        assert!(
+            line.ends_with('\n'),
+            "reply is newline-terminated: {line:?}"
+        );
+        serde_json::from_str(line.trim()).unwrap()
+    };
 
     // no manifest declaration: the request is refused even with a model
-    *crate::core::sync::lock(&cell) = Some(crate::providers::testutil::model("openai-compat"));
-    handle_model_request(&cell, false, &json!("r1"), &json!({"prompt": "hi"}), &tx);
-    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    crate::core::sync::lock(&cell).model = Some(crate::providers::testutil::model("openai-compat"));
+    let cancels = ModelCancels::default();
+    handle_model_request(
+        &cell,
+        false,
+        &json!("r1"),
+        &json!({"prompt": "hi"}),
+        &writer,
+        &cancels,
+    );
+    let reply = next_reply();
     assert_eq!(reply["id"], "r1");
     assert!(
         reply["error"].as_str().unwrap().contains("\"model\": true"),
@@ -2292,9 +2602,16 @@ fn model_requests_fail_loudly_without_a_declaration_or_a_model() {
 
     // declared but no model attached: a session without a model has
     // nothing to run the round on
-    *crate::core::sync::lock(&cell) = None;
-    handle_model_request(&cell, true, &json!("r2"), &json!({"prompt": "hi"}), &tx);
-    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    crate::core::sync::lock(&cell).model = None;
+    handle_model_request(
+        &cell,
+        true,
+        &json!("r2"),
+        &json!({"prompt": "hi"}),
+        &writer,
+        &cancels,
+    );
+    let reply = next_reply();
     assert_eq!(reply["id"], "r2");
     assert!(
         reply["error"].as_str().unwrap().contains("no model"),
@@ -2303,9 +2620,9 @@ fn model_requests_fail_loudly_without_a_declaration_or_a_model() {
     );
 
     // declared with a model but no prompt: named argument error
-    *crate::core::sync::lock(&cell) = Some(crate::providers::testutil::model("openai-compat"));
-    handle_model_request(&cell, true, &json!("r3"), &json!({}), &tx);
-    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    crate::core::sync::lock(&cell).model = Some(crate::providers::testutil::model("openai-compat"));
+    handle_model_request(&cell, true, &json!("r3"), &json!({}), &writer, &cancels);
+    let reply = next_reply();
     assert_eq!(reply["id"], "r3");
     assert!(
         reply["error"].as_str().unwrap().contains("prompt"),
@@ -3406,11 +3723,30 @@ fn lazy_handshake_must_match_the_manifest_exactly() {
             }),
             "pure-tool plugin",
         ),
+        (
+            "timeout",
+            json!({"tools": [{
+                "name": "echo",
+                "description": "echo text",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"]
+                },
+                "tier": "read",
+                "timeout_secs": 120
+            }]}),
+            "timeout_secs",
+        ),
     ];
     for (name, handshake, expected) in cases {
         std::fs::create_dir(dir.join(name)).unwrap();
         let case = dir.join(name);
-        write_lazy_resident(&case, "helper", &handshake, &lazy_echo_decl("read"));
+        let mut declaration = lazy_echo_decl("read");
+        if name == "timeout" {
+            declaration["tools"][0]["timeout_secs"] = json!(600);
+        }
+        write_lazy_resident(&case, "helper", &handshake, &declaration);
         let host = lazy_host(&case);
         let tools = mounted_tools(&host);
         let out = call_tool(
@@ -3425,6 +3761,30 @@ fn lazy_handshake_must_match_the_manifest_exactly() {
             out.content
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lazy verification checks the call contract (schema, tier, timeout); a
+/// harmless description difference between manifest and runtime handshake
+/// does not refuse activation.
+#[cfg(unix)]
+#[test]
+fn lazy_description_drift_is_not_rejected() {
+    let dir = crate::core::testutil::scratch_dir("ext-lazy-description");
+    let mut handshake = lazy_echo_meta("read", "string");
+    handshake["description"] = json!("runtime wording");
+    let mut declaration = lazy_echo_decl("read");
+    declaration["tools"][0]["description"] = json!("manifest wording");
+    write_lazy_resident(&dir, "helper", &json!({"tools": [handshake]}), &declaration);
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let out = call_tool(
+        tool_named(&tools, "extension_call"),
+        json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
+        &dir,
+    );
+    assert!(!out.is_error(), "{}", out.content);
+    assert_eq!(out.content, "lazy result");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4123,4 +4483,681 @@ done
         "a sole timed-out stream must retire the connection"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Queue ceilings are explicit and nonblocking: ordinary frames fill only
+/// the unreserved budget, control frames still have headroom, and an
+/// oversized frame is refused before it can be queued.
+#[test]
+fn outbound_queue_bounds_frames_bytes_and_reserves_control_headroom() {
+    let outbound = proto::Outbound::new();
+    let normal_max = proto::MAX_OUTBOUND_FRAMES - 8;
+    for i in 0..normal_max {
+        outbound.push(format!("{{\"n\":{i}}}\n")).unwrap();
+    }
+    let full = outbound.push("{\"n\":1}\n".to_string()).unwrap_err();
+    assert!(full.contains("queue exceeded"), "{full}");
+    outbound
+        .push_control(interrupt_frame(7))
+        .expect("control frames use the reserved headroom");
+    for _ in 0..7 {
+        outbound
+            .push_control("{\"type\":\"interrupt\"}\n".to_string())
+            .unwrap();
+    }
+    let saturated = outbound
+        .push_control("{\"type\":\"interrupt\"}\n".to_string())
+        .unwrap_err();
+    assert!(saturated.contains("queue exceeded"), "{saturated}");
+
+    let oversized = format!("{}\n", "x".repeat(proto::MAX_OUTBOUND_FRAME_BYTES + 1));
+    let error = proto::Outbound::new().push(oversized).unwrap_err();
+    assert!(error.contains("byte limit"), "{error}");
+}
+
+/// A provider stream that floods past the bounded per-request queue fails
+/// loudly without blocking the reader, and its interrupt frame still reaches
+/// the plugin.
+#[cfg(unix)]
+#[test]
+fn provider_event_queue_overflow_fails_request_loudly_without_blocking_reader() {
+    let dir = crate::core::testutil::scratch_dir("ext-pending-overflow");
+    let marker = dir.join("interrupted");
+    let script = write_stub_extension(
+        "flooder",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"tools":[]}}}}\n' "$id" ;;
+    *'"tag":"flood"'*)
+      i=0
+      while [ "$i" -lt 300 ]; do
+        printf '{{"type":"provider_event","v":1,"id":%s,"event":{{"type":"text","text":"x"}}}}\n' "$id"
+        i=$((i + 1))
+      done
+      printf '{{"id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *interrupt*) printf '%s\n' "$line" > "{}" ;;
+  esac
+done
+"#,
+            marker.display()
+        ),
+    );
+    let ext = connect_stub(&script);
+    let id = next_id();
+    let mut events = 0;
+    let error = ext
+        .request_stream(
+            &json!({"id": id, "type": "stream", "tag": "flood"}),
+            Duration::from_secs(5),
+            &mut |_| {
+                events += 1;
+                std::thread::sleep(Duration::from_millis(150));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        events <= 2,
+        "the overflow must stop delivery quickly: {events}"
+    );
+    assert!(
+        error.contains("provider event queue exceeded"),
+        "the failure must name the bounded queue: {error}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the overflow must still interrupt the plugin"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An oversized stdout frame from an idle resident retires and reaps the
+/// child promptly, without waiting for a next call or the shutdown grace.
+#[cfg(unix)]
+#[test]
+fn oversized_frame_retires_an_idle_resident_promptly() {
+    let dir = crate::core::testutil::scratch_dir("ext-oversized-retire");
+    let pidfile = dir.join("pid");
+    let script = write_stub_extension(
+        "huge",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$$" > "{}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '{{"id":%s,"result":{{}}}}\n' "$id"
+      head -c 1048577 /dev/zero | tr '\0' x
+      sleep 30
+      ;;
+  esac
+done
+"#,
+            pidfile.display()
+        ),
+    );
+    let ext = connect_stub(&script);
+    let pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the oversized frame must retire the child promptly"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!ext.is_alive(), "the retired connection is marked dead");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Observational delivery never synchronously respawns a dead optional
+/// resident; it is a bounded best-effort send to a live connection.
+#[cfg(unix)]
+#[test]
+fn observational_event_does_not_respawn_a_dead_optional_resident() {
+    let dir = crate::core::testutil::scratch_dir("ext-emit-no-respawn");
+    let starts = dir.join("starts");
+    let script = write_stub_extension(
+        "observer",
+        &format!(
+            r#"#!/bin/sh
+printf 'start\n' >> "{}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"events":["agent_start"]}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            starts.display()
+        ),
+    );
+    let ext = connect_stub(&script);
+    {
+        let mut guard = crate::core::sync::lock(&ext.conn);
+        let conn = guard.as_mut().unwrap();
+        let mut child = crate::core::sync::lock(&conn.child);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(!ext.is_alive());
+    let before = line_count(&starts);
+    let started = Instant::now();
+    let error = ext.emit("agent_start", &json!({})).unwrap_err();
+    assert!(error.contains("not running"), "{error}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(line_count(&starts), before, "emit must not respawn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(unix)]
+struct GateBackend {
+    started: Gate,
+    release: Gate,
+    usage: crate::core::http::Usage,
+}
+
+#[cfg(unix)]
+impl crate::providers::ProviderBackend for GateBackend {
+    fn wire(&self) -> crate::providers::ProviderWire {
+        crate::providers::ProviderWire::Native
+    }
+    fn prepare(
+        &self,
+        _model: &crate::providers::ResolvedModel,
+        _input: &crate::providers::PromptInput,
+        _stream: bool,
+        _extra: &[(String, String)],
+        _stale: bool,
+    ) -> Result<crate::providers::PreparedResponse, String> {
+        Err("unused".into())
+    }
+    fn stream_native(
+        &self,
+        _model: &crate::providers::ResolvedModel,
+        _input: &crate::providers::PromptInput,
+        _stream: bool,
+        _extra: &[(String, String)],
+        on_event: &mut dyn FnMut(crate::core::http::Event),
+    ) -> Result<(), String> {
+        let (started_lock, started_cv) = &*self.started;
+        {
+            let mut started = crate::core::sync::lock(started_lock);
+            *started = true;
+            started_cv.notify_all();
+        }
+        let (release_lock, release_cv) = &*self.release;
+        let mut released = crate::core::sync::lock(release_lock);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !*released {
+            if crate::core::http::interrupted() {
+                return Err("interrupted".into());
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            let (guard, timeout) = release_cv.wait_timeout(released, wait).unwrap();
+            released = guard;
+            if timeout.timed_out() && Instant::now() >= deadline {
+                return Err("test gate timed out".into());
+            }
+        }
+        on_event(crate::core::http::Event::Delta("gated".into()));
+        on_event(crate::core::http::Event::Usage(self.usage));
+        on_event(crate::core::http::Event::Done {
+            usage: Some(self.usage),
+            stop: crate::core::http::StopReason::Stop,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn gated_backend() -> (Arc<GateBackend>, Gate, Gate) {
+    let started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    (
+        Arc::new(GateBackend {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            usage: crate::core::http::Usage {
+                input: 7,
+                output: 3,
+                cached: 2,
+                cached_write: 0,
+            },
+        }),
+        started,
+        release,
+    )
+}
+
+#[cfg(unix)]
+fn release_gate(gate: &(Mutex<bool>, std::sync::Condvar)) {
+    *crate::core::sync::lock(&gate.0) = true;
+    gate.1.notify_all();
+}
+
+/// A slow `model_request` runs off the reader thread: the resident can still
+/// answer an unrelated `call_tool` while the model worker waits.
+#[cfg(unix)]
+#[test]
+fn model_request_worker_keeps_the_reader_responsive() {
+    let dir = crate::core::testutil::scratch_dir("ext-model-responsive");
+    let raw = dir.join("reply");
+    let script = write_stub_extension(
+        "responsive",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '{{"id":%s,"result":{{"tools":[{{"name":"ping","parameters":{{}}}}]}}}}\n' "$id"
+      printf '{{"id":"m1","type":"model_request","v":1,"params":{{"prompt":"slow"}}}}\n'
+      ;;
+    *call_tool*) printf '{{"id":%s,"result":"pong"}}\n' "$id" ;;
+    *'"id":"m1"'*) printf '%s\n' "$line" > "{}" ;;
+  esac
+done
+"#,
+            raw.display()
+        ),
+    );
+    let (backend, started, release) = gated_backend();
+    let mut model = crate::providers::testutil::model("stub");
+    model.backend = Some(backend);
+    let cell = empty_model_cell();
+    crate::core::sync::lock(&cell).model = Some(model);
+    let ext = connect_stub_manifest(
+        &script,
+        test_host_context(),
+        &cell,
+        Some(ExtManifest {
+            model: true,
+            ..Default::default()
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !*crate::core::sync::lock(&started.0) {
+        assert!(Instant::now() < deadline, "model worker never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let began = Instant::now();
+    let reply = ext
+        .call_tool(
+            "ping",
+            &json!({}),
+            None,
+            Some(Duration::from_secs(1)),
+            &mut |_| {},
+        )
+        .expect("the reader must answer while the model worker runs");
+    assert_eq!(reply.text, "pong");
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "call_tool waited on the model worker: {:?}",
+        began.elapsed()
+    );
+    release_gate(&release);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let text = loop {
+        if let Ok(text) = std::fs::read_to_string(&raw)
+            && !text.is_empty()
+        {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "model_request reply never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let reply: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(reply["result"]["text"], "gated", "{reply}");
+    assert_eq!(reply["result"]["usage"]["input"], 7, "{reply}");
+    assert_eq!(crate::core::sync::lock(&cell).usage.input, 7);
+    drop(ext);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A timed-out round over real HTTP is closed at the socket: the mock
+/// server sees the client disconnect without waiting for a network timeout,
+/// and the worker slot is released.
+#[test]
+fn model_request_timeout_closes_the_rounds_sockets() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        crate::core::testutil::read_request(&mut conn);
+        // one delta, then a stream that never finishes
+        let _ = conn.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+              data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n",
+        );
+        let _ = conn.flush();
+        let mut byte = [0u8; 1];
+        loop {
+            match conn.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+    let mut model = crate::providers::testutil::model("openai-compat");
+    model.base_url = format!("http://{addr}/v1");
+    let cell = empty_model_cell();
+    crate::core::sync::lock(&cell).model = Some(model);
+    let writer = proto::Outbound::new();
+    let cancels = ModelCancels::default();
+    super::handle_model_request_with_timeout(
+        &cell,
+        true,
+        &json!("m1"),
+        &json!({"prompt": "slow"}),
+        &writer,
+        &cancels,
+        // generous for a loaded runner: the round must have reached the
+        // mock and be inside its body before the deadline trips
+        Duration::from_secs(1),
+    );
+    let line = writer.pop().expect("the timeout reply is written");
+    let reply: Value = serde_json::from_str(line.trim()).unwrap();
+    assert!(
+        reply["error"].as_str().unwrap().contains("timed out"),
+        "{reply}"
+    );
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the round's sockets must close once it is cancelled");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while crate::core::sync::lock(&cell).active_requests > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the cancelled worker must release its slot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A model_request deadline replies loudly and trips its scoped cancellation
+/// token, releasing the worker/capacity promptly without touching the global
+/// flag or recording usage for the cancelled round.
+#[cfg(unix)]
+#[test]
+fn model_request_timeout_cancels_the_worker_and_releases_capacity() {
+    let (backend, _started, release) = gated_backend();
+    let mut model = crate::providers::testutil::model("stub");
+    model.backend = Some(backend);
+    let cell = empty_model_cell();
+    crate::core::sync::lock(&cell).model = Some(model);
+    let writer = proto::Outbound::new();
+    let cancels = ModelCancels::default();
+    super::handle_model_request_with_timeout(
+        &cell,
+        true,
+        &json!("m1"),
+        &json!({"prompt": "slow"}),
+        &writer,
+        &cancels,
+        Duration::from_millis(40),
+    );
+    let line = writer.pop().expect("the timeout reply is written");
+    assert!(line.ends_with('\n'));
+    let reply: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(reply["id"], "m1", "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("timed out"),
+        "{reply}"
+    );
+    // the scoped cancellation token releases the worker/capacity promptly,
+    // without waiting for the underlying stream or flipping the global flag
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if crate::core::sync::lock(&cell).active_requests == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the cancelled worker must release its slot promptly"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        crate::core::sync::lock(&cell).usage.input == 0,
+        "the cancelled round produced no usage"
+    );
+    release_gate(&release);
+}
+
+/// Concurrent model_request workers are capped; the overflow answers loudly
+/// instead of spawning an unbounded number of provider streams.
+#[cfg(unix)]
+#[test]
+fn model_request_worker_pool_is_bounded() {
+    let mut gates = Vec::new();
+    let cell = empty_model_cell();
+    let cancels = ModelCancels::default();
+    let writers: Vec<proto::Outbound> = (0..=MAX_MODEL_REQUEST_WORKERS)
+        .map(|i| {
+            let (backend, started, release) = gated_backend();
+            let mut model = crate::providers::testutil::model("stub");
+            model.backend = Some(backend);
+            crate::core::sync::lock(&cell).model = Some(model);
+            gates.push((started, release));
+            let writer = proto::Outbound::new();
+            super::handle_model_request_with_timeout(
+                &cell,
+                true,
+                &json!(format!("m{i}")),
+                &json!({"prompt": "wait"}),
+                &writer,
+                &cancels,
+                Duration::from_secs(2),
+            );
+            writer
+        })
+        .collect();
+    for (started, _) in &gates[..MAX_MODEL_REQUEST_WORKERS] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !*crate::core::sync::lock(&started.0) {
+            assert!(Instant::now() < deadline, "worker never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let over = writers[MAX_MODEL_REQUEST_WORKERS]
+        .pop()
+        .expect("the over-cap reply is immediate");
+    let over: Value = serde_json::from_str(over.trim()).unwrap();
+    assert!(
+        over["error"]
+            .as_str()
+            .unwrap()
+            .contains("too many concurrent"),
+        "{over}"
+    );
+    for (_, release) in &gates[..MAX_MODEL_REQUEST_WORKERS] {
+        release_gate(release);
+    }
+    for writer in &writers[..MAX_MODEL_REQUEST_WORKERS] {
+        let line = writer.pop().expect("the started workers reply");
+        let reply: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(reply["result"]["text"], "gated", "{reply}");
+    }
+}
+
+/// A fatal writer close clears queued frames and rejects new pushes; a full
+/// control queue fails the model reply loudly instead of dropping it.
+#[test]
+fn outbound_failure_is_loud_clears_the_queue_and_reports_reply_loss() {
+    let outbound = proto::Outbound::new();
+    outbound.push("{\"queued\":true}\n".to_string()).unwrap();
+    outbound.fail("writer broke".to_string());
+    assert_eq!(outbound.fatal().as_deref(), Some("writer broke"));
+    assert!(
+        outbound.pop().is_none(),
+        "fatal close clears queued frames and releases the writer"
+    );
+    let error = outbound.push("{\"next\":true}\n".to_string()).unwrap_err();
+    assert!(error.contains("writer broke"), "{error}");
+
+    let saturated = proto::Outbound::new();
+    for _ in 0..proto::MAX_OUTBOUND_FRAMES {
+        saturated
+            .push_control("{\"type\":\"interrupt\"}\n".to_string())
+            .unwrap();
+    }
+    let cell = empty_model_cell();
+    let cancels = ModelCancels::default();
+    handle_model_request(
+        &cell,
+        false,
+        &json!("m"),
+        &json!({"prompt": "hi"}),
+        &saturated,
+        &cancels,
+    );
+    let fatal = saturated.fatal().expect("the lost reply must be fatal");
+    assert!(
+        fatal.contains("model_request reply could not be delivered"),
+        "{fatal}"
+    );
+    assert!(
+        saturated.pop().is_none(),
+        "the failed reply cleared the queue"
+    );
+}
+
+/// An oversized stderr line is reported once and skipped to the next
+/// newline; following diagnostics still arrive intact.
+#[cfg(unix)]
+#[test]
+fn oversized_stderr_line_is_skipped_and_the_next_diagnostic_kept() {
+    let dir = crate::core::testutil::scratch_dir("ext-stderr-oversized");
+    let script = write_stub_extension(
+        "noisy",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"tools":[{"name":"ping","parameters":{}}]}}\n' "$id" ;;
+    *call_tool*)
+      head -c 1048577 /dev/zero | tr '\0' x >&2
+      printf '\nstill here\n' >&2
+      sleep 0.3
+      printf '{"id":%s,"result":"done"}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+    let ext = connect_stub(&script);
+    let mut log: Vec<String> = Vec::new();
+    let reply = ext
+        .call_tool("ping", &json!({}), None, None, &mut |progress| {
+            if let super::super::tools::ToolProgress::Line(line) = progress {
+                log.push(line);
+            }
+        })
+        .expect("the oversized diagnostic must not break the call");
+    assert_eq!(reply.text, "done");
+    assert!(
+        log.iter().any(|line| line.contains("still here")),
+        "the next diagnostic must survive an oversized line: {log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line == super::proto::OVERSIZED_FRAME),
+        "the oversized line is named once: {log:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model round that produces more text than the outbound frame budget fails
+/// loudly before the collector or reply frame grows past the cap.
+#[cfg(unix)]
+#[test]
+fn model_request_text_collector_respects_the_outbound_frame_cap() {
+    struct HugeBackend;
+    impl crate::providers::ProviderBackend for HugeBackend {
+        fn wire(&self) -> crate::providers::ProviderWire {
+            crate::providers::ProviderWire::Native
+        }
+        fn prepare(
+            &self,
+            _model: &crate::providers::ResolvedModel,
+            _input: &crate::providers::PromptInput,
+            _stream: bool,
+            _extra: &[(String, String)],
+            _stale: bool,
+        ) -> Result<crate::providers::PreparedResponse, String> {
+            Err("unused".into())
+        }
+        fn stream_native(
+            &self,
+            _model: &crate::providers::ResolvedModel,
+            _input: &crate::providers::PromptInput,
+            _stream: bool,
+            _extra: &[(String, String)],
+            on_event: &mut dyn FnMut(crate::core::http::Event),
+        ) -> Result<(), String> {
+            on_event(crate::core::http::Event::Delta(
+                "x".repeat(MAX_MODEL_REQUEST_TEXT_BYTES + 1),
+            ));
+            Ok(())
+        }
+    }
+    let mut model = crate::providers::testutil::model("stub");
+    model.backend = Some(Arc::new(HugeBackend));
+    let cell = empty_model_cell();
+    crate::core::sync::lock(&cell).model = Some(model);
+    let writer = proto::Outbound::new();
+    let cancels = ModelCancels::default();
+    super::handle_model_request_with_timeout(
+        &cell,
+        true,
+        &json!("m"),
+        &json!({"prompt": "huge"}),
+        &writer,
+        &cancels,
+        Duration::from_secs(2),
+    );
+    let line = writer.pop().expect("the cap error reply is written");
+    let reply: Value = serde_json::from_str(line.trim()).unwrap();
+    assert!(
+        reply["error"].as_str().unwrap().contains("byte text cap"),
+        "{reply}"
+    );
 }

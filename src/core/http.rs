@@ -1,9 +1,116 @@
 //! HTTP plumbing: POST with SSE streaming, idle timeout, classified retries.
 
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read};
-use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+thread_local! {
+    /// Per-thread cooperative cancellation tokens (a nested stack). Used by
+    /// bounded extension model workers so cancelling one model round never
+    /// touches the process-wide interrupt flag or any concurrent provider
+    /// stream.
+    static LOCAL_CANCEL: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
+    /// The agent requests on this thread run on, when a bounded worker owns
+    /// one it can shut down; `None` means the shared pool.
+    static LOCAL_AGENT: RefCell<Option<ureq::Agent>> = const { RefCell::new(None) };
+}
+
+/// RAII scope installing a thread-local cancellation token, and optionally
+/// the thread's request agent; dropping it removes that token and restores
+/// the enclosing cancellation view and agent (nested scopes compose). It is
+/// deliberately thread-bound: dropping it on another thread would mutate the
+/// wrong TLS stack.
+pub(crate) struct CancelScope {
+    token: Arc<AtomicBool>,
+    /// the enclosing thread's agent, restored on drop when this scope replaced it
+    previous_agent: Option<ureq::Agent>,
+    replaced_agent: bool,
+    _not_send: PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        LOCAL_CANCEL.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if let Some(position) = stack
+                .iter()
+                .rposition(|token| Arc::ptr_eq(token, &self.token))
+            {
+                stack.remove(position);
+            }
+        });
+        if self.replaced_agent {
+            LOCAL_AGENT.with(|cell| *cell.borrow_mut() = self.previous_agent.take());
+        }
+    }
+}
+
+/// Install `token` as the current thread's cancellation override until the
+/// returned guard drops in the same thread. Requests keep the agent they
+/// would use anyway (normally the shared pool), so only the cooperative
+/// cancellation applies.
+#[cfg(test)]
+pub(crate) fn cancel_scope(token: Arc<AtomicBool>) -> CancelScope {
+    LOCAL_CANCEL.with(|cell| cell.borrow_mut().push(Arc::clone(&token)));
+    CancelScope {
+        token,
+        previous_agent: None,
+        replaced_agent: false,
+        _not_send: PhantomData,
+    }
+}
+
+/// [`cancel_scope`] that also routes this thread's requests through `agent`.
+/// A clone of that agent is all the cancelling side needs: `Agent::shutdown`
+/// closes its sockets, in use or idle, so a blocked connect, handshake, send
+/// or body read returns at once instead of lingering to the network timeouts.
+/// The worker calls [`shutdown_local_agent`] once its request has returned
+/// cancelled.
+pub(crate) fn cancel_scope_on(token: Arc<AtomicBool>, agent: ureq::Agent) -> CancelScope {
+    let previous_agent = LOCAL_AGENT.with(|cell| cell.borrow_mut().replace(agent));
+    LOCAL_CANCEL.with(|cell| cell.borrow_mut().push(Arc::clone(&token)));
+    CancelScope {
+        token,
+        previous_agent,
+        replaced_agent: true,
+        _not_send: PhantomData,
+    }
+}
+
+/// The agent a request on this thread runs on: the one its cancel scope
+/// installed, else a cheap handle to the shared pool.
+fn request_agent() -> ureq::Agent {
+    LOCAL_AGENT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or_else(|| agent().clone(), ureq::Agent::clone)
+    })
+}
+
+/// Shut down this thread's owned agent once its cancelled request has
+/// returned: the transport thread that request left blocked on a read,
+/// handshake or connect ends at once instead of outliving the caller to the
+/// network timeouts. The shared pool is never touched.
+pub(crate) fn shutdown_local_agent() {
+    if let Some(agent) = LOCAL_AGENT.with(|cell| cell.borrow_mut().take()) {
+        agent.shutdown();
+    }
+}
+
+fn local_cancel_requested() -> bool {
+    LOCAL_CANCEL.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|token| token.load(Ordering::Relaxed))
+    })
+}
+
+fn cancelled(flag: &AtomicBool) -> bool {
+    flag.load(Ordering::Relaxed) || local_cancel_requested()
+}
 
 pub fn request_interrupt() {
     crate::platform::interrupt::request();
@@ -14,7 +121,7 @@ pub fn clear_interrupt() {
 }
 
 pub fn interrupted() -> bool {
-    crate::platform::interrupt::checked()
+    crate::platform::interrupt::checked() || local_cancel_requested()
 }
 
 /// Shared handle to the cooperative interrupt flag for platform shell
@@ -400,6 +507,10 @@ fn sleep_interruptible(d: Duration) {
 /// handshake to a black-holed host) — minutes of dead spinner before the
 /// retry loop even starts — plus a global ceiling. `http_status_as_error`
 /// stays off: status is a value the caller reads, not a panic path.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(1800);
+
 fn mk_agent(resolve: Duration, connect: Duration, global: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -416,13 +527,15 @@ fn mk_agent(resolve: Duration, connect: Duration, global: Duration) -> ureq::Age
 /// the dial bounds only affect a black-holed host.
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        mk_agent(
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-            Duration::from_secs(1800),
-        )
-    })
+    AGENT.get_or_init(|| mk_agent(RESOLVE_TIMEOUT, CONNECT_TIMEOUT, GLOBAL_TIMEOUT))
+}
+
+/// A fresh agent with the shared pool's configuration, for one bounded
+/// worker whose cancelling side will call `Agent::shutdown` on it. It has
+/// no pool to share: each of its requests pays its own handshake, which is
+/// the price of being able to stop it at the socket.
+pub(crate) fn owned_agent() -> ureq::Agent {
+    mk_agent(RESOLVE_TIMEOUT, CONNECT_TIMEOUT, GLOBAL_TIMEOUT)
 }
 
 /// A short-timeout variant for quick probes (/models listings, ping).
@@ -444,14 +557,14 @@ pub fn post_sse(
     req: &HttpRequest,
     mut on_data: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), HttpError> {
-    let a = agent();
+    let a = request_agent();
     let mut retry = Retry::new();
     loop {
         // a press that landed between attempts must not read as a fresh try
         if interrupted() {
             return Err(HttpError::new(0, "interrupted"));
         }
-        let result = send_sse(a, req, &mut on_data);
+        let result = send_sse(&a, req, &mut on_data);
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -474,7 +587,7 @@ pub fn post_sse(
 }
 
 fn send_sse(
-    agent: &'static ureq::Agent,
+    agent: &ureq::Agent,
     req: &HttpRequest,
     on_data: &mut impl FnMut(&str, &str) -> bool,
 ) -> Result<(), HttpError> {
@@ -638,7 +751,7 @@ impl SseFrame {
 
 /// Non-streaming POST returning the raw body, under the same retry policy.
 pub fn post_json(req: &HttpRequest) -> Result<String, HttpError> {
-    let a = agent();
+    let a = request_agent();
     let mut retry = Retry::new();
     loop {
         if interrupted() {
@@ -653,8 +766,9 @@ pub fn post_json(req: &HttpRequest) -> Result<String, HttpError> {
             headers: req.headers.clone(),
             body: std::sync::Arc::clone(&req.body),
         };
+        let a = a.clone();
         let result = attempt_interruptible(crate::platform::interrupt::flag(), move || {
-            send_raw(a, &owned).and_then(|r| {
+            send_raw(&a, &owned).and_then(|r| {
                 r.into_body()
                     .read_to_string()
                     .map_err(|e| HttpError::new(0, format!("stream: {e}")))
@@ -696,12 +810,13 @@ pub fn identity_headers() -> Vec<(String, String)> {
 /// (minutes; a TLS handshake to a black-holed host, the global ceiling) —
 /// the "stuck, cannot exit" report. An abandoned worker finishes alone
 /// (bounded by the resolve/connect/global timeouts) and its result drops on
-/// the floor when the receiver is gone.
+/// the floor when the receiver is gone — unless its scope installed an owned
+/// agent, whose sockets the cancelling side shuts down.
 fn attempt_interruptible<T: Send + 'static>(
     flag: &AtomicBool,
     f: impl FnOnce() -> Result<T, HttpError> + Send + 'static,
 ) -> Result<T, HttpError> {
-    if flag.load(std::sync::atomic::Ordering::Relaxed) {
+    if cancelled(flag) {
         return Err(HttpError::new(0, "interrupted"));
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -714,7 +829,7 @@ fn attempt_interruptible<T: Send + 'static>(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(result) => return result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancelled(flag) {
                     return Err(HttpError::new(0, "interrupted"));
                 }
             }
@@ -728,7 +843,7 @@ fn attempt_interruptible<T: Send + 'static>(
 /// The flag is a parameter so tests can drive the short-circuit with a local
 /// atomic instead of flipping the process-wide interrupt over parallel tests.
 fn send_raw_interruptible_flag(
-    agent: &'static ureq::Agent,
+    agent: &ureq::Agent,
     req: &HttpRequest,
     flag: &AtomicBool,
 ) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
@@ -737,11 +852,12 @@ fn send_raw_interruptible_flag(
         headers: req.headers.clone(),
         body: std::sync::Arc::clone(&req.body),
     };
-    attempt_interruptible(flag, move || send_raw(agent, &owned))
+    let agent = agent.clone();
+    attempt_interruptible(flag, move || send_raw(&agent, &owned))
 }
 
 fn send_raw(
-    agent: &'static ureq::Agent,
+    agent: &ureq::Agent,
     req: &HttpRequest,
 ) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
     let mut request = agent.post(&req.url);
@@ -824,7 +940,7 @@ pub fn get_bytes(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
 /// whole fetch (dial through body read) runs on a worker polled in 100ms
 /// slices, so a black-holed URL attachment fetch is esc/ctrl-c interruptible
 /// instead of hanging to the global timeout (send_sse's rationale, GET-flavored).
-fn get_with(agent: &'static ureq::Agent, url: &str) -> Result<(Vec<u8>, Option<String>), String> {
+fn get_with(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, Option<String>), String> {
     get_with_flag(agent, url, crate::platform::interrupt::flag())
 }
 
@@ -853,20 +969,18 @@ fn read_capped<R: std::io::Read>(reader: R, cap: usize, url: &str) -> Result<Vec
 /// Flag-as-parameter twin of `get_with`, same test rationale as
 /// `send_raw_interruptible_flag`.
 fn get_with_flag(
-    agent: &'static ureq::Agent,
+    agent: &ureq::Agent,
     url: &str,
     flag: &AtomicBool,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let owned = url.to_string();
-    attempt_interruptible(flag, move || get_blocking(agent, &owned)).map_err(|e| e.to_string())
+    let agent = agent.clone();
+    attempt_interruptible(flag, move || get_blocking(&agent, &owned)).map_err(|e| e.to_string())
 }
 
 /// The blocking body of `get_with`, running on its worker thread. Errors
 /// carry the full "Failed to fetch …" text; `HttpError` displays it verbatim.
-fn get_blocking(
-    agent: &'static ureq::Agent,
-    url: &str,
-) -> Result<(Vec<u8>, Option<String>), HttpError> {
+fn get_blocking(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, Option<String>), HttpError> {
     let mut request = agent.get(url);
     for (k, v) in identity_headers() {
         request = request.header(k, v);
@@ -1353,5 +1467,298 @@ mod tests {
             request_id: Some("req_abc123".into()),
         };
         assert_eq!(e.to_string(), "HTTP 500: boom [req req_abc123]");
+    }
+
+    /// An owned agent is stopped at the socket: once the cancelled request
+    /// has returned and the worker shuts its agent down, the server sees the
+    /// disconnect at once, and the shared pool keeps serving other requests.
+    #[test]
+    fn an_owned_agent_is_shut_down_at_the_socket_without_touching_the_shared_pool() {
+        use std::io::{Read, Write};
+        fn hold_then_report_close(
+            listener: std::net::TcpListener,
+        ) -> std::sync::mpsc::Receiver<()> {
+            let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                crate::core::testutil::read_request(&mut conn);
+                // headers and a slice of a body that never completes
+                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial")
+                    .unwrap();
+                conn.flush().unwrap();
+                let _ = closed_tx.send(());
+                let mut byte = [0u8; 1];
+                loop {
+                    match conn.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = closed_tx.send(());
+            });
+            closed_rx
+        }
+        let held_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_addr = held_listener.local_addr().unwrap();
+        let held = hold_then_report_close(held_listener);
+        let shared = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let shared_addr = shared.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _) = shared.accept().unwrap();
+            crate::core::testutil::read_request(&mut conn);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        });
+        let token = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let token = Arc::clone(&token);
+            let req = HttpRequest {
+                url: format!("http://{held_addr}/held"),
+                headers: vec![],
+                body: Arc::new("{}".to_string()),
+            };
+            std::thread::spawn(move || {
+                let _scope = cancel_scope_on(token, owned_agent());
+                let result = post_json(&req).map_err(|e| e.to_string());
+                shutdown_local_agent();
+                result
+            })
+        };
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        token.store(true, Ordering::Relaxed);
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.contains("interrupted"), "{error}");
+        held.recv_timeout(Duration::from_secs(2))
+            .expect("the held request's socket must close once its agent is shut down");
+        // the shared pool was not part of the shutdown
+        let req = HttpRequest {
+            url: format!("http://{shared_addr}/shared"),
+            headers: vec![],
+            body: Arc::new("{}".to_string()),
+        };
+        assert_eq!(post_json(&req).unwrap(), "ok");
+    }
+
+    #[test]
+    fn cancel_scope_is_nested_and_does_not_touch_the_global_flag() {
+        let before = crate::platform::interrupt::checked();
+        let outer_token = Arc::new(AtomicBool::new(false));
+        let inner_token = Arc::new(AtomicBool::new(false));
+        assert!(!interrupted());
+        {
+            let _outer = cancel_scope(Arc::clone(&outer_token));
+            assert!(!interrupted());
+            outer_token.store(true, Ordering::SeqCst);
+            assert!(interrupted());
+            {
+                let _inner = cancel_scope(Arc::clone(&inner_token));
+                assert!(interrupted(), "outer cancellation still applies");
+                inner_token.store(true, Ordering::SeqCst);
+                drop(_inner);
+                assert!(
+                    interrupted(),
+                    "outer token is restored after the inner scope"
+                );
+            }
+            outer_token.store(false, Ordering::SeqCst);
+            assert!(!interrupted());
+        }
+        assert!(!interrupted());
+
+        let token = Arc::new(AtomicBool::new(true));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = cancel_scope(Arc::clone(&token));
+            assert!(interrupted());
+            panic!("scope panic");
+        }));
+        assert!(panic.is_err());
+        assert!(!interrupted(), "a panic still restores the scope");
+        assert_eq!(crate::platform::interrupt::checked(), before);
+    }
+
+    #[test]
+    fn local_cancel_scope_aborts_one_http_stream_without_touching_another() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, Mutex};
+        let global_before = crate::platform::interrupt::checked();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let server = {
+            let accepted = Arc::clone(&accepted);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let accepted = Arc::clone(&accepted);
+                    let gate = Arc::clone(&gate);
+                    std::thread::spawn(move || {
+                        crate::core::testutil::read_request(&mut conn);
+                        conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                        conn.flush().unwrap();
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        let (lock, cv) = &*gate;
+                        let mut open = crate::core::sync::lock(lock);
+                        while !*open {
+                            open = cv.wait(open).unwrap();
+                        }
+                        drop(open);
+                        let _ = conn.write_all(b"data: done\n\n");
+                        let _ = conn.flush();
+                    });
+                }
+            })
+        };
+        let request = || HttpRequest {
+            url: format!("http://{addr}/stream"),
+            headers: vec![],
+            body: Arc::new("{}".to_string()),
+        };
+        let token_a = Arc::new(AtomicBool::new(false));
+        let token_b = Arc::new(AtomicBool::new(false));
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let thread_a = {
+            let token = Arc::clone(&token_a);
+            let req = request();
+            std::thread::spawn(move || {
+                let _scope = cancel_scope(token);
+                let result = post_sse(&req, |_, data| data == "done").map_err(|e| e.to_string());
+                let _ = tx_a.send(result);
+            })
+        };
+        let thread_b = {
+            let token = Arc::clone(&token_b);
+            let req = request();
+            std::thread::spawn(move || {
+                let _scope = cancel_scope(token);
+                let result = post_sse(&req, |_, data| data == "done").map_err(|e| e.to_string());
+                let _ = tx_b.send(result);
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while accepted.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "both HTTP streams connected");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        token_a.store(true, Ordering::SeqCst);
+        let result_a = rx_a
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the cancelled stream returns promptly")
+            .unwrap_err();
+        assert!(result_a.contains("interrupted"), "{result_a}");
+        assert!(
+            rx_b.try_recv().is_err(),
+            "the other stream must still be waiting"
+        );
+        {
+            let (lock, cv) = &*gate;
+            *crate::core::sync::lock(lock) = true;
+            cv.notify_all();
+        }
+        rx_b.recv_timeout(Duration::from_secs(2))
+            .expect("the untouched stream completes")
+            .unwrap();
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(crate::platform::interrupt::checked(), global_before);
+    }
+
+    #[test]
+    fn local_cancel_scope_aborts_an_established_sse_stream() {
+        use std::io::Write;
+        let global_before = crate::platform::interrupt::checked();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (headers_sent, headers_wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            crate::core::testutil::read_request(&mut conn);
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            conn.flush().unwrap();
+            let _ = headers_sent.send(());
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = conn.write_all(b"data: late\n\n");
+        });
+        let token = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let token = Arc::clone(&token);
+            std::thread::spawn(move || {
+                let _scope = cancel_scope(token);
+                let req = HttpRequest {
+                    url: format!("http://{addr}/stream"),
+                    headers: vec![],
+                    body: Arc::new("{}".to_string()),
+                };
+                let result = post_sse(&req, |_, _| false).map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            })
+        };
+        headers_wait
+            .recv_timeout(Duration::from_secs(2))
+            .expect("headers arrived");
+        token.store(true, Ordering::SeqCst);
+        let error = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the streaming call cancels promptly")
+            .unwrap_err();
+        assert!(error.contains("interrupted"), "{error}");
+        worker.join().unwrap();
+        let _ = server.join();
+        assert_eq!(crate::platform::interrupt::checked(), global_before);
+    }
+
+    #[test]
+    fn local_cancel_scope_interrupts_an_attempt_waiting_for_response_headers() {
+        let global_before = crate::platform::interrupt::checked();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, accepted_wait) = std::sync::mpsc::channel();
+        let (release, release_wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            crate::core::testutil::read_request(&mut conn);
+            let _ = accepted.send(());
+            let _ = release_wait.recv_timeout(Duration::from_secs(3));
+        });
+        let token = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let token = Arc::clone(&token);
+            std::thread::spawn(move || {
+                let _scope = cancel_scope(token);
+                let req = HttpRequest {
+                    url: format!("http://{addr}/json"),
+                    headers: vec![],
+                    body: Arc::new("{}".to_string()),
+                };
+                let result = post_json(&req).map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            })
+        };
+        accepted_wait
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the request reached the server");
+        token.store(true, Ordering::SeqCst);
+        let error = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the header wait cancels promptly")
+            .unwrap_err();
+        assert!(error.contains("interrupted"), "{error}");
+        let _ = release.send(());
+        worker.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(crate::platform::interrupt::checked(), global_before);
     }
 }

@@ -12,6 +12,12 @@ use std::time::Duration;
 /// use it, because the host does not wait for their replies at all.
 pub const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A `model_request` round may run up to this long; a `model: true` extension's
+/// `compact` hook is allowed that budget plus one event-hook headroom so it can
+/// answer after its model round finishes.
+pub const MODEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MODEL_COMPACT_TIMEOUT: Duration = Duration::from_secs(125);
+
 /// What a failed or malformed reply means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -37,6 +43,9 @@ pub struct EventSpec {
     pub waits: bool,
     /// How long a reply-bearing event may take.
     pub timeout: Duration,
+    /// Longer budget for an event whose subscriber may run a host model round
+    /// (`compact` for a sidecar declaring `"model": true`).
+    pub model_timeout: Option<Duration>,
     /// What an error or a missing/malformed reply means.
     pub failure: Failure,
 }
@@ -50,72 +59,84 @@ pub const EVENTS: &[EventSpec] = &[
         name: "agent_start",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "input",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "turn_start",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "before_request",
         waits: true,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::FailClosed,
     },
     EventSpec {
         name: "turn_end",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "tool_call",
         waits: true,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::GateDeny,
     },
     EventSpec {
         name: "tool_result",
         waits: true,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::FallBack,
     },
     EventSpec {
         name: "compact",
         waits: true,
         timeout: EVENT_TIMEOUT,
+        model_timeout: Some(MODEL_COMPACT_TIMEOUT),
         failure: Failure::FallBack,
     },
     EventSpec {
         name: "approval",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "approval_granted",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "agent_end",
         waits: false,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Ignore,
     },
     EventSpec {
         name: "session_before_tree",
         waits: true,
         timeout: EVENT_TIMEOUT,
+        model_timeout: None,
         failure: Failure::Abort,
     },
 ];
