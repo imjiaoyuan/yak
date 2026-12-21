@@ -503,6 +503,48 @@ fn a_resumed_seed_over_the_window_is_projected_down_once() {
     assert_eq!(format!("{:?}", session.seed), before);
 }
 
+/// The resumed-seed projection prices the upcoming request head too: a seed
+/// below the trigger on its own but over it once the system prompt or the
+/// tool schemas are included must still be projected down before the first
+/// request.
+#[test]
+fn a_resumed_seed_prune_accounts_for_request_overhead() {
+    let seed = || {
+        vec![
+            Msg::user("read the log"),
+            Msg::tool_result("1", "read", "z".repeat(15_600)),
+        ]
+    };
+    let alone = crate::agent::compact::estimate_tokens(&seed(), None);
+    assert!(alone < 4_000, "seed alone fits: {alone}");
+
+    let mut with_system = tight_session(seed());
+    with_system.system = Some("system instructions ".repeat(80));
+    let system_overhead = crate::agent::context::request_overhead_registry(
+        with_system.system.as_deref(),
+        &with_system.tools,
+    );
+    assert!(alone + system_overhead >= 4_000);
+    with_system.prune_seed_to_fit();
+    assert!(
+        matches!(&with_system.seed[1], Msg::ToolResult { content, .. } if content.contains("chars of the middle were cut")),
+        "system overhead pushes the seed over the trigger"
+    );
+
+    let mut with_tools = tight_session(seed());
+    with_tools.tools = crate::agent::tools::builtin_tools();
+    let tool_overhead = crate::agent::context::request_overhead_registry(
+        with_tools.system.as_deref(),
+        &with_tools.tools,
+    );
+    assert!(alone + tool_overhead >= 4_000);
+    with_tools.prune_seed_to_fit();
+    assert!(
+        matches!(&with_tools.seed[1], Msg::ToolResult { content, .. } if content.contains("chars of the middle were cut")),
+        "tool-schema overhead pushes the seed over the trigger"
+    );
+}
+
 /// A thread that fits is left exactly as loaded — the projection is a
 /// pressure measure, not a property of every resume.
 #[test]
@@ -526,6 +568,723 @@ fn a_resumed_seed_under_the_window_is_left_alone() {
 /// round, and the rebuilt history is the exact wire conversation — the
 /// crash-safety property: every completed round is on disk the moment it
 /// ends, so a kill mid-task loses only the round in flight.
+/// Scripted provider backend for helper-call billing tests: main rounds are
+/// identified by the absent helper system prompt, helper calls by the fixed
+/// helper system prompt. It emits cumulative usage samples the way real
+/// providers do, so a correct accumulator records only the final sample.
+#[cfg(unix)]
+struct HelperAccountingBackend {
+    helper_usage: crate::core::http::Usage,
+    helper_fails: bool,
+    helper_delay: std::time::Duration,
+    main_usage: crate::core::http::Usage,
+    main_tool_rounds: usize,
+    helper_calls: std::sync::atomic::AtomicUsize,
+    main_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(unix)]
+impl crate::providers::ProviderBackend for HelperAccountingBackend {
+    fn wire(&self) -> crate::providers::ProviderWire {
+        crate::providers::ProviderWire::Native
+    }
+    fn prepare(
+        &self,
+        _model: &crate::providers::ResolvedModel,
+        _input: &crate::providers::PromptInput,
+        _stream: bool,
+        _extra: &[(String, String)],
+        _stale: bool,
+    ) -> Result<crate::providers::PreparedResponse, String> {
+        Err("unused".into())
+    }
+    fn stream_native(
+        &self,
+        _model: &crate::providers::ResolvedModel,
+        input: &crate::providers::PromptInput,
+        _stream: bool,
+        _extra: &[(String, String)],
+        on_event: &mut dyn FnMut(crate::core::http::Event),
+    ) -> Result<(), String> {
+        use crate::core::http::{Event, StopReason, Usage};
+        use std::sync::atomic::Ordering;
+        if input.system == Some("helper-system") {
+            self.helper_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.helper_delay.is_zero() {
+                std::thread::sleep(self.helper_delay);
+            }
+            if self.helper_fails {
+                on_event(Event::Usage(self.helper_usage));
+                return Err("helper provider failed".into());
+            }
+            // two cumulative samples plus the Done sample: only the final
+            // helper_usage may be billed
+            on_event(Event::Usage(Usage {
+                input: self.helper_usage.input / 2,
+                output: 0,
+                cached: 0,
+                cached_write: 0,
+            }));
+            on_event(Event::Usage(self.helper_usage));
+            on_event(Event::Delta("helper answer".into()));
+            on_event(Event::Done {
+                usage: Some(self.helper_usage),
+                stop: StopReason::Stop,
+            });
+            return Ok(());
+        }
+        let round = self.main_calls.fetch_add(1, Ordering::SeqCst);
+        if round < self.main_tool_rounds {
+            on_event(Event::ToolCallDelta {
+                index: 0,
+                name: Some("noop".into()),
+                id: Some("c1".into()),
+                fragment: "{}".into(),
+            });
+            on_event(Event::Done {
+                usage: Some(self.main_usage),
+                stop: StopReason::ToolUse,
+            });
+        } else {
+            on_event(Event::Delta("done".into()));
+            on_event(Event::Done {
+                usage: Some(self.main_usage),
+                stop: StopReason::Stop,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A resident that asks the host for one helper model round (synchronously
+/// from `before_request`, or asynchronously from `agent_end`) and logs every
+/// `turn_end` event frame it receives.
+#[cfg(unix)]
+fn helper_extension_script(
+    log: &std::path::Path,
+    agent_end: bool,
+    marker: Option<&std::path::Path>,
+) -> String {
+    let helper = if agent_end {
+        let marker = marker.expect("agent_end helper needs a marker path");
+        r#"
+    *agent_end*)
+      if [ "$sent" = 0 ]; then
+        sent=1
+        printf '{"id":"m1","type":"model_request","v":1,"params":{"system":"helper-system","prompt":"helper"}}\n'
+        while IFS= read -r inner; do
+          case "$inner" in
+            *'"id":"m1"'*) break ;;
+          esac
+        done
+        echo done > "__MARK__"
+      fi
+      ;;
+    *'"id":"m1"'*) ;;
+"#
+        .replace("__MARK__", &marker.display().to_string())
+    } else {
+        r#"
+    *before_request*)
+      if [ "$sent" = 0 ]; then
+        sent=1
+        printf '{"id":"m1","type":"model_request","v":1,"params":{"system":"helper-system","prompt":"helper"}}\n'
+        while IFS= read -r inner; do
+          case "$inner" in
+            *'"id":"m1"'*) break ;;
+          esac
+        done
+      fi
+      printf '{"id":%s,"result":{"context":"helper context"}}\n' "$id"
+      ;;
+"#
+        .to_string()
+    };
+    let events = if agent_end {
+        r#"["agent_end","turn_end"]"#
+    } else {
+        r#"["before_request","turn_end"]"#
+    };
+    r#"#!/bin/sh
+sent=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":__EVENTS__}}\n' "$id" ;;
+__HELPER__
+    *turn_end*)
+      printf '%s\n' "$line" >> "__LOG__"
+      printf '{"id":%s,"result":null}\n' "$id"
+      ;;
+    *) printf '{"id":%s,"result":null}\n' "$id" ;;
+  esac
+done
+"#
+    .replace("__EVENTS__", events)
+    .replace("__HELPER__", &helper)
+    .replace("__LOG__", &log.display().to_string())
+}
+
+#[cfg(unix)]
+fn session_with_helper(body: &str, backend: std::sync::Arc<HelperAccountingBackend>) -> Session {
+    let mut session = tight_session(Vec::new());
+    let mut model = session.model.clone().expect("test model");
+    model.backend = Some(backend);
+    let host =
+        crate::agent::ext::tests::model_request_stub_host("helper-billing", body, model.clone());
+    session.model = Some(model);
+    session.extensions = host;
+    session
+}
+
+#[cfg(unix)]
+fn wait_for_turn_end_log(path: &std::path::Path, expected: usize) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let lines: Vec<serde_json::Value> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if lines.len() >= expected {
+                return lines;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {expected} turn_end events in {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Helper model rounds are real model calls: their incremental usage enters
+/// the task budget, session total, `--json` turn_end stream and `turn_end`
+/// hook exactly once, with all four usage slots including cached_write.
+#[cfg(unix)]
+#[test]
+fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = crate::core::testutil::scratch_dir("helper-billing-max");
+    let log = dir.join("turn_end.jsonl");
+    let body = helper_extension_script(&log, false, None);
+    let helper_usage = crate::core::http::Usage {
+        input: 40,
+        output: 10,
+        cached: 5,
+        cached_write: 2,
+    };
+    let main_usage = crate::core::http::Usage {
+        input: 20,
+        output: 5,
+        cached: 3,
+        cached_write: 1,
+    };
+    let backend = std::sync::Arc::new(HelperAccountingBackend {
+        helper_usage,
+        helper_fails: false,
+        helper_delay: std::time::Duration::ZERO,
+        main_usage,
+        main_tool_rounds: 1,
+        helper_calls: AtomicUsize::new(0),
+        main_calls: AtomicUsize::new(0),
+    });
+    let mut session = session_with_helper(&body, backend.clone());
+    session.max_tokens = Some(60);
+    let mut events = Vec::new();
+    let err = session
+        .run_task_streamed_pub(
+            "go",
+            Vec::new(),
+            &mut |event| events.push(event.clone()),
+            &mut |_| ApprovalResponse::Deny,
+            &mut || None,
+        )
+        .expect_err("the helper plus main round crosses the token budget");
+    assert!(err.contains("60-token budget"), "{err}");
+    assert!(err.contains("75 tokens"), "{err}");
+    assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.main_calls.load(Ordering::SeqCst),
+        1,
+        "the budget stops before the next main round"
+    );
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached,
+            session.usage.cached_write,
+        ),
+        (60, 15, 8, 3),
+        "helper usage is added exactly once alongside the main round"
+    );
+    let turn_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "turn_end")
+        .collect();
+    assert_eq!(turn_events.len(), 2, "{events:?}");
+    for (input, output, cached, cached_write) in [(40, 10, 5, 2), (20, 5, 3, 1)] {
+        assert!(
+            turn_events.iter().any(|event| {
+                event["usage"]["input"] == input
+                    && event["usage"]["output"] == output
+                    && event["usage"]["cached"] == cached
+                    && event["usage"]["cached_write"] == cached_write
+            }),
+            "missing turn_end usage {input}/{output}/{cached}/{cached_write}: {events:?}"
+        );
+    }
+    let hooks = wait_for_turn_end_log(&log, 2);
+    assert_eq!(hooks.len(), 2);
+    for event in &hooks {
+        assert_eq!(
+            event["params"]["usage"].as_array().map(Vec::len),
+            Some(4),
+            "turn_end hook carries all four usage slots: {event}"
+        );
+    }
+    assert!(
+        hooks
+            .iter()
+            .any(|event| event["params"]["usage"][0] == 40 && event["params"]["usage"][3] == 2),
+        "helper cached_write reaches the turn_end hook: {hooks:?}"
+    );
+    drop(session);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A failed helper round that already reported partial provider usage is
+/// still billed exactly once alongside the main round.
+#[cfg(unix)]
+#[test]
+fn failed_helper_partial_usage_is_billed_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = crate::core::testutil::scratch_dir("helper-billing-failed");
+    let log = dir.join("turn_end.jsonl");
+    let body = helper_extension_script(&log, false, None);
+    let helper_usage = crate::core::http::Usage {
+        input: 15,
+        output: 4,
+        cached: 2,
+        cached_write: 1,
+    };
+    let main_usage = crate::core::http::Usage {
+        input: 20,
+        output: 5,
+        cached: 3,
+        cached_write: 0,
+    };
+    let backend = std::sync::Arc::new(HelperAccountingBackend {
+        helper_usage,
+        helper_fails: true,
+        helper_delay: std::time::Duration::ZERO,
+        main_usage,
+        main_tool_rounds: 0,
+        helper_calls: AtomicUsize::new(0),
+        main_calls: AtomicUsize::new(0),
+    });
+    let store_dir = crate::core::testutil::scratch_path("helper-billing-failed-store");
+    let mut session = session_with_helper(&body, backend.clone());
+    session.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    let mut events = Vec::new();
+    session
+        .run_task_streamed_pub(
+            "go",
+            Vec::new(),
+            &mut |event| events.push(event.clone()),
+            &mut |_| ApprovalResponse::Deny,
+            &mut || None,
+        )
+        .expect("the helper failure is reported to the extension, not the task");
+    assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached,
+            session.usage.cached_write,
+        ),
+        (35, 9, 5, 1),
+        "partial helper usage plus the main round, each once"
+    );
+    let turn_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "turn_end")
+        .collect();
+    assert_eq!(turn_events.len(), 2, "{events:?}");
+    assert!(turn_events.iter().any(|event| {
+        event["usage"]["input"] == 15
+            && event["usage"]["output"] == 4
+            && event["usage"]["cached_write"] == 1
+    }));
+    let hooks = wait_for_turn_end_log(&log, 2);
+    assert_eq!(hooks.len(), 2);
+    assert!(
+        hooks
+            .iter()
+            .any(|event| { event["params"]["usage"][0] == 15 && event["params"]["usage"][3] == 1 })
+    );
+    let cid = session.conversation_id.clone().expect("persisted thread");
+    let turns = session.store.as_ref().unwrap().read_thread(&cid).unwrap();
+    assert_eq!(
+        rebuild_turns(&turns).unwrap().usage,
+        session.usage,
+        "the persisted round carries helper and main billing for resume"
+    );
+    drop(session);
+    let mut resumed = tight_session(Vec::new());
+    resumed.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    resumed.restore_thread(&cid, &turns).unwrap();
+    assert_eq!(
+        (
+            resumed.usage.input,
+            resumed.usage.output,
+            resumed.usage.cached,
+            resumed.usage.cached_write,
+        ),
+        (35, 9, 5, 1),
+        "resume restores helper billing exactly once"
+    );
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(store_dir);
+}
+
+/// A helper round that completes while the session is idle is not lost: the
+/// next task boundary drains it once, adds it to session totals and emits
+/// its `turn_end` billing without recharging it later.
+#[cfg(unix)]
+#[test]
+fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = crate::core::testutil::scratch_dir("helper-billing-late");
+    let log = dir.join("turn_end.jsonl");
+    let marker = dir.join("helper-done");
+    let store_dir = crate::core::testutil::scratch_path("helper-billing-late-store");
+    let body = helper_extension_script(&log, true, Some(&marker));
+    let helper_usage = crate::core::http::Usage {
+        input: 31,
+        output: 7,
+        cached: 4,
+        cached_write: 3,
+    };
+    let main_usage = crate::core::http::Usage {
+        input: 11,
+        output: 2,
+        cached: 1,
+        cached_write: 0,
+    };
+    let backend = std::sync::Arc::new(HelperAccountingBackend {
+        helper_usage,
+        helper_fails: false,
+        helper_delay: std::time::Duration::from_millis(40),
+        main_usage,
+        main_tool_rounds: 0,
+        helper_calls: AtomicUsize::new(0),
+        main_calls: AtomicUsize::new(0),
+    });
+    let mut session = session_with_helper(&body, backend.clone());
+    session.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    let mut first_events = Vec::new();
+    session
+        .run_task_streamed_pub(
+            "first",
+            Vec::new(),
+            &mut |event| first_events.push(event.clone()),
+            &mut |_| ApprovalResponse::Deny,
+            &mut || None,
+        )
+        .expect("first task");
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached,
+            session.usage.cached_write,
+        ),
+        (11, 2, 1, 0),
+        "the agent_end helper is still running past the task boundary"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late helper never completed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
+    // The next task stops at its budget before any main request: the known
+    // helper charge must still be appended as a usage-only round.
+    session.max_tokens = Some(1);
+    let mut second_events = Vec::new();
+    let err = session
+        .run_task_streamed_pub(
+            "second",
+            Vec::new(),
+            &mut |event| second_events.push(event.clone()),
+            &mut |_| ApprovalResponse::Deny,
+            &mut || None,
+        )
+        .expect_err("the idle helper already spends past the new task budget");
+    assert!(err.contains("1-token budget"), "{err}");
+    assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached,
+            session.usage.cached_write,
+        ),
+        (42, 9, 5, 3),
+        "the idle helper is folded once at the next boundary"
+    );
+    let helper_events = second_events
+        .iter()
+        .filter(|event| {
+            event["type"] == "turn_end"
+                && event["usage"]["input"] == 31
+                && event["usage"]["output"] == 7
+        })
+        .count();
+    assert_eq!(helper_events, 1, "{second_events:?}");
+    let hooks = wait_for_turn_end_log(&log, 2);
+    assert_eq!(
+        hooks
+            .iter()
+            .filter(|event| {
+                event["params"]["usage"][0] == 31 && event["params"]["usage"][3] == 3
+            })
+            .count(),
+        1,
+        "the late helper is billed once in the next boundary's turn_end hook"
+    );
+    let cid = session.conversation_id.clone().expect("persisted thread");
+    let turns = session.store.as_ref().unwrap().read_thread(&cid).unwrap();
+    assert_eq!(turns.len(), 2, "one main turn plus one usage-only turn");
+    assert!(turns[1].messages.is_empty());
+    assert_eq!(
+        rebuild_turns(&turns).unwrap().usage,
+        session.usage,
+        "the usage-only turn preserves the budget-aborted helper charge for resume"
+    );
+    drop(session);
+    let mut resumed = tight_session(Vec::new());
+    resumed.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    resumed.restore_thread(&cid, &turns).unwrap();
+    assert_eq!(
+        (
+            resumed.usage.input,
+            resumed.usage.output,
+            resumed.usage.cached,
+            resumed.usage.cached_write,
+        ),
+        (42, 9, 5, 3)
+    );
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(store_dir);
+}
+
+/// A compact-event resident that asks the host for one helper model round,
+/// then either claims the fold with a replacement summary or returns null so
+/// the built-in summarizer fallback runs.
+#[cfg(unix)]
+fn compact_helper_script(log: &std::path::Path, replacement: bool) -> String {
+    let reply = if replacement {
+        r#"{"decision":"compact","summary":"folded"}"#
+    } else {
+        "null"
+    };
+    r#"#!/bin/sh
+sent=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{"events":["compact","turn_end"]}}\n' "$id" ;;
+    *compact*)
+      if [ "$sent" = 0 ]; then
+        sent=1
+        printf '{"id":"m1","type":"model_request","v":1,"params":{"system":"helper-system","prompt":"helper"}}\n'
+        while IFS= read -r inner; do
+          case "$inner" in
+            *'"id":"m1"'*) break ;;
+          esac
+        done
+      fi
+      printf '{"id":%s,"result":%s}\n' "$id" '__REPLY__'
+      ;;
+    *turn_end*)
+      printf '%s\n' "$line" >> "__LOG__"
+      printf '{"id":%s,"result":null}\n' "$id"
+      ;;
+    *) printf '{"id":%s,"result":null}\n' "$id" ;;
+  esac
+done
+"#
+    .replace("__LOG__", &log.display().to_string())
+    .replace("__REPLY__", reply)
+}
+
+/// Sequencing a manual `/compact` through the helper extension bills only
+/// the helper model request (not a fictional built-in summary call), persists
+/// it on the folded turn, and survives resume exactly once.
+#[cfg(unix)]
+#[test]
+fn manual_compaction_helper_usage_is_billed_persisted_and_resumed_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = crate::core::testutil::scratch_dir("manual-helper-billing");
+    let log = dir.join("turn_end.jsonl");
+    let store_dir = crate::core::testutil::scratch_path("manual-helper-billing-store");
+    let body = compact_helper_script(&log, true);
+    let helper_usage = crate::core::http::Usage {
+        input: 18,
+        output: 6,
+        cached: 4,
+        cached_write: 2,
+    };
+    let main_usage = crate::core::http::Usage {
+        input: 99,
+        output: 99,
+        cached: 0,
+        cached_write: 0,
+    };
+    let backend = std::sync::Arc::new(HelperAccountingBackend {
+        helper_usage,
+        helper_fails: false,
+        helper_delay: std::time::Duration::ZERO,
+        main_usage,
+        main_tool_rounds: 0,
+        helper_calls: AtomicUsize::new(0),
+        main_calls: AtomicUsize::new(0),
+    });
+    let mut session = session_with_helper(&body, backend.clone());
+    session.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    session.seed = vec![Msg::user("old task"), Msg::user("x".repeat(800))];
+    session
+        .compact_manual(Some("focus"))
+        .expect("replacement fold");
+    assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.main_calls.load(Ordering::SeqCst),
+        0,
+        "no built-in summary call"
+    );
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached,
+            session.usage.cached_write,
+        ),
+        (18, 6, 4, 2),
+        "only the helper request is billed"
+    );
+    assert!(matches!(&session.seed[0], Msg::Summary { text } if text == "folded"));
+    let hooks = wait_for_turn_end_log(&log, 1);
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(
+        (
+            hooks[0]["params"]["usage"][0].as_u64(),
+            hooks[0]["params"]["usage"][1].as_u64(),
+            hooks[0]["params"]["usage"][2].as_u64(),
+            hooks[0]["params"]["usage"][3].as_u64(),
+        ),
+        (Some(18), Some(6), Some(4), Some(2))
+    );
+    let cid = session.conversation_id.clone().expect("persisted thread");
+    let turns = session.store.as_ref().unwrap().read_thread(&cid).unwrap();
+    assert_eq!(rebuild_turns(&turns).unwrap().usage, session.usage);
+    drop(session);
+    let mut resumed = tight_session(Vec::new());
+    resumed.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    resumed.restore_thread(&cid, &turns).unwrap();
+    assert_eq!(
+        (
+            resumed.usage.input,
+            resumed.usage.output,
+            resumed.usage.cached,
+            resumed.usage.cached_write,
+        ),
+        (18, 6, 4, 2),
+        "resume restores manual helper billing once"
+    );
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(store_dir);
+}
+
+/// When a helper's compact attempt fails open, both its already-reported
+/// partial usage and the built-in fallback's usage are persisted once on the
+/// folded turn.
+#[cfg(unix)]
+#[test]
+fn manual_compaction_failed_helper_and_fallback_usage_are_both_billed_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = crate::core::testutil::scratch_dir("manual-helper-fallback");
+    let log = dir.join("turn_end.jsonl");
+    let store_dir = crate::core::testutil::scratch_path("manual-helper-fallback-store");
+    let body = compact_helper_script(&log, false);
+    let helper_usage = crate::core::http::Usage {
+        input: 14,
+        output: 3,
+        cached: 2,
+        cached_write: 1,
+    };
+    let main_usage = crate::core::http::Usage {
+        input: 20,
+        output: 5,
+        cached: 3,
+        cached_write: 0,
+    };
+    let backend = std::sync::Arc::new(HelperAccountingBackend {
+        helper_usage,
+        helper_fails: true,
+        helper_delay: std::time::Duration::ZERO,
+        main_usage,
+        main_tool_rounds: 0,
+        helper_calls: AtomicUsize::new(0),
+        main_calls: AtomicUsize::new(0),
+    });
+    let mut session = session_with_helper(&body, backend.clone());
+    session.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    session.seed = vec![Msg::user("old task"), Msg::user("x".repeat(800))];
+    session.compact_manual(None).expect("fallback fold");
+    assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (
+            session.usage.input,
+            session.usage.output,
+            session.usage.cached,
+            session.usage.cached_write,
+        ),
+        (34, 8, 5, 1),
+        "partial helper usage plus the fallback summary, each once"
+    );
+    let hooks = wait_for_turn_end_log(&log, 1);
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["params"]["usage"][0], 34);
+    assert_eq!(hooks[0]["params"]["usage"][3], 1);
+    let cid = session.conversation_id.clone().expect("persisted thread");
+    let turns = session.store.as_ref().unwrap().read_thread(&cid).unwrap();
+    assert_eq!(rebuild_turns(&turns).unwrap().usage, session.usage);
+    drop(session);
+    let mut resumed = tight_session(Vec::new());
+    resumed.store = Some(threads::Store::open_path(&store_dir).unwrap());
+    resumed.restore_thread(&cid, &turns).unwrap();
+    assert_eq!(resumed.usage.input, 34);
+    assert_eq!(resumed.usage.output, 8);
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(store_dir);
+}
+
 #[test]
 fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

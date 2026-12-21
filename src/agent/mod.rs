@@ -269,6 +269,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             .collect::<Vec<_>>(),
     );
 
+    let request_overhead = crate::agent::context::request_overhead(opts.system, &tool_defs);
     let mut history: Vec<Msg> = seed;
     // where the round in flight starts: everything from here on is the round
     // the next `on_round_end` reports. Assigned fresh after the loop-top
@@ -360,7 +361,12 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 "turn_end",
                 &json!({
                     "turn": current_turn.get(),
-                    "usage": json!([usage.input, usage.output, usage.cached]),
+                    "usage": json!([
+                        usage.input,
+                        usage.output,
+                        usage.cached,
+                        usage.cached_write
+                    ]),
                 }),
             );
         }
@@ -370,6 +376,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     loop {
         turn += 1;
         current_turn.set(turn);
+        drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
         if turn > max_rounds {
             // every completed round was already persisted at its round boundary;
             // the empty slice from here persists nothing on top
@@ -443,6 +450,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             }
             Ok(_) => {}
             Err(message) => {
+                drain_model_request_usage(
+                    opts.hooks,
+                    on_update,
+                    &mut run_tokens,
+                    &last_usage,
+                    turn,
+                );
                 drain_background_usage(&mut background_summary, on_update);
                 let round_start = history.len();
                 if let Some(input) = pending.take() {
@@ -458,6 +472,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             }
         }
 
+        drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
         let (pending_prompt, pending_attachments): (&str, &[crate::providers::Attachment]) =
             match pending.as_ref() {
                 Some(Msg::User { text, attachments }) => (text.as_str(), attachments.as_slice()),
@@ -476,7 +491,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         let cfg_now = opts.compact.clone();
         let rewrite = price_and_rewrite(
             &mut history,
-            usage_marker,
+            &mut usage_marker,
+            pending.as_ref(),
+            request_overhead,
             cfg_now.as_ref(),
             model.context_window,
             on_update,
@@ -506,6 +523,8 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 cfg_now.as_ref(),
                 cache_stable,
                 rewrite.estimate,
+                pending.as_ref(),
+                request_overhead,
                 &mut sink,
                 &mut ch,
                 &mut background_summary,
@@ -513,6 +532,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             usage_marker = after.usage_marker;
             cache_stable = after.cache_stable;
         }
+        drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
         // a replacement compaction already ended the task: the summary is the
         // last word, no model call follows it. The rebuilt history — the
         // summary plus the kept tail — is the turn's own content, so it all
@@ -622,6 +642,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 recoveries < MAX_STREAM_RECOVERIES
             };
             if !recoverable_stream || !within_budget {
+                drain_model_request_usage(
+                    opts.hooks,
+                    on_update,
+                    &mut run_tokens,
+                    &last_usage,
+                    turn,
+                );
                 drain_background_usage(&mut background_summary, on_update);
                 // Output already received belongs to this failed round. Save
                 // it and surface the error; the user decides what follows.
@@ -731,7 +758,12 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             "turn_end",
             &json!({
                 "turn": turn,
-                "usage": usage.map(|u| json!([u.input, u.output, u.cached])),
+                "usage": usage.map(|u| json!([
+                    u.input,
+                    u.output,
+                    u.cached,
+                    u.cached_write
+                ])),
             }),
         );
 
@@ -797,6 +829,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             if tool_calls.is_empty() {
                 // The completed round was already persisted and its usage
                 // counted above. Do not append it again on the failure path.
+                drain_model_request_usage(
+                    opts.hooks,
+                    on_update,
+                    &mut run_tokens,
+                    &last_usage,
+                    turn,
+                );
                 drain_background_usage(&mut background_summary, on_update);
                 let round_start = history.len();
                 return Err(AgentFailure {
@@ -842,6 +881,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         }
     }
 
+    drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
     drain_background_usage(&mut background_summary, on_update);
     let mut end_payload = json!({
         "cwd": opts.cwd.display().to_string(),
@@ -859,6 +899,41 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         context_marker: usage_marker,
         interrupted,
     })
+}
+
+/// Fold usage from extension-initiated `model_request` rounds into the run's
+/// normal billing path. `take_model_request_usage` drains the host's
+/// incremental accumulator, so cumulative provider samples inside one helper
+/// round are already reduced to one final sample and repeated drains cannot
+/// double-charge. A completed helper round is a model call of its own, so it
+/// rides the existing `TurnEnd` update (session totals, task footer, `--json`
+/// and `usage_tracker` via the same `turn_end` hook) and the task token budget.
+fn drain_model_request_usage(
+    hooks: &Extensions,
+    on_update: &mut dyn FnMut(AgentUpdate),
+    run_tokens: &mut u64,
+    last_usage: &std::cell::Cell<Option<Usage>>,
+    turn: usize,
+) {
+    let usage = hooks.take_model_request_usage();
+    if usage == Usage::default() {
+        return;
+    }
+    *run_tokens = run_tokens.saturating_add(usage.input + usage.output);
+    last_usage.set(Some(usage));
+    hooks.fire(
+        "turn_end",
+        &json!({
+            "turn": turn,
+            "usage": json!([
+                usage.input,
+                usage.output,
+                usage.cached,
+                usage.cached_write
+            ]),
+        }),
+    );
+    on_update(AgentUpdate::TurnEnd { usage: Some(usage) });
 }
 
 /// Record a background summary that finished but was never applied. A worker
@@ -990,10 +1065,30 @@ fn stream_round(
 /// less than the cache they would break — and stay unconditional when
 /// compaction is off, since then nothing else guards the window.
 struct PrefixRewrite {
-    /// Estimate for the unchanged history, reusable by the pressure check.
+    /// Estimate for the rewritten (or unchanged) history, reusable by the
+    /// pressure check.
     estimate: Option<u64>,
     /// Whether any message content changed (the background prefix may be stale).
     changed: bool,
+}
+
+fn credit_covered_freed(marker: &mut Option<(usize, Usage)>, freed: u64) {
+    if freed == 0 {
+        return;
+    }
+    if let Some((_, usage)) = marker.as_mut() {
+        usage.input = usage.input.saturating_sub(freed);
+    }
+}
+
+fn reprice_after_rewrite(
+    history: &[Msg],
+    usage_marker: &mut Option<(usize, Usage)>,
+    pending: Option<&Msg>,
+    request_overhead: u64,
+) -> u64 {
+    *usage_marker = None;
+    compact::estimate_request_tokens(history, None, pending, request_overhead)
 }
 
 fn note_prefix_changes(
@@ -1016,28 +1111,54 @@ fn note_prefix_changes(
 
 fn price_and_rewrite(
     history: &mut [Msg],
-    usage_marker: Option<(usize, Usage)>,
+    usage_marker: &mut Option<(usize, Usage)>,
+    pending: Option<&Msg>,
+    request_overhead: u64,
     cfg: Option<&compact::CompactConfig>,
     window: Option<u64>,
     on_update: &mut dyn FnMut(AgentUpdate),
 ) -> PrefixRewrite {
-    let used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
+    let mut used_tokens = cfg.map(|_| {
+        compact::estimate_request_tokens(history, *usage_marker, pending, request_overhead)
+    });
     let rewrite = match (cfg, used_tokens) {
         (Some(c), Some(used)) => compact::rewrite_prefix(used, c.effective_trigger(window)),
         (None, _) | (Some(_), None) => true,
     };
     let mut changed = false;
     if rewrite {
-        changed |= compact::trim_old_attachments(history);
+        let trimmed = compact::trim_old_attachments(history);
+        changed |= trimmed;
+        let covered = usage_marker.as_ref().map_or(0, |(covered, _)| *covered);
         // the pass is idempotent, so its notice fires at most once per result
-        let stale = compact::prune_stale_tool_results(history);
+        let stale = if covered == 0 {
+            compact::prune_stale_tool_results(history)
+        } else {
+            compact::prune_stale_tool_results_covered(history, covered)
+        };
         if stale.count > 0 {
             changed = true;
+            // Freed tokens are priced locally: subtract them from the estimate
+            // once, and credit only the covered-prefix part to the provider
+            // marker so the uncalibrated tail is not credited twice.
+            if let Some(estimate) = used_tokens.as_mut() {
+                *estimate = estimate.saturating_sub(stale.freed_tokens);
+            }
+            credit_covered_freed(usage_marker, stale.covered_freed_tokens);
             on_update(AgentUpdate::ToolResultsPruned { count: stale.count });
+        }
+        if trimmed {
+            // Attachment payloads are not priced locally, so the provider
+            // count no longer describes the rewritten prefix: drop it and
+            // reprice the whole request locally.
+            let estimate = reprice_after_rewrite(history, usage_marker, pending, request_overhead);
+            if used_tokens.is_some() {
+                used_tokens = Some(estimate);
+            }
         }
     }
     PrefixRewrite {
-        estimate: if changed { None } else { used_tokens },
+        estimate: used_tokens,
         changed,
     }
 }
@@ -1076,6 +1197,8 @@ fn maybe_compact(
         cfg,
         cache_stable,
         None,
+        None,
+        0,
         sink,
         ch,
         background,
@@ -1090,6 +1213,8 @@ fn maybe_compact_with_estimate(
     cfg: Option<&compact::CompactConfig>,
     cache_stable: Option<usize>,
     estimate: Option<u64>,
+    pending: Option<&Msg>,
+    request_overhead: u64,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
     background: &mut Option<compact::BackgroundSummary>,
@@ -1107,16 +1232,20 @@ fn maybe_compact_with_estimate(
     // same chars/4 math `prune_seed_to_fit` runs), because a gateway that omits
     // usage must not silently switch the window gate off. The prefix pass
     // already estimated an unchanged history, so reuse it.
-    let mut estimate = estimate.unwrap_or_else(|| compact::estimate_tokens(history, usage_marker));
+    let mut estimate = estimate.unwrap_or_else(|| {
+        compact::estimate_request_tokens(history, usage_marker, pending, request_overhead)
+    });
     if compact::should_compact(estimate, trigger) {
         // pressure confirmed: prune oversized tool results first — it costs no
         // model call and may relieve enough to skip summarization entirely.
         // The usage marker covers the un-pruned prefix, so re-estimating over
         // it would report the identical number; subtract what the projection
-        // frees.
-        let pruned = compact::prune_tool_results(history);
+        // frees, crediting only the covered-prefix part to the marker.
+        let covered = usage_marker.as_ref().map_or(0, |(covered, _)| *covered);
+        let pruned = compact::prune_tool_results_covered(history, covered);
         if pruned.count > 0 {
             estimate = estimate.saturating_sub(pruned.freed_tokens);
+            credit_covered_freed(&mut after.usage_marker, pruned.covered_freed_tokens);
             after.cache_stable = None;
             if let Some(bg) = background.as_mut() {
                 bg.note_history_changed();
@@ -2031,6 +2160,19 @@ fn finish_call(
 mod efficiency_tests {
     use super::*;
 
+    fn mock_model(window: Option<u64>) -> crate::providers::ResolvedModel {
+        crate::providers::ResolvedModel {
+            provider_name: "mock".into(),
+            kind: "openai-compat".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            model_id: "m".into(),
+            backend: None,
+            context_window: window,
+            options: Vec::new(),
+        }
+    }
+
     #[test]
     fn price_and_rewrite_reuses_estimate_when_history_is_unchanged() {
         let cfg = compact::CompactConfig {
@@ -2040,7 +2182,16 @@ mod efficiency_tests {
             background: false,
         };
         let mut history = vec![Msg::user("small")];
-        let outcome = price_and_rewrite(&mut history, None, Some(&cfg), None, &mut |_| {});
+        let mut marker = None;
+        let outcome = price_and_rewrite(
+            &mut history,
+            &mut marker,
+            None,
+            0,
+            Some(&cfg),
+            None,
+            &mut |_| {},
+        );
         assert!(!outcome.changed);
         assert_eq!(
             outcome.estimate,
@@ -2080,10 +2231,272 @@ mod efficiency_tests {
             ),
             Msg::user("x".repeat(4_000)),
         ];
-        let outcome = price_and_rewrite(&mut history, None, Some(&cfg), None, &mut |_| {});
+        let mut marker = None;
+        let outcome = price_and_rewrite(
+            &mut history,
+            &mut marker,
+            None,
+            0,
+            Some(&cfg),
+            None,
+            &mut |_| {},
+        );
         assert!(outcome.changed);
-        assert_eq!(outcome.estimate, None, "a rewrite needs a fresh estimate");
+        assert_eq!(
+            outcome.estimate,
+            Some(compact::estimate_tokens(&history, None)),
+            "a rewrite is repriced from its surviving history"
+        );
         assert!(matches!(&history[0], Msg::User { attachments, .. } if attachments.is_empty()));
+    }
+
+    #[test]
+    fn pending_prompt_and_request_overhead_enter_the_gate_without_double_counting() {
+        let cfg = compact::CompactConfig {
+            trigger_tokens: Some(10_000),
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
+        };
+        let history = vec![Msg::user("short")];
+        let pending = Msg::user("go\n\n[Extension context: ctx]\nextra state");
+        let overhead = 700;
+        let pending_tokens = compact::msg_tokens(&pending);
+
+        let mut marker = Some((
+            history.len(),
+            Usage {
+                input: 1_000,
+                output: 50,
+                cached: 0,
+                cached_write: 0,
+            },
+        ));
+        let outcome = price_and_rewrite(
+            &mut history.clone(),
+            &mut marker,
+            Some(&pending),
+            overhead,
+            Some(&cfg),
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(
+            outcome.estimate,
+            Some(1_050 + pending_tokens),
+            "the provider sample already covers system and tools; only pending is new"
+        );
+
+        let mut marker = None;
+        let outcome = price_and_rewrite(
+            &mut history.clone(),
+            &mut marker,
+            Some(&pending),
+            overhead,
+            Some(&cfg),
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(
+            outcome.estimate,
+            Some(compact::msg_tokens(&history[0]) + overhead + pending_tokens),
+            "without a sample the schema overhead and pending prompt are both priced"
+        );
+    }
+
+    #[test]
+    fn prefix_prune_credits_only_covered_freed_tokens() {
+        let cfg = compact::CompactConfig {
+            trigger_tokens: Some(25_000),
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
+        };
+        let mut history: Vec<Msg> = vec![
+            Msg::tool_result("c1", "read", "x".repeat(40_000)),
+            Msg::tool_result("c2", "read", "y".repeat(40_000)),
+        ];
+        history.extend((0..compact::KEEP_FRESH_MESSAGES).map(|i| Msg::assistant(format!("f{i}"))));
+        let mut marker = Some((
+            1,
+            Usage {
+                input: 20_000,
+                output: 0,
+                cached: 0,
+                cached_write: 0,
+            },
+        ));
+        let before = compact::estimate_request_tokens(&history, marker, None, 0);
+        assert!(before >= 25_000);
+        let outcome = price_and_rewrite(
+            &mut history,
+            &mut marker,
+            None,
+            0,
+            Some(&cfg),
+            None,
+            &mut |_| {},
+        );
+        assert!(outcome.changed);
+        let (covered, usage) = marker.expect("pruning text keeps calibration");
+        assert_eq!(covered, 1);
+        assert!(
+            usage.input > 5_000 && usage.input < 20_000,
+            "only the covered result's freed tokens reduce the marker: {}",
+            usage.input
+        );
+        let after = compact::estimate_request_tokens(&history, marker, None, 0);
+        assert_eq!(outcome.estimate, Some(after));
+        assert!(after < before, "freed tokens are actually credited once");
+    }
+
+    #[test]
+    fn pressure_prune_credits_mixed_covered_and_trailing_results_consistently() {
+        let model = mock_model(Some(200_000));
+        let cfg = compact::CompactConfig {
+            trigger_tokens: Some(25_000),
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
+        };
+        let mut history = vec![
+            Msg::tool_result("c1", "read", "x".repeat(40_000)),
+            Msg::tool_result("c2", "read", "y".repeat(40_000)),
+            Msg::user("tail"),
+        ];
+        let marker = Some((
+            1,
+            Usage {
+                input: 20_000,
+                output: 0,
+                cached: 0,
+                cached_write: 0,
+            },
+        ));
+        let before = compact::estimate_request_tokens(&history, marker, None, 0);
+        let mut skip_round = false;
+        let hooks = crate::agent::ext::Extensions::empty();
+        let mut ch = CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip_round,
+            reason: "trigger",
+            focus: None,
+        };
+        let mut retry = CompactRetry::default();
+        let mut updates = Vec::new();
+        let mut push = |u: AgentUpdate| updates.push(u);
+        let mut sink = StallSink::new(&mut retry, &mut push);
+        let mut background = None;
+        let after = maybe_compact_with_estimate(
+            &model,
+            &mut history,
+            marker,
+            Some(&cfg),
+            Some(2),
+            None,
+            None,
+            0,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+        assert_eq!(after.usage_marker.map(|(covered, _)| covered), Some(1));
+        assert_eq!(after.cache_stable, None);
+        let after_estimate =
+            compact::estimate_request_tokens(&history, after.usage_marker, None, 0);
+        assert!(before - after_estimate > 10_000);
+        assert!(
+            !updates.iter().any(|u| matches!(
+                u,
+                AgentUpdate::Compacting | AgentUpdate::CompactStalled { .. }
+            )),
+            "pruning relieved the pressure before any summarizer ran"
+        );
+        assert!(
+            matches!(&history[0], Msg::ToolResult { content, .. } if content.contains("chars of the middle were cut"))
+        );
+        assert!(
+            matches!(&history[1], Msg::ToolResult { content, .. } if content.contains("chars of the middle were cut"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pending_prompt_triggers_compaction_and_resets_post_summary_state() {
+        let model = mock_model(Some(200_000));
+        let cfg = compact::CompactConfig {
+            trigger_tokens: Some(500),
+            keep_recent_tokens: 0,
+            buffer: None,
+            background: false,
+        };
+        let hooks = crate::agent::ext::tests::compact_stub_host("folded");
+        let mut history = vec![Msg::user("a".repeat(800)), Msg::user("two")];
+        let pending = Msg::user(format!(
+            "go\n\n[Extension context: ctx]\n{}",
+            "z".repeat(900)
+        ));
+        let overhead = 100;
+        let pre = compact::estimate_request_tokens(&history, None, Some(&pending), overhead);
+        assert!(pre >= 500, "pending context crosses the trigger: {pre}");
+        assert!(
+            compact::estimate_request_tokens(&history, None, None, overhead) < 500,
+            "history plus schema alone fits"
+        );
+        let mut skip_round = false;
+        let mut ch = CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip_round,
+            reason: "trigger",
+            focus: None,
+        };
+        let mut retry = CompactRetry::default();
+        retry.failed();
+        assert!(!retry.ready(), "drain the one cooldown check");
+        let mut updates = Vec::new();
+        let mut push = |u: AgentUpdate| updates.push(u);
+        let mut sink = StallSink::new(&mut retry, &mut push);
+        let mut background = None;
+        let after = maybe_compact_with_estimate(
+            &model,
+            &mut history,
+            None,
+            Some(&cfg),
+            Some(2),
+            Some(pre),
+            Some(&pending),
+            overhead,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+        assert!(skip_round);
+        assert!(matches!(&history[0], Msg::Summary { text } if text == "folded"));
+        assert!(
+            after.usage_marker.is_none(),
+            "the rebuilt history needs a fresh sample"
+        );
+        assert!(after.cache_stable.is_none());
+        assert_eq!(
+            (retry.failures, retry.remaining),
+            (0, 0),
+            "a successful fold resets the retry budget"
+        );
+        assert!(updates.iter().any(|u| matches!(u, AgentUpdate::Compacting)));
+        let post = compact::estimate_request_tokens(
+            &history,
+            after.usage_marker,
+            Some(&pending),
+            overhead,
+        );
+        assert!(
+            post < pre,
+            "the post-summary estimate uses the rebuilt history"
+        );
+        assert!(
+            post < 500,
+            "the rebuilt history is under the trigger: {post}"
+        );
     }
 
     #[test]
@@ -2109,16 +2522,7 @@ mod efficiency_tests {
 
     #[test]
     fn pressure_prune_clears_the_cache_anchor() {
-        let model = crate::providers::ResolvedModel {
-            provider_name: "mock".into(),
-            kind: "openai-compat".into(),
-            base_url: "http://127.0.0.1:9/v1".into(),
-            api_key: None,
-            model_id: "m".into(),
-            backend: None,
-            context_window: Some(100_000),
-            options: Vec::new(),
-        };
+        let model = mock_model(Some(100_000));
         let cfg = compact::CompactConfig {
             trigger_tokens: Some(2_000),
             keep_recent_tokens: 0,
@@ -2148,6 +2552,8 @@ mod efficiency_tests {
             Some(&cfg),
             Some(2),
             None,
+            None,
+            0,
             &mut sink,
             &mut ch,
             &mut background,

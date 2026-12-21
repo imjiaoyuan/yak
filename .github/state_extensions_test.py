@@ -70,7 +70,7 @@ class UsageTrackerTests(unittest.TestCase):
         state = {}
         init = module["handle"]({"type": "initialize", "id": 1,
                                  "params": {"user_dir": self.user}}, state)
-        self.assertEqual(init["context_fields"], [])
+        self.assertEqual(init["context_fields"], ["qualified_model", "cwd"])
         module["handle"]({"type": "event", "name": "agent_start",
                           "params": {"model": "mock-model-1", "cwd": "/w"}}, state)
         module["handle"]({"type": "event", "name": "turn_end",
@@ -85,6 +85,25 @@ class UsageTrackerTests(unittest.TestCase):
                                    "args": "all"}, state)
         self.assertIn("mock-model-1", report)
         self.assertIn("1.50M", report)
+
+    def test_turn_end_prefers_projected_context_over_stale_agent_start(self):
+        module = self.module
+        state = {}
+        module["handle"]({"type": "initialize", "id": 1,
+                          "params": {"user_dir": self.user}}, state)
+        module["handle"]({"type": "event", "name": "agent_start",
+                          "params": {"model": "old/model-a", "cwd": "/old"}}, state)
+        module["handle"]({
+            "type": "event",
+            "name": "turn_end",
+            "params": {"usage": [10, 2, 3, 4]},
+            "context": {"qualified_model": "new/model-b", "cwd": "/new"},
+        }, state)
+        records = module["read_records"](self.user)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["model"], "new/model-b")
+        self.assertEqual(records[0]["cwd"], "/new")
+        self.assertEqual(records[0]["cached_write"], 4)
 
     def test_a_known_price_estimates_cost_and_an_unknown_one_does_not(self):
         module = self.module

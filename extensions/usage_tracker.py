@@ -197,7 +197,7 @@ def handle(msg, state):
         state["user_dir"] = (msg.get("params") or {}).get("user_dir")
         migrate_legacy(state["user_dir"])
         return {"events": ["agent_start", "turn_end"], "commands": ["usage"],
-                "context_fields": []}
+                "context_fields": ["qualified_model", "cwd"]}
     if kind == "event":
         params = msg.get("params") or {}
         name = msg.get("name")
@@ -209,6 +209,13 @@ def handle(msg, state):
             if not usage:
                 return
             slots = list(usage) + [0] * (4 - len(usage))
+            context = msg.get("context") or {}
+            model = (
+                context.get("qualified_model")
+                or context.get("model")
+                or state.get("model")
+            )
+            cwd = context.get("cwd") or state.get("cwd")
             try:
                 with _lock:
                     append_record(
@@ -216,8 +223,8 @@ def handle(msg, state):
                         {
                             "ts": datetime.now(timezone.utc)
                             .isoformat(timespec="seconds"),
-                            "cwd": state.get("cwd"),
-                            "model": state.get("model"),
+                            "cwd": cwd,
+                            "model": model,
                             "input": int(slots[0]),
                             "output": int(slots[1]),
                             "cached": int(slots[2]),
