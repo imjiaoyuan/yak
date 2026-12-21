@@ -16,6 +16,8 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | compaction, context accounting and projection | [architecture](docs/architecture.md#compaction-and-context-projection) |
 | system prompt, memory and skills | [architecture](docs/architecture.md#memory-skills-and-the-system-prompt) |
 | extension host, discovery, lazy catalog, event hooks, lanes | [the extension host](docs/architecture.md#the-extension-host) |
+| deferred plugin startup, static catalogs, schema parity and tool selection | [on-demand pure-tool plugins](docs/extensions.md#on-demand-pure-tool-plugins) |
+| plugin readiness, compatibility, launch commands and reload | [required plugins](docs/extensions.md#required-plugins), [sidecar manifests](docs/extensions.md#the-sidecar-manifest-stemyakjson), [protocol compatibility](docs/extensions.md#protocol-compatibility) |
 | REPL, slash commands, provider/model lifecycle, line editing, banner | [REPL and session surfaces](docs/architecture.md#repl-and-session-surfaces) |
 | thread files, replay, writer locks, session tree | [the threads store](docs/architecture.md#threads-store) |
 | terminal output, wrapping, Markdown streaming | [the terminal rendering contract](docs/architecture.md#the-terminal-rendering-contract) |
@@ -25,6 +27,7 @@ Read the relevant home before changing a subsystem. Keep implementation detail t
 | request-time extension context and its failure semantics | [request context](docs/extensions.md#request-context) |
 | independent-window coordination, file claims and messages | [collab](docs/collab.md) |
 | testing, local mocks, CI, release and installer maintenance | [development](docs/development.md) |
+| startup, request-size, streaming and local algorithm benchmarks | [development benchmarks](docs/development.md#short-process-latency-benchmark) |
 | flags and verbatim help output | [README](README.md) |
 | user-facing behavior and environment variables | [usage](docs/usage.md) |
 
@@ -39,7 +42,7 @@ cargo fmt
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 python .github/extension_layout_test.py
-python .github/<suite>_test.py   # one extension behavior suite; the suite list is in ci.yml
+python .github/lazy_manifest_test.py   # one extension behavior suite; select others from ci.yml
 python .github/ci_e2e.py target/debug/yak
 # Only with an isolated cwd and local-mock configuration; see below.
 YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
@@ -73,10 +76,10 @@ All paths below are relative to `src/`. `core/` takes only what two or more comm
 | `core/` | config, threads, event journals, attachments, text, Markdown, paths, private files, tmp |
 | `agent/` | loop, REPL, approval ask UI, compaction, context, names, settings, system prompt |
 | `agent/session/` | shared task execution across terminal/JSON/RPC, round persistence, replay, attachment budgets and session state |
-| `agent/ext/` | extension discovery, manifests, script tools, resident protocol, the lazy catalog behind `extension_search`/`extension_call`, event hooks, request context, model requests and provider plugins |
+| `agent/ext/` | extension discovery, manifests, script tools, resident lifecycle/protocol, required-plugin readiness, the lazy catalog behind `extension_search`/`extension_call`, event hooks, request context, model requests and provider plugins |
 | `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, registry and shared execution helpers |
 | `term/` | line editor, picker, TaskView/rendering, ticker |
-| `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt; re-exported through `core`, one complete implementation per platform and no weakening fallback |
+| `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt; one complete implementation per platform and no weakening fallback |
 | `read/` | streaming text-file reads |
 | `commands/` | agent, threads, RPC; the `/model` cascade picker (model → thinking depth; library code, no CLI) |
 | `commands/session.rs` | shared startup: config/model resolution, attachments, resume/fork, approvals, system prompt and tool selection |
@@ -124,7 +127,7 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | `teams/` | team task board and member registry shared by `team_board.py` and `subagent` teammates |
 | `tmp/` | pasted images, editor buffers, spilled output, Rust script cache |
 
-Project-local configuration, memory, the ask-list and extensions live under `.yak/`; content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `extensions/subagent/main.py`/`extensions/team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
+Project-local configuration, memory, the ask-list and extensions live under `.yak/`; independent-window coordination stores its board at `<project>/.yak/extensions/collab/state.sqlite3` (see [collab](docs/collab.md)). Content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `extensions/subagent/main.py`/`extensions/team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
 
 ## Workflow
 
