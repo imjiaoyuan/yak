@@ -37,23 +37,25 @@ pub(crate) fn budget_images(msgs: &mut [Msg]) -> bool {
         };
         if let Some(attachments) = attachments {
             if keep_pixels {
-                for attachment in attachments.iter_mut().rev().filter(|a| a.is_image()) {
+                for attachment in attachments.iter_mut().rev() {
+                    if attachment.base64_data.is_empty() || !attachment.is_image() {
+                        continue;
+                    }
                     let bytes = attachment.base64_data.len().saturating_mul(3) / 4;
                     if bytes > remaining {
-                        if !attachment.base64_data.is_empty() {
-                            attachment.base64_data.clear();
-                            changed = true;
-                        }
+                        attachment.base64_data.clear();
+                        changed = true;
                     } else {
                         remaining -= bytes;
                     }
                 }
             } else {
-                for attachment in attachments.iter_mut().filter(|a| a.is_image()) {
-                    if !attachment.base64_data.is_empty() {
-                        attachment.base64_data.clear();
-                        changed = true;
+                for attachment in attachments.iter_mut() {
+                    if attachment.base64_data.is_empty() || !attachment.is_image() {
+                        continue;
                     }
+                    attachment.base64_data.clear();
+                    changed = true;
                 }
             }
         }

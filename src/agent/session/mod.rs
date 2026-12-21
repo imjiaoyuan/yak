@@ -174,6 +174,22 @@ pub struct Session {
     pub last_turn: Option<String>,
 }
 
+fn combined_round_usage(
+    round: Option<crate::core::http::Usage>,
+    pending: crate::core::http::Usage,
+) -> Option<crate::core::http::Usage> {
+    let mut extra = pending;
+    if let Some(usage) = round {
+        extra.input = extra.input.saturating_sub(usage.input);
+        extra.output = extra.output.saturating_sub(usage.output);
+        extra.cached = extra.cached.saturating_sub(usage.cached);
+        extra.cached_write = extra.cached_write.saturating_sub(usage.cached_write);
+    }
+    let mut combined = round.unwrap_or_default();
+    combined.add(extra);
+    (combined != crate::core::http::Usage::default()).then_some(combined)
+}
+
 impl Session {
     /// A resumed thread can already be over the window. Project its
     /// oversized tool results down before the first request — the very cut
@@ -184,12 +200,26 @@ impl Session {
         if self.seed.is_empty() {
             return;
         }
-        let estimate = crate::agent::compact::estimate_tokens(&self.seed, None);
         // a resumed thread is priced against the model's real window when one
-        // is recorded, else the configured fallback
+        // is recorded, else the configured fallback; with compaction off
+        // there is no line to cross and no estimate to compute
         let trigger = self
             .compact
             .effective_trigger(self.model.as_ref().and_then(|m| m.context_window));
+        if trigger == 0 {
+            return;
+        }
+        let overhead = if self.context_marker.is_some() {
+            0
+        } else {
+            crate::agent::context::request_overhead_registry(self.system.as_deref(), &self.tools)
+        };
+        let estimate = crate::agent::compact::estimate_request_tokens(
+            &self.seed,
+            self.context_marker,
+            None,
+            overhead,
+        );
         if crate::agent::compact::should_compact(estimate, trigger) {
             crate::agent::compact::prune_tool_results(&mut self.seed);
             self.context_marker = None;
@@ -767,10 +797,16 @@ impl Session {
             cwd: &self.cwd,
             system: self.system.as_deref(),
         };
-        let summary_usage = std::cell::Cell::new(None);
+        let manual_billing = std::cell::Cell::new(crate::core::http::Usage::default());
         let mut on_update = |u: AgentUpdate| {
-            if let AgentUpdate::Compacted { usage, .. } = &u {
-                summary_usage.set(*usage);
+            if let AgentUpdate::TurnEnd { usage: Some(usage) }
+            | AgentUpdate::Compacted {
+                usage: Some(usage), ..
+            } = &u
+            {
+                let mut total = manual_billing.get();
+                total.add(*usage);
+                manual_billing.set(total);
             }
             match u {
                 AgentUpdate::Compacting => {
@@ -801,10 +837,28 @@ impl Session {
         );
         view.borrow_mut().abort();
         crate::core::http::clear_interrupt();
-        let manual_usage = summary_usage.get();
+        let mut billed = manual_billing.get();
+        let helper_usage = self.extensions.take_model_request_usage();
+        if helper_usage != crate::core::http::Usage::default() {
+            billed.add(helper_usage);
+        }
+        let manual_usage = (billed != crate::core::http::Usage::default()).then_some(billed);
         if let Some(usage) = manual_usage {
             self.usage.add(usage);
             self.last_usage = Some(usage);
+            self.refresh_extension_context();
+            self.extensions.fire(
+                "turn_end",
+                &serde_json::json!({
+                    "turn": 0,
+                    "usage": [
+                        usage.input,
+                        usage.output,
+                        usage.cached,
+                        usage.cached_write
+                    ]
+                }),
+            );
         }
         let result = result.map(|removed| {
             // the folded conversation is one round: the summary message plus
@@ -833,6 +887,28 @@ impl Session {
                 p.dim, removed, p.reset
             );
         });
+        if result.is_err()
+            && let Some(usage) = manual_usage
+        {
+            self.last_turn = persist_round(
+                self.store.as_ref(),
+                &mut self.conversation_id,
+                &mut self.branch_parent,
+                &mut self.persist_error,
+                &identity,
+                None,
+                &[],
+                Some(usage),
+                "",
+                started,
+            );
+            ensure_thread_lock(
+                self.store.as_ref(),
+                self.conversation_id.as_deref(),
+                &mut self.thread_lock,
+                &mut self.persist_error,
+            );
+        }
         self.refresh_extension_context();
         result
     }
@@ -1029,6 +1105,12 @@ impl Session {
         let round_started = std::cell::Cell::new(std::time::Instant::now());
         let mut total = crate::core::http::Usage::default();
         let mut last_usage = None;
+        // Usage emitted by any model call (main rounds, summarizers, helper
+        // model_request rounds) since the last persisted round. A normal
+        // round boundary consumes its own reported usage and attaches the
+        // remaining auxiliary billing to that round; anything left after the
+        // last round becomes an append-only usage-only turn.
+        let pending_billing = std::cell::Cell::new(crate::core::http::Usage::default());
         let identity = TaskIdentity {
             model,
             cwd: &self.cwd,
@@ -1039,15 +1121,15 @@ impl Session {
         let mut record_update = |update: AgentUpdate| {
             match &update {
                 AgentUpdate::ReasoningDelta(text) => round_reasoning.borrow_mut().push_str(text),
-                AgentUpdate::TurnEnd { usage: Some(usage) } => {
-                    total.add(*usage);
-                    last_usage = Some(*usage);
-                }
-                AgentUpdate::Compacted {
+                AgentUpdate::TurnEnd { usage: Some(usage) }
+                | AgentUpdate::Compacted {
                     usage: Some(usage), ..
                 } => {
                     total.add(*usage);
                     last_usage = Some(*usage);
+                    let mut pending = pending_billing.get();
+                    pending.add(*usage);
+                    pending_billing.set(pending);
                 }
                 _ => {}
             }
@@ -1065,6 +1147,7 @@ impl Session {
             |messages: &[crate::providers::Msg], usage: Option<crate::core::http::Usage>| {
                 let created = self.conversation_id.is_none();
                 let turn_id = active_turn.borrow_mut().take();
+                let persisted_usage = combined_round_usage(usage, pending_billing.take());
                 let turn_id = persist_round(
                     self.store.as_ref(),
                     &mut self.conversation_id,
@@ -1073,7 +1156,7 @@ impl Session {
                     &identity,
                     turn_id.as_deref(),
                     messages,
-                    usage,
+                    persisted_usage,
                     &round_reasoning.borrow(),
                     round_started.get(),
                 );
@@ -1116,10 +1199,52 @@ impl Session {
             },
         );
         crate::core::http::clear_interrupt();
+        // a helper round that finished after the loop's last drain still bills
+        // to this task: its usage joins the leftover below, never the next task
+        let late_helper = self.extensions.take_model_request_usage();
+        if late_helper != crate::core::http::Usage::default() {
+            total.add(late_helper);
+            last_usage = Some(late_helper);
+            let mut pending = pending_billing.get();
+            pending.add(late_helper);
+            pending_billing.set(pending);
+            self.extensions.fire(
+                "turn_end",
+                &serde_json::json!({
+                    "turn": null,
+                    "usage": [late_helper.input, late_helper.output, late_helper.cached, late_helper.cached_write],
+                }),
+            );
+        }
         self.usage.add(total);
         self.last_usage = last_usage;
         match result {
             Ok(mut outcome) => {
+                let leftover = pending_billing.take();
+                if leftover != crate::core::http::Usage::default() {
+                    let created = self.conversation_id.is_none();
+                    self.last_turn = persist_round(
+                        self.store.as_ref(),
+                        &mut self.conversation_id,
+                        &mut self.branch_parent,
+                        &mut self.persist_error,
+                        &identity,
+                        None,
+                        &[],
+                        Some(leftover),
+                        "",
+                        std::time::Instant::now(),
+                    );
+                    ensure_thread_lock(
+                        self.store.as_ref(),
+                        self.conversation_id.as_deref(),
+                        &mut self.thread_lock,
+                        &mut self.persist_error,
+                    );
+                    if created && self.conversation_id.is_some() {
+                        on_session(self.conversation_id.as_deref());
+                    }
+                }
                 self.context_marker = outcome.context_marker;
                 self.seed = std::mem::take(&mut outcome.history);
                 self.refresh_extension_context();
@@ -1127,6 +1252,7 @@ impl Session {
             }
             Err(failure) => {
                 let turn_id = active_turn.borrow_mut().take();
+                let persisted_usage = combined_round_usage(failure.usage, pending_billing.take());
                 self.last_turn = persist_round(
                     self.store.as_ref(),
                     &mut self.conversation_id,
@@ -1135,7 +1261,7 @@ impl Session {
                     &identity,
                     turn_id.as_deref(),
                     &failure.history[failure.round_start.min(failure.history.len())..],
-                    failure.usage,
+                    persisted_usage,
                     &round_reasoning.borrow(),
                     round_started.get(),
                 );

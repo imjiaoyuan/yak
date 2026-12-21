@@ -1189,7 +1189,7 @@ fn background_compaction_summary_is_reused_when_due() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_800))],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_600))],
             opts: &opts,
         },
         deny_callbacks(),
@@ -3059,7 +3059,7 @@ fn applied_background_compaction_records_summary_usage_once() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_800))],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_600))],
             opts: &opts,
         },
         RunCallbacks {
@@ -3236,7 +3236,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_800))],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_600))],
             opts: &opts,
         },
         RunCallbacks {

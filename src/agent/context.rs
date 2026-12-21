@@ -2,9 +2,7 @@
 
 use crate::agent::compact::{self, CompactConfig};
 use crate::core::http::Usage;
-use crate::providers::Msg;
-#[cfg(test)]
-use crate::providers::ToolDef;
+use crate::providers::{Msg, ToolDef};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -28,6 +26,48 @@ pub struct ContextStats {
     pub unpriced_attachments: usize,
 }
 
+pub(crate) fn system_tokens(system: Option<&str>) -> u64 {
+    system.map(|s| compact::text_tokens(s) + 16).unwrap_or(0)
+}
+
+fn tool_def_tokens(tools: &[ToolDef]) -> u64 {
+    tools
+        .iter()
+        .map(|tool| {
+            compact::text_tokens(&tool.name)
+                + compact::text_tokens(&tool.description)
+                + compact::json_tokens(&tool.parameters)
+                + 16
+        })
+        .sum()
+}
+
+/// Heuristic request head cost (system prompt plus tool schemas) for pricing
+/// an upcoming request that has no provider usage sample yet.
+pub(crate) fn request_overhead(system: Option<&str>, tools: &[ToolDef]) -> u64 {
+    system_tokens(system).saturating_add(tool_def_tokens(tools))
+}
+
+fn registry_tool_tokens(tools: &[Box<dyn crate::agent::tools::Tool>]) -> u64 {
+    tools
+        .iter()
+        .map(|tool| {
+            compact::text_tokens(tool.name())
+                + compact::text_tokens(tool.description())
+                + compact::json_tokens(&tool.parameters())
+                + 16
+        })
+        .sum()
+}
+
+/// The same request-head heuristic over the live tool registry.
+pub(crate) fn request_overhead_registry(
+    system: Option<&str>,
+    tools: &[Box<dyn crate::agent::tools::Tool>],
+) -> u64 {
+    system_tokens(system).saturating_add(registry_tool_tokens(tools))
+}
+
 #[cfg(test)]
 pub fn measure(
     system: Option<&str>,
@@ -37,16 +77,14 @@ pub fn measure(
     window: Option<u64>,
     config: &CompactConfig,
 ) -> ContextStats {
-    let tool_tokens = tools
-        .iter()
-        .map(|tool| {
-            compact::text_tokens(&tool.name)
-                + compact::text_tokens(&tool.description)
-                + compact::json_tokens(&tool.parameters)
-                + 16
-        })
-        .sum();
-    measure_parts(system, tool_tokens, history, marker, window, config)
+    measure_parts(
+        system,
+        tool_def_tokens(tools),
+        history,
+        marker,
+        window,
+        config,
+    )
 }
 
 /// The same measurement over the live registry, without cloning each tool's
@@ -59,15 +97,7 @@ pub(crate) fn measure_registry(
     window: Option<u64>,
     config: &CompactConfig,
 ) -> ContextStats {
-    let tool_tokens = tools
-        .iter()
-        .map(|tool| {
-            compact::text_tokens(tool.name())
-                + compact::text_tokens(tool.description())
-                + compact::json_tokens(&tool.parameters())
-                + 16
-        })
-        .sum();
+    let tool_tokens = registry_tool_tokens(tools);
     measure_parts(system, tool_tokens, history, marker, window, config)
 }
 
@@ -98,7 +128,7 @@ fn measure_parts(
         };
     }
     let breakdown = Breakdown {
-        system: system.map(|s| compact::text_tokens(s) + 16).unwrap_or(0),
+        system: system_tokens(system),
         tools: tool_tokens,
         messages,
     };
@@ -131,6 +161,23 @@ fn measure_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_overhead_matches_the_estimated_breakdown() {
+        let tools = [crate::providers::testutil::tool_def()];
+        let stats = measure(
+            Some("system"),
+            &tools,
+            &[],
+            None,
+            None,
+            &CompactConfig::default(),
+        );
+        assert_eq!(
+            request_overhead(Some("system"), &tools),
+            stats.breakdown.system + stats.breakdown.tools
+        );
+    }
 
     #[test]
     fn cold_estimate_includes_system_and_tool_schemas() {

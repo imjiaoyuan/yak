@@ -301,6 +301,25 @@ pub fn estimate_tokens(history: &[Msg], usage_marker: Option<(usize, Usage)>) ->
     }
 }
 
+/// Estimate the occupancy of the next request: the pending prompt (with any
+/// extension context appended to it) is never covered by a provider sample,
+/// so it is always added. Without a sample the heuristic request overhead
+/// (system prompt and tool schemas) is added too; with one it is already part
+/// of the reported input and must not be counted twice.
+pub(crate) fn estimate_request_tokens(
+    history: &[Msg],
+    usage_marker: Option<(usize, Usage)>,
+    pending: Option<&Msg>,
+    request_overhead: u64,
+) -> u64 {
+    let base = if usage_marker.is_some() {
+        estimate_tokens(history, usage_marker)
+    } else {
+        estimate_tokens(history, None).saturating_add(request_overhead)
+    };
+    base.saturating_add(pending.map(msg_tokens).unwrap_or(0))
+}
+
 /// Does this much context cross the trigger? `0` means automatic compaction is
 /// off — there is no line to cross, and this side does not invent one; a
 /// provider that refuses a prompt is what still stops a run that went too far.
@@ -342,17 +361,35 @@ pub fn effective_trigger(
 /// Fingerprint of the summarizer-visible prefix, used to verify a
 /// background summary still describes the untouched history prefix.
 pub(crate) fn prefix_fingerprint(prefix: &[Msg]) -> [u8; 32] {
-    crate::core::sha256::digest(serialize_prefix(prefix).as_bytes())
+    match prefix.first() {
+        Some(Msg::Summary { text }) => {
+            let conversation = serialize_prefix(&prefix[1..]);
+            summary_fingerprint(Some(text), &conversation)
+        }
+        _ => {
+            let conversation = serialize_prefix(prefix);
+            summary_fingerprint(None, &conversation)
+        }
+    }
 }
 
-fn strip_attachments(mut message: Msg) -> Msg {
-    match &mut message {
-        Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => {
-            attachments.clear();
+fn summary_fingerprint(previous: Option<&str>, conversation: &str) -> [u8; 32] {
+    match previous {
+        // incremental summaries show the full previous summary, not just the
+        // truncated copy in `serialize_prefix`: hash the full text so editing
+        // it beyond the entry cap invalidates a prepared summary
+        Some(previous) => {
+            // length-framed fields: a delimiter inside either text could
+            // otherwise make two different prefixes hash alike
+            let mut payload = Vec::with_capacity(previous.len() + conversation.len() + 16);
+            payload.extend_from_slice(&(previous.len() as u64).to_le_bytes());
+            payload.extend_from_slice(previous.as_bytes());
+            payload.extend_from_slice(&(conversation.len() as u64).to_le_bytes());
+            payload.extend_from_slice(conversation.as_bytes());
+            crate::core::sha256::digest(&payload)
         }
-        Msg::Assistant { .. } | Msg::Summary { .. } => {}
+        None => crate::core::sha256::digest(conversation.as_bytes()),
     }
-    message
 }
 
 /// A summary computed on a worker thread before the trigger is crossed. The
@@ -379,16 +416,12 @@ impl BackgroundSummary {
         if cut == 0 || cut > history.len() {
             return None;
         }
-        let fingerprint = prefix_fingerprint(&history[..cut]);
-        let owned: Vec<Msg> = history[..cut]
-            .iter()
-            .cloned()
-            .map(strip_attachments)
-            .collect();
+        let input = SummaryInput::from_prefix(&history[..cut]);
+        let fingerprint = summary_input_fingerprint(&input);
         let model = model.clone();
         let (tx, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = summarize(&model, &owned, None);
+            let result = summarize_prepared(&model, input, None);
             let _ = tx.send(result);
         });
         Some(BackgroundSummary {
@@ -534,26 +567,85 @@ const UPDATE_TEMPLATE: &str = "The messages above are NEW conversation messages 
 /// still lets a long prefix overflow the context window.
 const MAX_SUMMARY_INPUT_CHARS: usize = 48 * 1024;
 
+const PREFIX_ENTRY_MAX_BYTES: usize = 2000;
+
+/// Builds one bounded prefix entry without first formatting the whole message:
+/// an oversized tool result or message text would otherwise allocate its full
+/// contents only to be cut back to the same 2000-byte cap.
+struct BoundedEntry {
+    text: String,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedEntry {
+    fn new(limit: usize) -> Self {
+        BoundedEntry {
+            text: String::with_capacity(64),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if self.truncated || text.is_empty() {
+            return;
+        }
+        let remaining = self.limit.saturating_sub(self.text.len());
+        if text.len() <= remaining {
+            self.text.push_str(text);
+        } else {
+            let keep = crate::core::text::floor_boundary(text, remaining);
+            self.text.push_str(&text[..keep]);
+            self.truncated = true;
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.truncated {
+            self.text.push('…');
+        }
+        self.text
+    }
+}
+
+impl std::fmt::Write for BoundedEntry {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
 /// Serialize a message prefix for the summarizer, truncating each entry and
 /// then applying a total budget while preserving the first and newest entries.
 fn serialize_prefix(prefix: &[Msg]) -> String {
+    use std::fmt::Write as _;
     let mut entries = Vec::with_capacity(prefix.len());
     for msg in prefix {
-        let mut entry = match msg {
-            Msg::User { text, .. } => format!("user: {text}"),
-            Msg::Summary { text } => format!("prior summary: {text}"),
+        let mut entry = BoundedEntry::new(PREFIX_ENTRY_MAX_BYTES);
+        match msg {
+            Msg::User { text, .. } => {
+                let _ = write!(&mut entry, "user: {text}");
+            }
+            Msg::Summary { text } => {
+                let _ = write!(&mut entry, "prior summary: {text}");
+            }
             Msg::Assistant {
                 text, tool_calls, ..
             } => {
-                let calls: Vec<String> = tool_calls
-                    .iter()
-                    .map(|c| format!("{}({})", c.name, c.arguments))
-                    .collect();
-                let mut s = format!("assistant: {text}");
-                if !calls.is_empty() {
-                    s.push_str(&format!("\n  tool calls: {}", calls.join("; ")));
+                let _ = write!(&mut entry, "assistant: {text}");
+                if !tool_calls.is_empty() {
+                    entry.push_str("\n  tool calls: ");
+                    for (index, call) in tool_calls.iter().enumerate() {
+                        if entry.truncated {
+                            break;
+                        }
+                        if index > 0 {
+                            entry.push_str("; ");
+                        }
+                        let _ = write!(&mut entry, "{}({})", call.name, call.arguments);
+                    }
                 }
-                s
             }
             Msg::ToolResult {
                 name,
@@ -562,11 +654,10 @@ fn serialize_prefix(prefix: &[Msg]) -> String {
                 ..
             } => {
                 let flag = if error.is_some() { " (error)" } else { "" };
-                format!("tool result {name}{flag}: {content}")
+                let _ = write!(&mut entry, "tool result {name}{flag}: {content}");
             }
-        };
-        crate::core::text::truncate_ellipsis(&mut entry, 2000);
-        entries.push(entry);
+        }
+        entries.push(entry.finish());
     }
     let total: usize = entries.iter().map(|entry| entry.len() + 2).sum();
     if total <= MAX_SUMMARY_INPUT_CHARS {
@@ -597,6 +688,67 @@ fn serialize_prefix(prefix: &[Msg]) -> String {
     out
 }
 
+/// What one summarizer call needs after its bounded serialization has been
+/// computed: an incremental update carries the full previous summary and only
+/// the new conversation, while a fresh summary carries the whole prefix.
+struct SummaryInput {
+    previous_summary: Option<String>,
+    conversation: String,
+}
+
+impl SummaryInput {
+    fn from_prefix(prefix: &[Msg]) -> Self {
+        match prefix.first() {
+            Some(Msg::Summary { text }) => SummaryInput {
+                previous_summary: Some(text.clone()),
+                conversation: serialize_prefix(&prefix[1..]),
+            },
+            _ => SummaryInput {
+                previous_summary: None,
+                conversation: serialize_prefix(prefix),
+            },
+        }
+    }
+}
+
+fn summary_input_fingerprint(input: &SummaryInput) -> [u8; 32] {
+    summary_fingerprint(input.previous_summary.as_deref(), &input.conversation)
+}
+
+fn summarize_prompt(input: &SummaryInput, focus: Option<&str>) -> String {
+    let template = if input.previous_summary.is_some() {
+        UPDATE_TEMPLATE
+    } else {
+        TEMPLATE
+    };
+    let mut prompt = String::with_capacity(
+        template.len()
+            + SECTIONS.len()
+            + input.conversation.len()
+            + input.previous_summary.as_ref().map_or(0, String::len)
+            + focus.map_or(0, str::len)
+            + 128,
+    );
+    prompt.push_str(template);
+    if let Some(focus) = focus.filter(|focus| !focus.trim().is_empty()) {
+        prompt.push_str("\n\nAdditional focus: ");
+        prompt.push_str(focus);
+    }
+    prompt.push('\n');
+    prompt.push_str(SECTIONS);
+    prompt.push_str("\n\n");
+    if let Some(previous) = input.previous_summary.as_deref() {
+        prompt.push_str("<previous-summary>\n");
+        prompt.push_str(previous);
+        prompt.push_str("\n</previous-summary>\n\n<conversation>\n");
+    } else {
+        prompt.push_str("<conversation>\n");
+    }
+    prompt.push_str(&input.conversation);
+    prompt.push_str("</conversation>");
+    prompt
+}
+
 /// Append extension-owned context that must survive the summary. The core
 /// deliberately treats each item as opaque text and does not know which tool
 /// or extension produced it.
@@ -618,32 +770,19 @@ pub fn summarize(
     prefix: &[Msg],
     focus: Option<&str>,
 ) -> Result<(String, Option<Usage>), String> {
-    let (template, conversation) = match prefix.first() {
-        Some(Msg::Summary { text }) => (
-            UPDATE_TEMPLATE,
-            format!(
-                "<previous-summary>\n{text}\n</previous-summary>\n\n<conversation>\n{}</conversation>",
-                serialize_prefix(&prefix[1..])
-            ),
-        ),
-        _ => (
-            TEMPLATE,
-            format!(
-                "<conversation>\n{}</conversation>",
-                serialize_prefix(prefix)
-            ),
-        ),
-    };
+    summarize_prepared(model, SummaryInput::from_prefix(prefix), focus)
+}
+
+fn summarize_prepared(
+    model: &crate::providers::ResolvedModel,
+    input: SummaryInput,
+    focus: Option<&str>,
+) -> Result<(String, Option<Usage>), String> {
     // a manual compaction can carry user instructions for what the summary
     // must keep; they extend the template before the section list so the
     // summarizer reads them as emphasis, not as part of the conversation
-    let prompt = match focus {
-        Some(focus) if !focus.trim().is_empty() => {
-            format!("{template}\n\nAdditional focus: {focus}\n{SECTIONS}\n\n{conversation}")
-        }
-        _ => format!("{template}\n{SECTIONS}\n\n{conversation}"),
-    };
-    let input = PromptInput {
+    let prompt = summarize_prompt(&input, focus);
+    let request = PromptInput {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
         system: Some(SUMMARIZER_SYSTEM),
         history: &[],
@@ -657,7 +796,7 @@ pub fn summarize(
     };
     let mut text = String::new();
     let mut usage = None;
-    model.stream(&input, true, &mut |event| match event {
+    model.stream(&request, true, &mut |event| match event {
         Event::Delta(t) => text.push_str(&t),
         Event::Usage(u) => usage = Some(u),
         Event::Done { usage: u, .. } if u.is_some() => usage = u,
@@ -681,28 +820,9 @@ pub const KEEP_ATTACHMENT_MESSAGES: usize = 2;
 /// prefix shift costs a single cache miss. Idempotent: trimmed messages
 /// carry no attachments, so a second pass changes nothing.
 pub fn trim_old_attachments(history: &mut [Msg]) -> bool {
-    let with_attachments: Vec<usize> = history
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| match m {
-            Msg::User { attachments, .. } | Msg::ToolResult { attachments, .. } => {
-                !attachments.is_empty()
-            }
-            _ => false,
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let keep: std::collections::HashSet<usize> = with_attachments[with_attachments
-        .len()
-        .saturating_sub(KEEP_ATTACHMENT_MESSAGES)..]
-        .iter()
-        .copied()
-        .collect();
+    let mut keep_left = KEEP_ATTACHMENT_MESSAGES;
     let mut changed = false;
-    for (i, msg) in history.iter_mut().enumerate() {
-        if keep.contains(&i) {
-            continue;
-        }
+    for msg in history.iter_mut().rev() {
         let (text, attachments): (&mut String, &mut Vec<crate::providers::Attachment>) = match msg {
             Msg::User { text, attachments } => (text, attachments),
             Msg::ToolResult {
@@ -713,6 +833,10 @@ pub fn trim_old_attachments(history: &mut [Msg]) -> bool {
             _ => continue,
         };
         if attachments.is_empty() {
+            continue;
+        }
+        if keep_left > 0 {
+            keep_left -= 1;
             continue;
         }
         let names: Vec<String> = attachments
@@ -762,6 +886,11 @@ pub const KEEP_FRESH_MESSAGES: usize = 6;
 /// when the result fits. Returns the projected text and the tokens it keeps
 /// out of the next request.
 fn prune_one(content: &str, threshold: usize) -> Option<(String, u64)> {
+    // bytes are an upper bound on chars: skip the full scan for the common
+    // result that cannot possibly cross the char threshold
+    if content.len() <= threshold {
+        return None;
+    }
     let total = content.chars().count();
     if total <= threshold {
         return None;
@@ -795,6 +924,10 @@ fn prune_one(content: &str, threshold: usize) -> Option<(String, u64)> {
 pub struct PrunedResults {
     pub count: usize,
     pub freed_tokens: u64,
+    /// The part of `freed_tokens` located inside the provider-covered prefix;
+    /// only that part may be credited against the calibrated usage marker, as
+    /// trailing messages were already priced locally.
+    pub covered_freed_tokens: u64,
 }
 
 /// Replace over-budget tool-result text with head + marker + tail. Runs only
@@ -803,7 +936,7 @@ pub struct PrunedResults {
 /// summarization entirely (the caller subtracts `freed_tokens` to see that).
 pub fn prune_tool_results(history: &mut [Msg]) -> PrunedResults {
     let len = history.len();
-    prune_matching(history, PRUNE_THRESHOLD_CHARS, len)
+    prune_matching(history, PRUNE_THRESHOLD_CHARS, len, 0)
 }
 
 /// The every-round pass, run before each request regardless of compaction
@@ -814,15 +947,34 @@ pub fn prune_tool_results(history: &mut [Msg]) -> PrunedResults {
 /// re-sent every round.
 pub fn prune_stale_tool_results(history: &mut [Msg]) -> PrunedResults {
     let stale_up_to = history.len().saturating_sub(KEEP_FRESH_MESSAGES);
-    prune_matching(history, STALE_PRUNE_THRESHOLD_CHARS, stale_up_to)
+    prune_matching(history, STALE_PRUNE_THRESHOLD_CHARS, stale_up_to, 0)
 }
 
-fn prune_matching(history: &mut [Msg], threshold: usize, up_to: usize) -> PrunedResults {
+pub(crate) fn prune_tool_results_covered(history: &mut [Msg], covered: usize) -> PrunedResults {
+    let len = history.len();
+    prune_matching(history, PRUNE_THRESHOLD_CHARS, len, covered)
+}
+
+pub(crate) fn prune_stale_tool_results_covered(
+    history: &mut [Msg],
+    covered: usize,
+) -> PrunedResults {
+    let stale_up_to = history.len().saturating_sub(KEEP_FRESH_MESSAGES);
+    prune_matching(history, STALE_PRUNE_THRESHOLD_CHARS, stale_up_to, covered)
+}
+
+fn prune_matching(
+    history: &mut [Msg],
+    threshold: usize,
+    up_to: usize,
+    covered: usize,
+) -> PrunedResults {
     let mut out = PrunedResults {
         count: 0,
         freed_tokens: 0,
+        covered_freed_tokens: 0,
     };
-    for msg in history[..up_to].iter_mut() {
+    for (index, msg) in history[..up_to].iter_mut().enumerate() {
         let Msg::ToolResult { content, .. } = msg else {
             continue;
         };
@@ -832,6 +984,9 @@ fn prune_matching(history: &mut [Msg], threshold: usize, up_to: usize) -> Pruned
         *content = projected;
         out.count += 1;
         out.freed_tokens += freed;
+        if index < covered {
+            out.covered_freed_tokens += freed;
+        }
     }
     out
 }
@@ -1084,6 +1239,36 @@ mod tests {
         assert!(est >= 150);
         let all = estimate_tokens(&history, None);
         assert!(all > est);
+    }
+
+    #[test]
+    fn request_estimate_prices_pending_and_schema_without_double_counting() {
+        let history = vec![user(&"a".repeat(400))];
+        let pending = user(&"b".repeat(80));
+        let marker = Some((
+            history.len(),
+            Usage {
+                input: 300,
+                output: 20,
+                cached: 0,
+                cached_write: 0,
+            },
+        ));
+        assert_eq!(
+            estimate_request_tokens(&history, marker, Some(&pending), 900),
+            320 + msg_tokens(&pending),
+            "a provider sample already includes system and tool schemas"
+        );
+        assert_eq!(
+            estimate_request_tokens(&history, None, Some(&pending), 900),
+            900 + msg_tokens(&history[0]) + msg_tokens(&pending),
+            "without a sample the request head and pending prompt are added once"
+        );
+        assert_eq!(
+            estimate_request_tokens(&history, marker, None, 900),
+            320,
+            "no pending prompt leaves only the covered sample"
+        );
     }
 
     #[test]
@@ -1373,6 +1558,237 @@ mod tests {
     }
 
     #[test]
+    fn old_attachments_trim_across_user_and_tool_results_in_reverse() {
+        let att = |name: &str| crate::providers::Attachment {
+            mime_type: "image/png".to_string(),
+            base64_data: "AAAA".to_string(),
+            filename: Some(name.to_string()),
+            path: None,
+            url: None,
+        };
+        let mut history = vec![
+            Msg::user_with("first", vec![att("a.png"), att("b.png")]),
+            Msg::ToolResult {
+                call_id: "c1".into(),
+                name: "read".into(),
+                content: "old tool".into(),
+                error: None,
+                attachments: vec![att("tool.png")],
+            },
+            Msg::assistant("between"),
+            Msg::ToolResult {
+                call_id: "c2".into(),
+                name: "read".into(),
+                content: "kept tool".into(),
+                error: None,
+                attachments: vec![att("kept.png")],
+            },
+            Msg::user_with("kept user", vec![att("newer.png")]),
+        ];
+        assert!(trim_old_attachments(&mut history));
+        match &history[0] {
+            Msg::User { text, attachments } => {
+                assert!(attachments.is_empty());
+                assert!(text.contains("a.png (image/png), b.png (image/png)"));
+            }
+            _ => unreachable!(),
+        }
+        match &history[1] {
+            Msg::ToolResult {
+                content,
+                attachments,
+                ..
+            } => {
+                assert!(attachments.is_empty());
+                assert!(content.contains("tool.png (image/png)"));
+            }
+            _ => unreachable!(),
+        }
+        match &history[3] {
+            Msg::ToolResult { attachments, .. } => assert_eq!(attachments.len(), 1),
+            _ => unreachable!(),
+        }
+        match &history[4] {
+            Msg::User { attachments, .. } => assert_eq!(attachments.len(), 1),
+            _ => unreachable!(),
+        }
+        assert!(!trim_old_attachments(&mut history), "idempotent");
+
+        let mut few = vec![Msg::user_with("only", vec![att("one.png")])];
+        assert!(!trim_old_attachments(&mut few));
+        match &few[0] {
+            Msg::User { attachments, .. } => assert_eq!(attachments.len(), 1),
+            _ => unreachable!(),
+        }
+    }
+
+    fn legacy_serialize_prefix(prefix: &[Msg]) -> String {
+        let mut entries = Vec::with_capacity(prefix.len());
+        for msg in prefix {
+            let mut entry = match msg {
+                Msg::User { text, .. } => format!("user: {text}"),
+                Msg::Summary { text } => format!("prior summary: {text}"),
+                Msg::Assistant {
+                    text, tool_calls, ..
+                } => {
+                    let calls: Vec<String> = tool_calls
+                        .iter()
+                        .map(|c| format!("{}({})", c.name, c.arguments))
+                        .collect();
+                    let mut s = format!("assistant: {text}");
+                    if !calls.is_empty() {
+                        s.push_str(&format!("\n  tool calls: {}", calls.join("; ")));
+                    }
+                    s
+                }
+                Msg::ToolResult {
+                    name,
+                    content,
+                    error,
+                    ..
+                } => {
+                    let flag = if error.is_some() { " (error)" } else { "" };
+                    format!("tool result {name}{flag}: {content}")
+                }
+            };
+            crate::core::text::truncate_ellipsis(&mut entry, 2000);
+            entries.push(entry);
+        }
+        let total: usize = entries.iter().map(|entry| entry.len() + 2).sum();
+        if total <= MAX_SUMMARY_INPUT_CHARS {
+            return entries.join("\n\n") + if entries.is_empty() { "" } else { "\n\n" };
+        }
+        let mut out = String::new();
+        if let Some(first) = entries.first() {
+            out.push_str(first);
+            out.push_str("\n\n[older messages omitted from summarizer input]\n\n");
+        }
+        let mut tail = String::new();
+        for entry in entries.iter().skip(1).rev() {
+            let addition = if tail.is_empty() {
+                entry.len()
+            } else {
+                entry.len() + 2
+            };
+            if out.len() + tail.len() + addition > MAX_SUMMARY_INPUT_CHARS {
+                break;
+            }
+            if !tail.is_empty() {
+                tail.insert_str(0, "\n\n");
+            }
+            tail.insert_str(0, entry);
+        }
+        out.push_str(&tail);
+        out.push_str("\n\n");
+        out
+    }
+
+    #[test]
+    fn bounded_serialization_matches_the_full_format_reference() {
+        let call = |id: &str, args: serde_json::Value| super::super::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: args,
+        };
+        let samples = vec![
+            vec![],
+            vec![user("hello")],
+            vec![
+                user(&"中".repeat(1000)),
+                Msg::Summary {
+                    text: format!("old summary {}", "s".repeat(2500)),
+                },
+                Msg::Assistant {
+                    text: "answer".into(),
+                    tool_calls: vec![
+                        call("c1", json!({"path": "a", "body": "x".repeat(3000)})),
+                        call("c2", json!({"n": 2})),
+                    ],
+                    reasoning: None,
+                    reasoning_meta: None,
+                    effort: None,
+                },
+                Msg::ToolResult {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    content: "e".repeat(5000),
+                    error: Some(crate::providers::ToolError::Failed),
+                    attachments: Vec::new(),
+                },
+            ],
+            (0..40)
+                .map(|i| user(&format!("turn {i} {}", "x".repeat(2000))))
+                .collect(),
+        ];
+        for prefix in samples {
+            assert_eq!(
+                serialize_prefix(&prefix),
+                legacy_serialize_prefix(&prefix),
+                "bounded entry building must match the full-format truncation"
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprint_fields_cannot_be_forged_by_a_delimiter_inside_the_text() {
+        let left = vec![
+            Msg::Summary { text: "A".into() },
+            user("\0conversation\0user: Z"),
+        ];
+        let right = vec![
+            Msg::Summary {
+                text: "A\0conversation\0user: ".into(),
+            },
+            user("Z"),
+        ];
+        assert_ne!(
+            prefix_fingerprint(&left),
+            prefix_fingerprint(&right),
+            "equal lengths and delimiters must not make different prefixes collide"
+        );
+    }
+
+    #[test]
+    fn incremental_summary_uses_full_previous_text_and_fingerprints_it() {
+        let previous = format!("header {} tail", "h".repeat(2500));
+        let changed = format!("header {} tail", "h".repeat(2500) + "x");
+        let first = vec![
+            Msg::Summary {
+                text: previous.clone(),
+            },
+            user("new turn"),
+        ];
+        let second = vec![
+            Msg::Summary {
+                text: changed.clone(),
+            },
+            user("new turn"),
+        ];
+        assert_eq!(
+            serialize_prefix(&first),
+            serialize_prefix(&second),
+            "the bounded entry hides the edit past 2000 bytes"
+        );
+        assert_ne!(
+            prefix_fingerprint(&first),
+            prefix_fingerprint(&second),
+            "fingerprint must include the full previous summary the summarizer sees"
+        );
+        let input = SummaryInput::from_prefix(&first);
+        assert_eq!(
+            summary_input_fingerprint(&input),
+            prefix_fingerprint(&first)
+        );
+        assert_eq!(input.previous_summary.as_deref(), Some(previous.as_str()));
+        let prompt = summarize_prompt(&input, None);
+        assert!(prompt.contains(&format!(
+            "<previous-summary>\n{previous}\n</previous-summary>"
+        )));
+        assert!(prompt.contains("<conversation>\nuser: new turn\n\n</conversation>"));
+        assert!(!prompt.contains("prior summary:"));
+    }
+
+    #[test]
     fn serialization_truncates_and_marks_errors() {
         let prefix = vec![
             user("hello"),
@@ -1482,6 +1898,31 @@ mod tests {
     }
 
     #[test]
+    fn prune_skips_multibyte_content_under_the_char_threshold() {
+        // 5 chars = 15 bytes: the byte fast path must not mistake bytes for
+        // chars and prune a result that already fits
+        assert!(prune_one(&"中".repeat(5), 10).is_none());
+        assert!(prune_one(&"x".repeat(10), 10).is_none());
+    }
+
+    #[test]
+    fn prune_reports_covered_versus_trailing_freed_tokens() {
+        let big = |c: char| Msg::tool_result("c", "read", c.to_string().repeat(40_000));
+        let make = || vec![big('x'), big('y'), Msg::user("tail")];
+        let mut plain_history = make();
+        let plain = prune_tool_results(&mut plain_history);
+        let mut covered_history = make();
+        let covered = prune_tool_results_covered(&mut covered_history, 1);
+        assert_eq!(covered.freed_tokens, plain.freed_tokens);
+        assert!(covered.covered_freed_tokens > 0);
+        assert!(covered.covered_freed_tokens < covered.freed_tokens);
+        let mut none_history = make();
+        let none = prune_tool_results_covered(&mut none_history, 0);
+        assert_eq!(none.covered_freed_tokens, 0);
+        assert_eq!(none.freed_tokens, covered.freed_tokens);
+    }
+
+    #[test]
     fn pruning_cuts_on_codepoint_boundaries() {
         // byte-indexed slicing would split a CJK char mid-codepoint
         let mut history = vec![Msg::tool_result("1", "read", "中".repeat(10_000))];
@@ -1541,6 +1982,33 @@ mod tests {
         println!(
             "prefix fingerprint, 800 msgs (~800KB): full p50={:?}; cached p50={:?}",
             full[7], cached[7]
+        );
+
+        let oversized: Vec<_> = (0..4)
+            .map(|i| Msg::tool_result(i.to_string(), "read", "x".repeat(200_000)))
+            .collect();
+        assert_eq!(
+            legacy_serialize_prefix(&oversized),
+            serialize_prefix(&oversized)
+        );
+        let mut full_format = Vec::new();
+        let mut bounded = Vec::new();
+        for sample in 0..30 {
+            if sample % 2 == 0 {
+                let started = Instant::now();
+                black_box(legacy_serialize_prefix(black_box(&oversized)));
+                full_format.push(started.elapsed());
+            } else {
+                let started = Instant::now();
+                black_box(serialize_prefix(black_box(&oversized)));
+                bounded.push(started.elapsed());
+            }
+        }
+        full_format.sort_unstable();
+        bounded.sort_unstable();
+        println!(
+            "summarizer serialization, 4x200KB tool results: full-format p50={:?}; bounded p50={:?}",
+            full_format[7], bounded[7]
         );
     }
 
