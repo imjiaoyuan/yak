@@ -32,7 +32,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,6 +66,14 @@ const TAIL_LINES: usize = 20;
 const PROGRESS_LINES: usize = 64;
 /// `recv_timeout` slice; keeps ctrl+c responsive while waiting.
 const POLL_SLICE: Duration = Duration::from_millis(40);
+/// Concurrent extension-initiated model rounds one session may run at once:
+/// enough for parallel compaction/distiller hooks, while a broken plugin
+/// cannot spawn unbounded provider streams.
+const MAX_MODEL_REQUEST_WORKERS: usize = 4;
+/// Collect at most this much model-request text: six bytes per byte covers
+/// worst-case JSON escaping, keeping the reply safely under the outbound
+/// frame ceiling without letting a generator grow the collector unboundedly.
+const MAX_MODEL_REQUEST_TEXT_BYTES: usize = (proto::MAX_OUTBOUND_FRAME_BYTES - 4096) / 6;
 /// After an ordinary request timeout, how long the resident gets to react to
 /// the `interrupt` frame and exit on its own before it is force-retired.
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
@@ -164,15 +171,37 @@ pub(super) enum Wait {
     Event(Value),
 }
 
+/// One request waiter: a bounded queue so a provider stream cannot grow the
+/// host's memory without limit, plus an overflow flag the waiting loop checks
+/// without requiring the reader thread to block on a full queue.
+#[derive(Clone)]
+pub(super) struct PendingWaiter {
+    tx: std::sync::mpsc::SyncSender<Wait>,
+    overflow: Arc<AtomicBool>,
+}
+
+impl PendingWaiter {
+    pub(super) fn deliver_event(&self, event: Value) -> bool {
+        match self.tx.try_send(Wait::Event(event)) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.overflow.store(true, Ordering::Relaxed);
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+}
+
 /// Request-id → waiter map: the reader thread delivers replies and provider
 /// stream events here.
-type PendingMap = Arc<Mutex<HashMap<u64, std::sync::mpsc::Sender<Wait>>>>;
+type PendingMap = Arc<Mutex<HashMap<u64, PendingWaiter>>>;
 
 /// Owned handles one request needs while waiting, so the connection mutex is
 /// not held across blocking waits and concurrent provider streams can share
 /// one resident process safely by request id.
 struct ConnHandles {
-    writer: Sender<String>,
+    writer: proto::Outbound,
     pending: PendingMap,
     dead: Arc<AtomicBool>,
     progress: Arc<Mutex<VecDeque<String>>>,
@@ -192,8 +221,8 @@ fn drain_lanes(
 /// The live child plus everything its reader thread needs without touching
 /// `Ext` (threads must not keep the host alive).
 struct Conn {
-    child: Child,
-    writer: Sender<String>,
+    child: Arc<Mutex<Child>>,
+    writer: proto::Outbound,
     pending: PendingMap,
     dead: Arc<AtomicBool>,
     /// stderr the extension wrote since the last drain: the tool-call waiter
@@ -205,12 +234,56 @@ struct Conn {
     /// the last drain: same delivery shape as stderr progress, but these
     /// are live status rows the view rewrites in place
     lanes: Arc<Mutex<VecDeque<(String, String)>>>,
+    /// cancellation tokens of in-flight `model_request` workers owned by
+    /// this connection; connection death trips them so workers finish promptly
+    cancels: ModelCancels,
+    /// set once settle ran so `Drop` does not repeat shutdown/settle
+    settled: bool,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        self.request_shutdown();
-        self.settle(Instant::now() + SHUTDOWN_GRACE);
+        self.cancels.cancel_all();
+        if !self.settled {
+            self.request_shutdown();
+            self.settle(Instant::now() + SHUTDOWN_GRACE);
+        }
+    }
+}
+
+/// Registry of in-flight model-request cancellation tokens for one resident
+/// connection. The worker installs its token in a thread-local HTTP cancel
+/// scope; timeout, connection death or an abandoned reply flips only that
+/// token, never the process-wide interrupt flag.
+#[derive(Clone, Default)]
+pub(super) struct ModelCancels {
+    tokens: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+}
+
+impl ModelCancels {
+    pub(super) fn register(&self, token: &Arc<AtomicBool>) {
+        crate::core::sync::lock(&self.tokens).push(Arc::clone(token));
+    }
+
+    pub(super) fn cancel_all(&self) {
+        for token in crate::core::sync::lock(&self.tokens).iter() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn remove(&self, token: &Arc<AtomicBool>) {
+        crate::core::sync::lock(&self.tokens).retain(|held| !Arc::ptr_eq(held, token));
+    }
+}
+
+struct ModelCancelGuard {
+    token: Arc<AtomicBool>,
+    cancels: ModelCancels,
+}
+
+impl Drop for ModelCancelGuard {
+    fn drop(&mut self) {
+        self.cancels.remove(&self.token);
     }
 }
 
@@ -230,8 +303,14 @@ impl Conn {
     /// on end of input exit on its own inside the grace instead of being
     /// killed. Order is preserved by the writer thread's single queue.
     fn request_shutdown(&self) {
-        let _ = self.writer.send("{\"type\":\"shutdown\"}\n".to_string());
-        let _ = self.writer.send(proto::CLOSE_STDIN.to_string());
+        let shutdown = self
+            .writer
+            .push_control(proto::frame_line(&json!({"type": "shutdown"})));
+        let close = self.writer.push_control(proto::CLOSE_STDIN.to_string());
+        if shutdown.is_err() || close.is_err() {
+            self.writer
+                .fail("shutdown frame could not be queued".to_string());
+        }
     }
 
     /// Give the child until `deadline` to exit on its own, then kill it and
@@ -239,18 +318,30 @@ impl Conn {
     /// earlier settle) is left alone: signalling a recycled pid is the one
     /// way this could hurt somebody else.
     fn settle(&mut self, deadline: Instant) {
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
+        if self.settled {
+            return;
+        }
+        {
+            let mut child = crate::core::sync::lock(&self.child);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::platform::kill_process_tree(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
                 }
-                Ok(None) | Err(_) => break,
             }
         }
-        crate::platform::kill_process_tree(self.child.id());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // always release the writer thread and drop any frames still queued
+        // (including when the child had already exited before settle began)
+        self.writer.close();
+        self.settled = true;
     }
 
     /// Has the child exited? The reader thread marks `dead` only once it sees
@@ -258,7 +349,7 @@ impl Conn {
     /// into that gap waits out the whole timeout instead of respawning.
     /// Asking the OS directly closes it.
     fn exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        matches!(crate::core::sync::lock(&self.child).try_wait(), Ok(Some(_)))
     }
 }
 
@@ -388,6 +479,18 @@ impl Ext {
                     tier_label(declared.tier)
                 ));
             }
+            let declared_timeout = declared
+                .timeout
+                .filter(|secs| *secs > 0)
+                .map(|secs| Duration::from_secs(secs).min(TOOL_TIMEOUT_MAX));
+            if advertised.timeout != declared_timeout {
+                return Err(format!(
+                    "lazy extension '{name}' tool '{}' advertises timeout_secs {:?} but its manifest declares {:?}; keep \"lazy.tools\" in sync or remove \"lazy\"",
+                    declared.name,
+                    advertised.timeout.map(|t| t.as_secs()),
+                    declared_timeout.map(|t| t.as_secs())
+                ));
+            }
         }
         for advertised in &state.tools {
             if !decl.tools.iter().any(|t| t.name == advertised.name) {
@@ -457,7 +560,7 @@ impl Ext {
             conn.dead.store(true, Ordering::Relaxed);
             return false;
         }
-        true
+        conn.writer.fatal().is_none()
     }
 
     /// Spawn a fresh child under the respawn lock, re-checking liveness after
@@ -497,9 +600,7 @@ impl Ext {
     /// Serialize one host-built request frame as a newline-terminated JSON
     /// line.
     fn serialize_frame(msg: &Value) -> String {
-        let mut line = serde_json::to_string(msg).expect("host-built frame serializes");
-        line.push('\n');
-        line
+        proto::frame_line(msg)
     }
 
     fn frame_id(msg: &Value) -> u64 {
@@ -555,15 +656,18 @@ impl Ext {
     fn should_retry(&self, error: &str) -> bool {
         !error.contains(" timed out after ")
             && !error.contains("frame exceeded")
+            && !error.contains("interrupted")
+            && !error.contains("writer failed")
+            && !crate::core::http::interrupted()
             && self.path.is_some()
             && (Self::recoverable(error) || !self.is_alive())
     }
 
     /// Send one request and await its reply without the respawn-and-retry
-    /// policy. A delegated lazy tool call may already have taken effect when
-    /// the process dies before its reply, so a second attempt could duplicate
-    /// the side effect: report the failure instead. Control requests
-    /// (initialize, events, commands) keep the retrying path.
+    /// policy. A dispatched tool call, command or event hook may already have
+    /// taken effect when the process dies before its reply, so a second
+    /// attempt could duplicate the side effect: report the failure instead.
+    /// Reviving a dead resident happens before the frame is written.
     fn request_once_line<'a, 'b>(
         &self,
         id: u64,
@@ -616,14 +720,21 @@ impl Ext {
         &self,
         handles: &ConnHandles,
         id: u64,
-    ) -> Result<std::sync::mpsc::Receiver<Wait>, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
+    ) -> Result<(std::sync::mpsc::Receiver<Wait>, Arc<AtomicBool>), String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(proto::MAX_PENDING_FRAMES);
+        let overflow = Arc::new(AtomicBool::new(false));
         let mut pending = crate::core::sync::lock(&handles.pending);
         if handles.dead.load(Ordering::Relaxed) {
             return Err(format!("extension '{}' is not running", self.name));
         }
-        pending.insert(id, tx);
-        Ok(rx)
+        pending.insert(
+            id,
+            PendingWaiter {
+                tx,
+                overflow: Arc::clone(&overflow),
+            },
+        );
+        Ok((rx, overflow))
     }
 
     fn timeout_error(&self, timeout: Duration) -> String {
@@ -648,13 +759,14 @@ impl Ext {
         if !Arc::ptr_eq(&conn.dead, expected_dead) {
             return;
         }
-        if matches!(conn.child.try_wait(), Ok(Some(_))) {
+        let mut child = crate::core::sync::lock(&conn.child);
+        if matches!(child.try_wait(), Ok(Some(_))) {
             conn.dead.store(true, Ordering::Relaxed);
             return;
         }
-        crate::platform::kill_process_tree(conn.child.id());
-        let _ = conn.child.kill();
-        let _ = conn.child.wait();
+        crate::platform::kill_process_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
         conn.dead.store(true, Ordering::Relaxed);
     }
 
@@ -665,7 +777,7 @@ impl Ext {
     /// has already removed `id` from the pending map and returns a timeout
     /// error regardless of any reply that arrives during the grace.
     fn cancel_timed_out(&self, handles: &ConnHandles, id: u64) {
-        let _ = handles.writer.send(interrupt_frame(id));
+        let _ = handles.writer.push_control(interrupt_frame(id));
         if !crate::core::sync::lock(&handles.pending).is_empty() {
             return;
         }
@@ -679,7 +791,7 @@ impl Ext {
                 if !Arc::ptr_eq(&conn.dead, &handles.dead) || conn.dead.load(Ordering::Relaxed) {
                     return;
                 }
-                match conn.child.try_wait() {
+                match crate::core::sync::lock(&conn.child).try_wait() {
                     Ok(Some(_)) => Some(true),
                     Ok(None) if Instant::now() < deadline => Some(false),
                     _ => None,
@@ -724,20 +836,40 @@ impl Ext {
         mut log: Option<&'a mut (dyn FnMut(crate::agent::tools::ToolProgress) + 'b)>,
     ) -> Result<Value, String> {
         let handles = self.conn_handles()?;
-        let rx = self.register_pending(&handles, id)?;
+        let (rx, overflow) = self.register_pending(&handles, id)?;
         // a call starts on a clean slate: stderr or lanes from an earlier
         // call (or an idle chatty extension) must not replay as this call's
         // progress
         drain_progress(&handles.progress);
         drain_lanes(&handles.lanes);
-        if handles.writer.send(line.to_string()).is_err() {
+        if let Err(error) = handles.writer.push(line.to_string()) {
             crate::core::sync::lock(&handles.pending).remove(&id);
-            return Err(format!("extension '{}' pipe closed", self.name));
+            return Err(format!("extension '{}': {error}", self.name));
         }
         let deadline = Instant::now() + timeout;
         loop {
+            if let Some(fatal) = handles.writer.fatal() {
+                crate::core::sync::lock(&handles.pending).remove(&id);
+                return Err(format!("extension '{}' writer failed: {fatal}", self.name));
+            }
+            if overflow.load(Ordering::Relaxed) {
+                crate::core::sync::lock(&handles.pending).remove(&id);
+                return Err(if handles.dead.load(Ordering::Relaxed) {
+                    format!("extension '{}' closed its stdout", self.name)
+                } else {
+                    format!(
+                        "extension '{}' provider event queue exceeded {} frames",
+                        self.name,
+                        proto::MAX_PENDING_FRAMES
+                    )
+                });
+            }
             match rx.recv_timeout(POLL_SLICE) {
                 Ok(Wait::Reply(result)) => {
+                    if let Some(fatal) = handles.writer.fatal() {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        return Err(format!("extension '{}' writer failed: {fatal}", self.name));
+                    }
                     if Instant::now() >= deadline {
                         return Err(self.abandon_request(&handles, id, timeout));
                     }
@@ -774,7 +906,7 @@ impl Ext {
                     }
                     if crate::core::http::interrupted() {
                         crate::core::sync::lock(&handles.pending).remove(&id);
-                        let _ = handles.writer.send(interrupt_frame(id));
+                        let _ = handles.writer.push_control(interrupt_frame(id));
                         return Err("interrupted".to_string());
                     }
                     if handles.dead.load(Ordering::Relaxed) || self.conn_exited() {
@@ -786,6 +918,10 @@ impl Ext {
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    crate::core::sync::lock(&handles.pending).remove(&id);
+                    if let Some(fatal) = handles.writer.fatal() {
+                        return Err(format!("extension '{}' writer failed: {fatal}", self.name));
+                    }
                     return Err(format!("extension '{}' closed its stdout", self.name));
                 }
             }
@@ -804,16 +940,32 @@ impl Ext {
         self.ensure_alive()?;
         let handles = self.conn_handles()?;
         let id = Self::frame_id(msg);
-        let rx = self.register_pending(&handles, id)?;
+        let (rx, overflow) = self.register_pending(&handles, id)?;
         drain_progress(&handles.progress);
         drain_lanes(&handles.lanes);
         let frame = Self::serialize_frame(msg);
-        if handles.writer.send(frame).is_err() {
+        if let Err(error) = handles.writer.push(frame) {
             crate::core::sync::lock(&handles.pending).remove(&id);
-            return Err(format!("extension '{}' pipe closed", self.name));
+            return Err(format!("extension '{}': {error}", self.name));
         }
         let deadline = Instant::now() + timeout;
         loop {
+            if let Some(fatal) = handles.writer.fatal() {
+                crate::core::sync::lock(&handles.pending).remove(&id);
+                return Err(format!("extension '{}' writer failed: {fatal}", self.name));
+            }
+            if overflow.load(Ordering::Relaxed) {
+                crate::core::sync::lock(&handles.pending).remove(&id);
+                return Err(if handles.dead.load(Ordering::Relaxed) {
+                    format!("extension '{}' closed its stdout", self.name)
+                } else {
+                    format!(
+                        "extension '{}' provider event queue exceeded {} frames",
+                        self.name,
+                        proto::MAX_PENDING_FRAMES
+                    )
+                });
+            }
             if Instant::now() >= deadline {
                 return Err(self.abandon_request(&handles, id, timeout));
             }
@@ -824,11 +976,15 @@ impl Ext {
                     }
                     if let Err(error) = on_event(event) {
                         crate::core::sync::lock(&handles.pending).remove(&id);
-                        let _ = handles.writer.send(interrupt_frame(id));
+                        let _ = handles.writer.push_control(interrupt_frame(id));
                         return Err(error);
                     }
                 }
                 Ok(Wait::Reply(result)) => {
+                    if let Some(fatal) = handles.writer.fatal() {
+                        crate::core::sync::lock(&handles.pending).remove(&id);
+                        return Err(format!("extension '{}' writer failed: {fatal}", self.name));
+                    }
                     if Instant::now() >= deadline {
                         return Err(self.abandon_request(&handles, id, timeout));
                     }
@@ -837,7 +993,7 @@ impl Ext {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if crate::core::http::interrupted() {
                         crate::core::sync::lock(&handles.pending).remove(&id);
-                        let _ = handles.writer.send(interrupt_frame(id));
+                        let _ = handles.writer.push_control(interrupt_frame(id));
                         return Err("interrupted".to_string());
                     }
                     if handles.dead.load(Ordering::Relaxed) || self.conn_exited() {
@@ -849,6 +1005,10 @@ impl Ext {
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    crate::core::sync::lock(&handles.pending).remove(&id);
+                    if let Some(fatal) = handles.writer.fatal() {
+                        return Err(format!("extension '{}' writer failed: {fatal}", self.name));
+                    }
                     return Err(format!("extension '{}' closed its stdout", self.name));
                 }
             }
@@ -886,13 +1046,11 @@ impl Ext {
         // shape `run_command` frames carry. `thread` is null until the first
         // round persists — a tool that needs the thread says so, never guesses.
         let line = self.shared_frame_line(&frame);
-        // a lazy tool is dispatched exactly once: an uncertain crash must
-        // surface, never be replayed into a duplicate side effect
-        let result = if self.lazy.is_some() {
-            self.request_once_line(id, &line, timeout, Some(log))?
-        } else {
-            self.request_line(id, &line, timeout, Some(log))?
-        };
+        // every dispatched tool call is sent exactly once: an uncertain
+        // failure or cancellation must surface, never be replayed into a
+        // duplicate side effect. A dead resident is still revived before
+        // dispatch, inside `request_once_line`.
+        let result = self.request_once_line(id, &line, timeout, Some(log))?;
         tool_reply(result.get("result"), &self.name)
     }
 
@@ -915,7 +1073,9 @@ impl Ext {
             "args": args
         });
         let line = self.contextual_frame_line(&frame, context);
-        let result = self.request_line(id, &line, TOOL_TIMEOUT, None)?;
+        // a slash command may have side effects (login, compaction, file
+        // edits): dispatch once, never replay an uncertain failure
+        let result = self.request_once_line(id, &line, TOOL_TIMEOUT, None)?;
         result
             .get("result")
             .cloned()
@@ -942,7 +1102,10 @@ impl Ext {
         let id = next_id();
         let frame = json!({"id": id, "type": "event", "v": proto::FRAME_VERSION, "name": name, "params": params});
         let line = self.shared_frame_line(&frame);
-        let result = self.request_line(id, &line, spec.timeout, None)?;
+        let timeout = event_timeout(spec, self.model_allowed);
+        // hooks can have side effects too (workspace restore, summary calls);
+        // conservative policy is the same one-shot dispatch as tool calls
+        let result = self.request_once_line(id, &line, timeout, None)?;
         if spec.failure == events::Failure::FailClosed && result.get("result").is_none() {
             return Err(format!(
                 "extension '{}' {name} replied without a result",
@@ -980,7 +1143,28 @@ impl Ext {
             "reply_expected": false
         });
         let line = self.shared_frame_line(&frame);
-        self.send_line(&line)
+        self.emit_line(&line)
+    }
+
+    /// Observability must not turn a dead optional resident into a
+    /// synchronous respawn (or block on one): deliver only to the live
+    /// connection. Required-plugin readiness is enforced by
+    /// `ensure_required` at the gate, not by observational events.
+    fn emit_line(&self, line: &str) -> Result<(), String> {
+        let mut guard = crate::core::sync::lock(&self.conn);
+        let Some(conn) = guard.as_mut() else {
+            return Err(format!("extension '{}' is not running", self.name));
+        };
+        if conn.dead.load(Ordering::Relaxed) {
+            return Err(format!("extension '{}' is not running", self.name));
+        }
+        if conn.exited() {
+            conn.dead.store(true, Ordering::Relaxed);
+            return Err(format!("extension '{}' is not running", self.name));
+        }
+        conn.writer
+            .push(line.to_string())
+            .map_err(|error| format!("extension '{}': {error}", self.name))
     }
 
     /// Serialize a frame with the shared session context, projected through
@@ -1020,7 +1204,7 @@ impl Ext {
         context: Option<&Value>,
         context_fields: Option<&[String]>,
     ) -> String {
-        let mut line = serde_json::to_string(frame).expect("host-built frame serializes");
+        let mut line = proto::frame_line(frame);
         if let Some(context) = context {
             let projected = match context_fields {
                 None => Some(serde_json::to_string(context).expect("session context serializes")),
@@ -1041,14 +1225,13 @@ impl Ext {
                 }
             };
             if let Some(projected) = projected {
-                debug_assert!(line.ends_with('}'));
-                line.pop();
+                debug_assert!(line.ends_with("}\n"));
+                line.truncate(line.len() - 2);
                 line.push_str(",\"context\":");
                 line.push_str(&projected);
-                line.push('}');
+                line.push_str("}\n");
             }
         }
-        line.push('\n');
         line
     }
 
@@ -1061,6 +1244,7 @@ impl Ext {
         self.send_line(&line)
     }
 
+    #[cfg(test)]
     fn send_line(&self, line: &str) -> Result<(), String> {
         self.ensure_alive()?;
         let mut guard = crate::core::sync::lock(&self.conn);
@@ -1071,8 +1255,8 @@ impl Ext {
             return Err(format!("extension '{}' is not running", self.name));
         }
         conn.writer
-            .send(line.to_string())
-            .map_err(|_| format!("extension '{}' pipe closed", self.name))
+            .push(line.to_string())
+            .map_err(|error| format!("extension '{}': {error}", self.name))
     }
 
     /// A dim diagnostics line (extension errors at event boundaries).
@@ -1310,71 +1494,225 @@ pub struct Extensions {
     pub(crate) script_tools: Vec<ExecToolSpec>,
 }
 
+/// State behind `model_request`: the session's attached model, any usage
+/// reported by extension model rounds since the session last drained it, and
+/// the bounded in-flight worker count.
+pub(crate) struct ModelCellState {
+    model: Option<crate::providers::ResolvedModel>,
+    usage: crate::core::http::Usage,
+    active_requests: usize,
+}
+
 /// The shared model cell behind `model_request`: the session writes the
 /// resolved model, the residents' readers read it per request.
-pub(crate) type ModelCell = Arc<Mutex<Option<crate::providers::ResolvedModel>>>;
+pub(crate) type ModelCell = Arc<Mutex<ModelCellState>>;
 
 /// An empty cell: the constructors for hosts nobody attached a model to
 /// yet (a failed connect, a test host).
 pub(crate) fn empty_model_cell() -> ModelCell {
-    Arc::new(Mutex::new(None))
+    Arc::new(Mutex::new(ModelCellState {
+        model: None,
+        usage: crate::core::http::Usage::default(),
+        active_requests: 0,
+    }))
+}
+
+fn usage_value(usage: crate::core::http::Usage) -> Value {
+    json!({
+        "input": usage.input,
+        "output": usage.output,
+        "cached": usage.cached,
+        "cached_write": usage.cached_write,
+    })
+}
+
+struct ModelRequestSlot(ModelCell);
+
+impl Drop for ModelRequestSlot {
+    fn drop(&mut self) {
+        let mut state = crate::core::sync::lock(&self.0);
+        state.active_requests = state.active_requests.saturating_sub(1);
+    }
 }
 
 /// One extension-initiated model round, validated and run on the session's
-/// model. Failures surface as the request's error reply — never as a silent
-/// empty answer — and a ctrl+c aborts the stream like any other round.
-pub(crate) fn handle_model_request(
+/// model. Validation replies immediately; the model round runs on a bounded
+/// worker so the extension's reader stays responsive to other requests. A
+/// late result after the deadline is discarded, while its usage is still
+/// recorded. This never touches the process-wide interrupt flag, so concurrent
+/// provider streams are not cancelled by a model-request timeout.
+fn handle_model_request(
     model: &ModelCell,
     allowed: bool,
     id: &Value,
     params: &Value,
-    writer: &std::sync::mpsc::Sender<String>,
+    writer: &proto::Outbound,
+    cancels: &ModelCancels,
+) {
+    handle_model_request_with_timeout(
+        model,
+        allowed,
+        id,
+        params,
+        writer,
+        cancels,
+        events::MODEL_REQUEST_TIMEOUT,
+    );
+}
+
+fn handle_model_request_with_timeout(
+    model: &ModelCell,
+    allowed: bool,
+    id: &Value,
+    params: &Value,
+    writer: &proto::Outbound,
+    cancels: &ModelCancels,
+    timeout: Duration,
 ) {
     let reply = |mut frame: serde_json::Value| {
         frame["id"] = id.clone();
-        let _ = writer.send(frame.to_string());
+        if let Err(error) = writer.push_control(proto::frame_line(&frame)) {
+            writer.fail(format!(
+                "model_request reply could not be delivered: {error}"
+            ));
+        }
     };
     let fail = |reason: &str| reply(json!({ "error": reason }));
     if !allowed {
         fail("model requests need the sidecar manifest to declare \"model\": true");
         return;
     }
-    let resolved = crate::core::sync::lock(model).clone();
-    let Some(model) = resolved else {
+    let resolved = {
+        let state = crate::core::sync::lock(model);
+        state.model.clone()
+    };
+    let Some(resolved) = resolved else {
         fail("no model is attached to model requests");
         return;
     };
-    let system = params.get("system").and_then(Value::as_str);
-    let Some(prompt) = params.get("prompt").and_then(Value::as_str) else {
+    let system = params
+        .get("system")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let Some(prompt) = params
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
         fail("model_request params need a \"prompt\" string");
         return;
     };
-    let input = crate::providers::PromptInput {
-        max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
-        system,
-        history: &[],
-        prompt,
-        attachments: &[],
-        tools: &[],
-        reasoning: None,
-        cache_anchor: None,
-        cache_key: None,
-        cache_ttl: None,
-    };
-    let mut text = String::new();
-    let outcome = model.stream(&input, true, &mut |event| {
-        if let crate::core::http::Event::Delta(t) = event {
-            text.push_str(&t);
+    {
+        let mut state = crate::core::sync::lock(model);
+        if state.active_requests >= MAX_MODEL_REQUEST_WORKERS {
+            drop(state);
+            fail(&format!(
+                "too many concurrent model requests (max {MAX_MODEL_REQUEST_WORKERS})"
+            ));
+            return;
+        }
+        state.active_requests += 1;
+    }
+    let id = id.clone();
+    let writer = writer.clone();
+    let cell = Arc::clone(model);
+    let cancel = Arc::new(AtomicBool::new(false));
+    cancels.register(&cancel);
+    let worker_cancels = cancels.clone();
+    let worker_cancel = Arc::clone(&cancel);
+    // one agent per round: cancelling it closes this round's sockets alone
+    let http_agent = crate::core::http::owned_agent();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _slot = ModelRequestSlot(Arc::clone(&cell));
+        let _guard = ModelCancelGuard {
+            token: Arc::clone(&worker_cancel),
+            cancels: worker_cancels,
+        };
+        let _scope = crate::core::http::cancel_scope_on(Arc::clone(&worker_cancel), http_agent);
+        let input = crate::providers::PromptInput {
+            max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
+            system: system.as_deref(),
+            history: &[],
+            prompt: &prompt,
+            attachments: &[],
+            tools: &[],
+            reasoning: None,
+            cache_anchor: None,
+            cache_key: None,
+            cache_ttl: None,
+        };
+        let mut text = String::new();
+        let mut usage: Option<crate::core::http::Usage> = None;
+        let mut text_overflow = false;
+        let outcome = resolved.stream(&input, true, &mut |event| match event {
+            crate::core::http::Event::Delta(t) => {
+                if !text_overflow {
+                    if text.len().saturating_add(t.len()) > MAX_MODEL_REQUEST_TEXT_BYTES {
+                        text_overflow = true;
+                        worker_cancel.store(true, Ordering::Relaxed);
+                    } else {
+                        text.push_str(&t);
+                    }
+                }
+            }
+            crate::core::http::Event::Usage(u) => usage = Some(u),
+            crate::core::http::Event::Done { usage: Some(u), .. } => usage = Some(u),
+            _ => {}
+        });
+        let outcome = if text_overflow {
+            Err(format!(
+                "model response exceeded the {MAX_MODEL_REQUEST_TEXT_BYTES} byte text cap"
+            ))
+        } else {
+            outcome
+        };
+        // whoever flipped the token (deadline, closed connection, text cap),
+        // the round above has returned: close its sockets so the transport
+        // thread it left blocked ends now, not at the network timeouts
+        if worker_cancel.load(Ordering::Relaxed) {
+            crate::core::http::shutdown_local_agent();
+        }
+        if let Some(usage) = usage {
+            crate::core::sync::lock(&cell).usage.add(usage);
+        }
+        let _ = done_tx.send((text, usage, outcome));
+    });
+    let coordinator_cancel = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        let send_reply = |mut frame: Value| {
+            frame["id"] = id.clone();
+            if let Err(error) = writer.push_control(proto::frame_line(&frame)) {
+                writer.fail(format!(
+                    "model_request reply could not be delivered: {error}"
+                ));
+                coordinator_cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        match done_rx.recv_timeout(timeout) {
+            Ok((text, usage, Ok(()))) => {
+                let mut result = json!({ "text": text });
+                if let Some(usage) = usage {
+                    result["usage"] = usage_value(usage);
+                }
+                send_reply(json!({ "result": result }));
+            }
+            Ok((_, _, Err(e))) => {
+                send_reply(json!({ "error": format!("model round failed: {e}") }));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                coordinator_cancel.store(true, Ordering::Relaxed);
+                let secs = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+                send_reply(json!({
+                    "error": format!("model round timed out after {secs}s")
+                }));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                coordinator_cancel.store(true, Ordering::Relaxed);
+                send_reply(json!({ "error": "model round worker died" }));
+            }
         }
     });
-    match outcome {
-        Ok(()) => {
-            // a model round that produced no text ran and cost tokens; the
-            // extension must be able to tell that from a transport error
-            reply(json!({ "result": { "text": text } }))
-        }
-        Err(e) => fail(&format!("model round failed: {e}")),
-    }
 }
 
 impl Drop for Extensions {
@@ -1664,7 +2002,15 @@ impl Extensions {
     /// A cleared cell makes every request fail loudly — a session without
     /// a model has nothing to run them on.
     pub fn set_model(&self, model: Option<crate::providers::ResolvedModel>) {
-        *crate::core::sync::lock(&self.model) = model;
+        crate::core::sync::lock(&self.model).model = model;
+    }
+
+    /// Drain usage reported by extension-initiated `model_request` rounds
+    /// since the last call, so the session can fold it into its own totals.
+    #[allow(dead_code)] // wired by session accounting outside this module
+    pub(crate) fn take_model_request_usage(&self) -> crate::core::http::Usage {
+        let mut state = crate::core::sync::lock(&self.model);
+        std::mem::take(&mut state.usage)
     }
 
     /// Publish the thread id the moment a round persists it. The context a
@@ -1689,7 +2035,7 @@ impl Extensions {
     /// the given residents are still in flight.
     fn connecting(found: Discovered) -> ExtensionsConnecting {
         let context = Arc::new(Mutex::new(serde_json::json!({})));
-        let model: ModelCell = Arc::new(Mutex::new(None));
+        let model: ModelCell = empty_model_cell();
         let handle_context = Arc::clone(&context);
         let handle_model = Arc::clone(&model);
         let handle = std::thread::spawn(move || {
@@ -2444,16 +2790,25 @@ fn unique_tool_name(
     candidate
 }
 
+/// Effective deadline for one event on one resident: a `model: true`
+/// subscriber gets the longer compact budget so it can finish a host
+/// `model_request` round before its compact reply is abandoned.
+pub(super) fn event_timeout(spec: &events::EventSpec, model_allowed: bool) -> Duration {
+    if model_allowed {
+        spec.model_timeout.unwrap_or(spec.timeout)
+    } else {
+        spec.timeout
+    }
+}
+
 /// The host-to-extension notice that a call was abandoned (ctrl+c): the
 /// cancelled request's id, plus a fresh id so the frame keeps the protocol's
 /// shape. No reply is expected, and an extension that ignores it simply
 /// finishes into a reply nobody is waiting for.
 fn interrupt_frame(cancelled: u64) -> String {
-    let mut frame =
-        json!({"id": next_id(), "type": "interrupt", "v": proto::FRAME_VERSION, "cancelled": cancelled})
-        .to_string();
-    frame.push('\n');
-    frame
+    proto::frame_line(
+        &json!({"id": next_id(), "type": "interrupt", "v": proto::FRAME_VERSION, "cancelled": cancelled}),
+    )
 }
 
 /// A per-extension tool-call budget, when the initialize reply asks for one:
@@ -2545,7 +2900,21 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
 /// by [`connect_one`]; a lazy one stays dormant until `extension_call`.
 fn build_ext(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
     let path = &entry.path;
-    let lazy = entry.manifest.as_ref().and_then(|m| m.lazy.clone());
+    // keep the static lazy contract on the same one-hour timeout ceiling the
+    // live handshake enforces, so runtime and verification compare one rule
+    let lazy = entry
+        .manifest
+        .as_ref()
+        .and_then(|m| m.lazy.clone())
+        .map(|mut lazy| {
+            for tool in &mut lazy.tools {
+                tool.timeout = tool
+                    .timeout
+                    .filter(|secs| *secs > 0)
+                    .map(|secs| secs.min(TOOL_TIMEOUT_MAX.as_secs()));
+            }
+            lazy
+        });
     let state = if lazy.is_some() {
         "lazy: not started".to_string()
     } else {
@@ -2731,31 +3100,41 @@ impl Ext {
             .take()
             .ok_or_else(|| "no stderr pipe".to_string())?;
 
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || writer_loop(stdin, rx));
+        let outbound = proto::Outbound::new();
+        let writer_outbound = outbound.clone();
+        std::thread::spawn(move || writer_loop(stdin, writer_outbound));
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let dead = Arc::new(AtomicBool::new(false));
+        let oversized = Arc::new(AtomicBool::new(false));
         let progress: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let lanes: Arc<Mutex<VecDeque<(String, String)>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let child = Arc::new(Mutex::new(child));
+        let cancels = ModelCancels::default();
 
         let reader_pending = Arc::clone(&pending);
         let reader_dead = Arc::clone(&dead);
+        let reader_oversized = Arc::clone(&oversized);
         let reader_tail = Arc::clone(&self.tail);
         let reader_lanes = Arc::clone(&lanes);
         let reader_model = Arc::clone(&self.model);
         let reader_allowed = self.model_allowed;
-        let reader_writer = tx.clone();
+        let reader_writer = outbound.clone();
+        let reader_child = Arc::clone(&child);
+        let reader_cancels = cancels.clone();
         std::thread::spawn(move || {
             reader_loop(
                 stdout,
                 &reader_pending,
                 &reader_dead,
+                &reader_oversized,
                 &reader_tail,
                 &reader_lanes,
                 &reader_model,
                 reader_allowed,
                 &reader_writer,
+                &reader_child,
+                &reader_cancels,
             )
         });
 
@@ -2782,11 +3161,13 @@ impl Ext {
 
         Ok(Conn {
             child,
-            writer: tx,
+            writer: outbound,
             pending,
             dead,
             progress,
             lanes,
+            cancels,
+            settled: false,
         })
     }
 }

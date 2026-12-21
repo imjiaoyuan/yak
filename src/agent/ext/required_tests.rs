@@ -134,8 +134,9 @@ fn names(required: &[&str]) -> Vec<String> {
 fn kill_child(ext: &Arc<Ext>) {
     let mut guard = crate::core::sync::lock(&ext.conn);
     let conn = guard.as_mut().expect("the stub is connected");
-    let _ = conn.child.kill();
-    let _ = conn.child.wait();
+    let mut child = crate::core::sync::lock(&conn.child);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]

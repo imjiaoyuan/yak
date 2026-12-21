@@ -379,6 +379,14 @@ done
         "ran"
     );
     assert_eq!(count_lines(&calls), 1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ext.is_alive() {
+        assert!(
+            Instant::now() < deadline,
+            "the stub should exit after its reply"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let err = ext
         .call_tool("ping", &json!({}), None, None, &mut |_| {})
@@ -387,9 +395,13 @@ done
     assert_eq!(
         count_lines(&calls),
         1,
-        "the replayed call must not reach the restarted plugin"
+        "the restarted plugin must be refused before dispatch"
     );
-    assert_eq!(count_lines(&count), 2, "the restart reran initialize");
+    assert_eq!(
+        count_lines(&count),
+        2,
+        "the pre-dispatch restart reran initialize"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

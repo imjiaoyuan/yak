@@ -68,6 +68,22 @@ fn context_fields_absent_preserves_legacy_and_lists_validate() {
     assert!(err.contains("whitespace"), "{err}");
 }
 
+#[test]
+fn context_fields_unknown_names_stay_forward_compatible_and_omit() {
+    assert_eq!(
+        parse_context_fields(&json!({"context_fields": ["thread", "future_field"]})).unwrap(),
+        Some(vec!["thread".to_string(), "future_field".to_string()])
+    );
+    let line = Ext::frame_line(
+        &json!({"id": 1, "type": "call_tool"}),
+        Some(&json!({"thread": "T", "cwd": "/p"})),
+        Some(&["thread".to_string(), "future_field".to_string()]),
+    );
+    assert!(line.ends_with('\n'));
+    let frame: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(frame["context"], json!({"thread": "T"}), "{frame}");
+}
+
 #[cfg(unix)]
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -568,4 +584,207 @@ done
         .expect_err("the callback overran the deadline");
     assert_eq!(seen, 1);
     assert!(error.contains("timed out"), "{error}");
+}
+
+/// A local cancellation scope on one native provider stream interrupts only
+/// that stream's request id; a concurrent stream on the same resident keeps
+/// running and the process-wide interrupt flag stays untouched.
+#[cfg(unix)]
+#[test]
+fn local_cancel_scope_aborts_one_native_provider_stream_only() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = crate::core::testutil::scratch_dir("ext-native-cancel-isolation");
+    let seen_a = dir.join("seen_a");
+    let seen_b = dir.join("seen_b");
+    let release = dir.join("release");
+    let interrupts = dir.join("interrupts");
+    let script = write_script(
+        &dir,
+        "resident",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{{"id":%s,"result":{{"tools":[]}}}}\n' "$id" ;;
+    *'"tag":"a"'*) : > "{}" ;;
+    *'"tag":"b"'*)
+      : > "{}"
+      while [ ! -f "{}" ]; do sleep 0.01; done
+      printf '{{"id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *interrupt*) printf '%s\n' "$line" >> "{}" ;;
+  esac
+done
+"#,
+            seen_a.display(),
+            seen_b.display(),
+            release.display(),
+            interrupts.display()
+        ),
+    );
+    let ext = connect_stub(&script);
+    let global_before = crate::platform::interrupt::checked();
+    let id_a = next_id();
+    let token_a = Arc::new(AtomicBool::new(false));
+    let (tx_a, rx_a) = std::sync::mpsc::channel();
+    let ask_a = {
+        let ext = Arc::clone(&ext);
+        let token = Arc::clone(&token_a);
+        std::thread::spawn(move || {
+            let _scope = crate::core::http::cancel_scope(token);
+            let result = ext.request_stream(
+                &json!({"id": id_a, "type": "provider", "tag": "a"}),
+                Duration::from_secs(5),
+                &mut |_| Ok(()),
+            );
+            let _ = tx_a.send(result);
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !seen_a.exists() {
+        assert!(Instant::now() < deadline, "stream a reached the resident");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id_b = next_id();
+    let (tx_b, rx_b) = std::sync::mpsc::channel();
+    let ask_b = {
+        let ext = Arc::clone(&ext);
+        std::thread::spawn(move || {
+            let result = ext.request_stream(
+                &json!({"id": id_b, "type": "provider", "tag": "b"}),
+                Duration::from_secs(5),
+                &mut |_| Ok(()),
+            );
+            let _ = tx_b.send(result);
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !seen_b.exists() {
+        assert!(Instant::now() < deadline, "stream b reached the resident");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    token_a.store(true, Ordering::SeqCst);
+    let error_a = rx_a
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the cancelled stream returns promptly")
+        .unwrap_err();
+    assert!(error_a.contains("interrupted"), "{error_a}");
+    assert!(
+        rx_b.try_recv().is_err(),
+        "the concurrent stream must keep waiting"
+    );
+    std::fs::write(&release, b"go").unwrap();
+    rx_b.recv_timeout(Duration::from_secs(2))
+        .expect("the untouched stream completes")
+        .unwrap();
+    ask_a.join().unwrap();
+    ask_b.join().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let frames: Vec<Value> = loop {
+        let text = std::fs::read_to_string(&interrupts).unwrap_or_default();
+        if !text.trim().is_empty() {
+            break text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "the interrupt frame arrives");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(frames.iter().any(|frame| frame["cancelled"] == json!(id_a)));
+    assert!(!frames.iter().any(|frame| frame["cancelled"] == json!(id_b)));
+    assert_eq!(crate::platform::interrupt::checked(), global_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fatal writer failure wakes an in-flight waiter loudly instead of letting
+/// it sit until its timeout.
+#[cfg(unix)]
+#[test]
+fn a_fatal_writer_failure_wakes_a_waiting_request_loudly() {
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+    let ext = connect_stub(&write_stub_extension("writer_fatal", body));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asking = {
+        let ext = Arc::clone(&ext);
+        std::thread::spawn(move || {
+            let result = ext.request(
+                &json!({"id": next_id(), "type": "event", "name": "agent_start"}),
+                Duration::from_secs(5),
+                None,
+            );
+            let _ = tx.send(result);
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let handles = loop {
+        let handles = ext.conn_handles().unwrap();
+        if !crate::core::sync::lock(&handles.pending).is_empty() {
+            break handles;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request registers a waiter"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    handles.writer.fail("writer broke".to_string());
+    let error = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the waiter wakes on fatal writer failure")
+        .unwrap_err();
+    assert!(error.contains("writer broke"), "{error}");
+    asking.join().unwrap();
+}
+
+/// Saturated outbound control queue: shutdown frames cannot queue, but
+/// dropping the connection still records the failure, clears the queue and
+/// releases the writer instead of leaving it parked forever.
+#[cfg(unix)]
+#[test]
+fn dropping_a_resident_with_a_saturated_control_queue_releases_its_writer() {
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"id":%s,"result":{}}\n' "$id"; sleep 30 ;;
+  esac
+done
+"#;
+    let ext = connect_stub(&write_stub_extension("saturated_drop", body));
+    let handles = ext.conn_handles().unwrap();
+    let writer = handles.writer.clone();
+    let payload = format!("{}\n", "x".repeat(100 * 1024));
+    let mut saw_full = false;
+    for _ in 0..200 {
+        match writer.push_control(payload.clone()) {
+            Ok(()) => {}
+            Err(error) => {
+                assert!(error.contains("queue exceeded"), "{error}");
+                saw_full = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_full, "the control queue must saturate");
+    let started = std::time::Instant::now();
+    drop(ext);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "drop stays bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        writer.fatal().is_some(),
+        "a dropped shutdown frame must be loud"
+    );
+    assert!(writer.pop().is_none(), "the closed writer wakes and exits");
 }

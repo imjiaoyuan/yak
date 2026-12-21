@@ -9,7 +9,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use serde_json::json;
 
-use super::events::{EVENT_TIMEOUT, EVENTS, Failure, spec};
+use super::events::{EVENT_TIMEOUT, EVENTS, Failure, MODEL_COMPACT_TIMEOUT, spec};
 
 /// Events whose reply the host interprets: `Ext::fire`. `docs/extensions.md`
 /// names these five as the reply-bearing events.
@@ -109,6 +109,32 @@ fn every_event_uses_the_shared_deadline() {
         Duration::from_secs(5),
         "the timeout table in docs/extensions.md documents 5s"
     );
+}
+
+#[test]
+fn only_the_compact_event_has_a_model_capable_timeout() {
+    for event in EVENTS {
+        let expected = (event.name == "compact").then_some(MODEL_COMPACT_TIMEOUT);
+        assert_eq!(
+            event.model_timeout, expected,
+            "model timeout for '{}'",
+            event.name
+        );
+        assert_eq!(
+            super::event_timeout(event, false),
+            EVENT_TIMEOUT,
+            "ordinary subscriber budget for '{}'",
+            event.name
+        );
+        assert_eq!(
+            super::event_timeout(event, true),
+            expected.unwrap_or(event.timeout),
+            "model-capable subscriber budget for '{}'",
+            event.name
+        );
+    }
+    assert_eq!(MODEL_COMPACT_TIMEOUT, Duration::from_secs(125));
+    assert!(MODEL_COMPACT_TIMEOUT > super::events::MODEL_REQUEST_TIMEOUT);
 }
 
 #[test]
