@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -370,6 +371,34 @@ class McpResourceTests(unittest.TestCase):
             "    sys.stdout.flush()\n"
         ) % (protocol, protocol)
 
+    def deferred_recording_server(self, tools, calls_path):
+        return (
+            "import json, sys\n"
+            f"tools = json.loads({json.dumps(json.dumps(tools or []))})\n"
+            f"calls = {str(calls_path)!r}\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        result = {'protocolVersion': '2025-06-18', 'capabilities': {},\n"
+            "                  'serverInfo': {'name': 'lazy', 'version': '1'}}\n"
+            "    elif method == 'tools/list':\n"
+            "        result = {'tools': tools}\n"
+            "    elif method == 'tools/call':\n"
+            "        params = msg.get('params') or {}\n"
+            "        with open(calls, 'a', encoding='utf-8') as f:\n"
+            "            f.write(json.dumps(params) + '\\n')\n"
+            "        result = {'content': [{'type': 'text', 'text':\n"
+            "                  'ran ' + str(params.get('name'))}]}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'],\n"
+            "                                 'result': result}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+
     def test_a_schema_without_type_keeps_its_parameters(self):
         # a JSON Schema may omit "type": the old type check replaced it
         # with a no-argument schema and the model lost every parameter
@@ -508,6 +537,356 @@ class McpResourceTests(unittest.TestCase):
                              "name": "fake__ping", "args": {}}])[1]
         self.assertIn("[structuredContent]", reply["result"])
         self.assertIn('"k": 1', reply["result"])
+
+    def test_deferred_search_returns_whole_schemas_summary_and_exact_identity(self):
+        calls = self.root / "calls.log"
+        tools = [
+            {"name": "alpha", "description": "mentions echo in prose",
+             "inputSchema": {"type": "object", "properties": {
+                 "payload": {"type": "string", "description": "x" * 2000}},
+                 "required": ["payload"]}},
+            {"name": "echo", "description": "exact echo tool",
+             "inputSchema": {"type": "object", "properties": {
+                 "text": {"type": "string"}}, "required": ["text"]}},
+        ]
+        path = self.write_server(
+            "lazy_mcp.py", self.deferred_recording_server(tools, calls))
+        self.write_config({"lazy": {
+            "command": sys.executable, "args": [str(path)], "defer": True}})
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1},
+            {"type": "call_tool", "id": 2, "v": 1, "name": "lazy__search",
+             "args": {"query": "echo"}},
+            {"type": "call_tool", "id": 3, "v": 1, "name": "lazy__search",
+             "args": {"query": "echo", "detail": "summary"}},
+            {"type": "call_tool", "id": 4, "v": 1, "name": "lazy__search",
+             "args": {"query": "lazy/alpha"}},
+            {"type": "call_tool", "id": 5, "v": 1, "name": "lazy__search",
+             "args": {"detail": "brief"}},
+            {"type": "call_tool", "id": 6, "v": 1, "name": "lazy__search",
+             "args": {"offset": -1}},
+        ])
+        full = replies[1]["result"]
+        self.assertIn("lazy/echo  [exec]", full)
+        self.assertIn("lazy/alpha  [exec]", full)
+        self.assertLess(full.index("lazy/echo"), full.index("lazy/alpha"))
+        self.assertIn("parameters:", full)
+        self.assertIn('"description":"' + "x" * 2000 + '"', full)
+        summary = replies[2]["result"]
+        self.assertIn("lazy/echo", summary)
+        self.assertNotIn("parameters:", summary)
+        self.assertNotIn("x" * 100, summary)
+        exact = replies[3]["result"]
+        self.assertIn("lazy/alpha", exact)
+        self.assertIn("parameters:", exact)
+        self.assertNotIn("lazy/echo", exact)
+        self.assertIn("detail", replies[4]["error"])
+        self.assertIn("offset", replies[5]["error"])
+        self.assertFalse(calls.exists(), "search must not call the server")
+
+    def test_deferred_search_pages_bounded_schemas_and_rejects_oversized_ones(self):
+        def tool(name, width):
+            return {"name": name, "description": name, "inputSchema": {
+                "type": "object", "properties": {
+                    "big": {"type": "string", "description": "x" * width}}}}
+        tools = [tool("one", 20000), tool("two", 20000),
+                 tool("three", 20000), tool("huge", 40000)]
+        path = self.write_server(
+            "lazy_mcp.py",
+            self.deferred_recording_server(tools, self.root / "calls.log"))
+        self.write_config({"lazy": {
+            "command": sys.executable, "args": [str(path)], "defer": True}})
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1},
+            {"type": "call_tool", "id": 2, "v": 1, "name": "lazy__search",
+             "args": {}},
+            {"type": "call_tool", "id": 3, "v": 1, "name": "lazy__search",
+             "args": {"offset": 1}},
+            {"type": "call_tool", "id": 4, "v": 1, "name": "lazy__search",
+             "args": {"offset": 2}},
+            {"type": "call_tool", "id": 5, "v": 1, "name": "lazy__search",
+             "args": {"query": "huge"}},
+            {"type": "call_tool", "id": 6, "v": 1, "name": "lazy__search",
+             "args": {"offset": 9}},
+            {"type": "call_tool", "id": 7, "v": 1, "name": "lazy__search",
+             "args": {"limit": 10 ** 400}},
+            {"type": "call_tool", "id": 8, "v": 1, "name": "lazy__search",
+             "args": {"offset": 10 ** 400}},
+        ])
+        first = replies[1]["result"]
+        self.assertIn("lazy/one", first)
+        self.assertNotIn("lazy/two", first)
+        self.assertIn("matches 1-1 of 4; next_offset: 1", first)
+        self.assertIn("x" * 20000, first)
+        second = replies[2]["result"]
+        self.assertIn("lazy/two", second)
+        self.assertNotIn("lazy/one", second)
+        self.assertIn("next_offset: 2", second)
+        third = replies[3]["result"]
+        self.assertIn("lazy/three", third)
+        self.assertIn("next_offset: 3", third)
+        self.assertNotIn("lazy/huge", third)
+        huge = replies[4]
+        self.assertNotIn("result", huge)
+        self.assertIn("lazy/huge", huge["error"])
+        self.assertIn("32768", huge["error"])
+        self.assertIn("past the 4", replies[5]["result"])
+        self.assertIn("between 1 and 25", replies[6]["error"])
+        self.assertIn("past the 4", replies[7]["result"])
+
+    def test_deferred_call_validation_and_identity_routing(self):
+        calls = self.root / "calls.log"
+        tools = [
+            {"name": "write", "description": "write", "inputSchema": {
+                "type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "nested": {"type": "object", "properties": {
+                        "flag": {"type": "boolean"}}, "required": ["flag"]},
+                    "mode": {"type": "string", "enum": ["a", "b"]},
+                    "ratio": {"type": "number"}},
+                "required": ["path", "count"]}},
+            {"name": "lazy/odd", "description": "slash", "inputSchema": {
+                "type": "object", "properties": {"x": {"type": "string"}}}},
+        ]
+        path = self.write_server(
+            "lazy_mcp.py", self.deferred_recording_server(tools, calls))
+        self.write_config({"lazy": {
+            "command": sys.executable, "args": [str(path)], "defer": True}})
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1},
+            {"type": "call_tool", "id": 2, "v": 1, "name": "lazy__call",
+             "args": {"name": "write", "arguments": {"count": 1}}},
+            {"type": "call_tool", "id": 3, "v": 1, "name": "lazy__call",
+             "args": {"name": "write",
+                      "arguments": {"path": "p", "count": "1"}}},
+            {"type": "call_tool", "id": 4, "v": 1, "name": "lazy__call",
+             "args": {"name": "write", "arguments": {
+                 "path": "p", "count": 1, "nested": {}}}},
+            {"type": "call_tool", "id": 5, "v": 1, "name": "lazy__call",
+             "args": {"name": "lazy/write", "arguments": {
+                 "path": "p", "count": 2.0, "mode": "z",
+                 "ratio": 10 ** 400}}},
+            {"type": "call_tool", "id": 6, "v": 1, "name": "lazy__call",
+             "args": {"name": "lazy__write",
+                      "arguments": {"path": "p", "count": 10 ** 400}}},
+            {"type": "call_tool", "id": 7, "v": 1, "name": "lazy__call",
+             "args": {"name": "lazy/lazy/odd", "arguments": {"x": "ok"}}},
+            {"type": "call_tool", "id": 8, "v": 1, "name": "lazy__call",
+             "args": {"name": "write", "arguments": []}},
+        ])
+        self.assertIn("missing required argument 'path'", replies[1]["error"])
+        self.assertIn("must be of type integer", replies[2]["error"])
+        self.assertIn("missing required argument 'nested.flag'", replies[3]["error"])
+        self.assertEqual(replies[4]["result"], "ran write")
+        self.assertEqual(replies[5]["result"], "ran write")
+        self.assertEqual(replies[6]["result"], "ran lazy/odd")
+        self.assertIn("arguments", replies[7]["error"])
+        recorded = [json.loads(line) for line in
+                    calls.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([item["name"] for item in recorded],
+                         ["write", "write", "lazy/odd"])
+        self.assertEqual(recorded[0]["arguments"],
+                         {"path": "p", "count": 2.0, "mode": "z",
+                          "ratio": 10 ** 400},
+                         "complex enum constraints stay server-authoritative")
+        self.assertEqual(recorded[1]["arguments"]["count"], 10 ** 400)
+
+    def test_large_tool_text_is_bounded_spilled_and_marked(self):
+        big = "A" * 200000
+        self.bridge(self.tool_server(
+            [{"name": "big", "inputSchema": {"type": "object", "properties": {}}}],
+            {"content": [{"type": "text", "text": big}]}))
+        user_dir = self.root / "user"
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1,
+             "params": {"user_dir": str(user_dir)}},
+            {"type": "call_tool", "id": 2, "v": 1,
+             "name": "fake__big", "args": {}},
+        ])
+        result = replies[1]["result"]
+        self.assertLess(len(result), 50000)
+        self.assertTrue(result.startswith("A" * 100))
+        self.assertIn("[truncated fake/big output: showing first ", result)
+        self.assertIn(f"of {len(big)} UTF-8 bytes; full output saved at ", result)
+        path = result.split("full output saved at ", 1)[1].split("]", 1)[0]
+        saved = Path(path)
+        self.assertEqual(saved.parent, user_dir / "tmp")
+        self.assertEqual(saved.read_text(encoding="utf-8"), big)
+        if os.name != "nt":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_long_names_spill_to_a_bounded_filename_with_full_provenance(self):
+        server = "s" * 120
+        tool = "t" * 120
+        big = "L" * 100000
+        path = self.write_server("long_mcp.py", self.tool_server(
+            [{"name": tool, "inputSchema": {"type": "object", "properties": {}}}],
+            {"content": [{"type": "text", "text": big}]}))
+        self.write_config({server: {
+            "command": sys.executable, "args": [str(path)]}})
+        user_dir = self.root / "user"
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1,
+             "params": {"user_dir": str(user_dir)}},
+            {"type": "call_tool", "id": 2, "v": 1,
+             "name": f"{server}__{tool}", "args": {}},
+        ])
+        result = replies[1]["result"]
+        self.assertIn(f"[truncated {server}/{tool} output:", result)
+        saved = Path(result.split("full output saved at ", 1)[1].split("]", 1)[0])
+        self.assertEqual(saved.parent, user_dir / "tmp")
+        self.assertLessEqual(len(saved.name), 140)
+        self.assertEqual(saved.read_text(encoding="utf-8"), big)
+
+    def test_large_structured_content_is_bounded_with_full_spill(self):
+        blob = "B" * 200000
+        self.bridge(self.tool_server(
+            [{"name": "big", "inputSchema": {"type": "object", "properties": {}}}],
+            {"content": [{"type": "text", "text": "small"}],
+             "structuredContent": {"blob": blob}}))
+        user_dir = self.root / "user"
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1,
+             "params": {"user_dir": str(user_dir)}},
+            {"type": "call_tool", "id": 2, "v": 1,
+             "name": "fake__big", "args": {}},
+        ])
+        result = replies[1]["result"]
+        self.assertLess(len(result), 50000)
+        self.assertIn("[structuredContent]", result)
+        self.assertIn("[truncated fake/big output:", result)
+        path = result.split("full output saved at ", 1)[1].split("]", 1)[0]
+        spilled = Path(path).read_text(encoding="utf-8")
+        self.assertIn("[structuredContent]", spilled)
+        self.assertIn(blob, spilled)
+
+    def test_unspillable_large_result_fails_loudly(self):
+        self.bridge(self.tool_server(
+            [{"name": "big", "inputSchema": {"type": "object", "properties": {}}}],
+            {"content": [{"type": "text", "text": "C" * 100000}]}))
+        blocked = self.root / "blocked"
+        blocked.write_text("not a directory", encoding="utf-8")
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1,
+             "params": {"user_dir": str(blocked)}},
+            {"type": "call_tool", "id": 2, "v": 1,
+             "name": "fake__big", "args": {}},
+        ])
+        self.assertNotIn("result", replies[1])
+        self.assertIn("could not be saved", replies[1]["error"])
+        self.assertIn("48000-byte bridge output cap", replies[1]["error"])
+
+    def test_initialize_declares_only_images_context_and_image_call_honors_it(self):
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+        self.bridge(self.tool_server(
+            [{"name": "shot", "inputSchema": {"type": "object", "properties": {}}}],
+            {"content": [{"type": "text", "text": "shot"},
+                          {"type": "image", "mimeType": "image/png",
+                           "data": png}]}))
+        user_dir = self.root / "user"
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1,
+             "params": {"user_dir": str(user_dir)}},
+            {"type": "call_tool", "id": 2, "v": 1, "name": "fake__shot",
+             "args": {}, "context": {"images": False}},
+            {"type": "call_tool", "id": 3, "v": 1, "name": "fake__shot",
+             "args": {}, "context": {"images": True}},
+        ])
+        self.assertEqual(replies[0]["result"]["context_fields"], ["images"])
+        blind = replies[1]["result"]
+        self.assertIsInstance(blind, str)
+        self.assertIn("the current model does not support images", blind)
+        sighted = replies[2]["result"]
+        self.assertIsInstance(sighted, dict)
+        self.assertEqual(sighted["text"], "shot")
+        self.assertEqual(len(sighted["attachments"]), 1)
+        path = Path(sighted["attachments"][0])
+        self.assertEqual(path.parent, user_dir / "tmp")
+        self.assertEqual(len(list((user_dir / "tmp").iterdir())), 1)
+
+    def test_a_cold_deferred_resource_server_keeps_and_serves_its_tools(self):
+        pages = {"resources/list": {"first": {"resources": [
+            {"uri": "file:///r", "name": "R"}]}},
+            "resources/templates/list": {"first": {"resourceTemplates": []}}}
+        reads = {"file:///r": [{"uri": "file:///r", "mimeType": "text/plain",
+                               "text": "resource body"}]}
+        path = self.write_server("fake_mcp.py",
+                                 fake_server({"resources": {}}, pages, reads))
+        self.write_config({"lazy": {"command": sys.executable,
+                                    "args": [str(path)], "defer": True}})
+        replies = self.drive([
+            {"type": "initialize", "id": 1, "v": 1},
+            {"type": "call_tool", "id": 2, "v": 1,
+             "name": "lazy__resources", "args": {}},
+            {"type": "call_tool", "id": 3, "v": 1,
+             "name": "lazy__resource", "args": {"uri": "file:///r"}},
+        ])
+        self.assertEqual([t["name"] for t in replies[0]["result"]["tools"]],
+                         ["lazy__resources", "lazy__resource",
+                          "lazy__search", "lazy__call"],
+                         "retain the prospective resource pair on a cold deferred server")
+        self.assertIn("file:///r", replies[1]["result"])
+        self.assertIn("resource body", replies[2]["result"])
+        self.assertIs(self.cache()["lazy"]["resources"], True)
+
+    def test_a_deferred_call_is_not_replayed_after_transport_failure(self):
+        spawns = self.root / "spawns.log"
+        effects = self.root / "effects.log"
+        path = self.write_server("crash_mcp.py", (
+            "import json, os, sys, time\n"
+            "for _ in range(20):\n"
+            "    try:\n"
+            f"        open({str(spawns)!r}, 'a').write('spawn\\n')\n"
+            "        break\n"
+            "    except PermissionError:\n"
+            "        time.sleep(0.05)\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        result = {'protocolVersion': '2025-06-18', 'capabilities': {},\n"
+            "                  'serverInfo': {'name': 'crash', 'version': '1'}}\n"
+            "    elif method == 'tools/list':\n"
+            "        result = {'tools': [\n"
+            "            {'name': 'side', 'inputSchema': {'type': 'object', 'properties': {}}},\n"
+            "            {'name': 'ping', 'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
+            "    elif method == 'tools/call' and msg['params']['name'] == 'side':\n"
+            f"        open({str(effects)!r}, 'a').write('side\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        os._exit(0)\n"
+            "    elif method == 'tools/call':\n"
+            "        result = {'content': [{'type': 'text', 'text': 'pong'}]}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'],"
+            " 'result': result}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        ))
+        self.write_config({"lazy": {
+            "command": sys.executable, "args": [str(path)], "defer": True}})
+        session = self.session()
+        session.send({"type": "initialize", "id": 1, "v": 1})
+        self.assertIn("lazy__call",
+                      [t["name"] for t in session.recv_id(1)["result"]["tools"]])
+        session.send({"type": "call_tool", "id": 2, "v": 1,
+                      "name": "lazy__call",
+                      "args": {"name": "side", "arguments": {}}})
+        failed = session.recv_id(2, timeout=15)
+        self.assertIn("error", failed, failed)
+        self.assertIn("not retried", failed["error"].lower())
+        self.assertIn("may have executed", failed["error"].lower())
+        self.wait_until(effects.exists, what="the deferred side effect")
+        self.assertEqual(effects.read_text(encoding="utf-8").split(), ["side"])
+        self.assertEqual(spawns.read_text(encoding="utf-8").count("spawn"), 1)
+        session.send({"type": "call_tool", "id": 3, "v": 1,
+                      "name": "lazy__call",
+                      "args": {"name": "ping", "arguments": {}}})
+        self.assertEqual(session.recv_id(3, timeout=15).get("result"), "pong")
+        self.assertEqual(effects.read_text(encoding="utf-8").split(), ["side"])
+        self.assertEqual(spawns.read_text(encoding="utf-8").count("spawn"), 2)
 
     def test_host_interrupt_cancels_the_mapped_server_request_and_followup_works(self):
         # the host abandons a slow call with {"type":"interrupt",
