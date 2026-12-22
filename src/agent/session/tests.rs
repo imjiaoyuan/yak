@@ -799,10 +799,11 @@ fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
     let err = session
         .run_task_streamed_pub(
             "go",
+            "helper-billing-max",
             Vec::new(),
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect_err("the helper plus main round crosses the token budget");
     assert!(err.contains("60-token budget"), "{err}");
@@ -895,10 +896,11 @@ fn failed_helper_partial_usage_is_billed_once() {
     session
         .run_task_streamed_pub(
             "go",
+            "helper-billing-failed",
             Vec::new(),
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("the helper failure is reported to the extension, not the task");
     assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
@@ -995,10 +997,11 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
     session
         .run_task_streamed_pub(
             "first",
+            "helper-async-first",
             Vec::new(),
             &mut |event| first_events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("first task");
     assert_eq!(
@@ -1027,10 +1030,11 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
     let err = session
         .run_task_streamed_pub(
             "second",
+            "helper-async-second",
             Vec::new(),
             &mut |event| second_events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect_err("the idle helper already spends past the new task budget");
     assert!(err.contains("1-token budget"), "{err}");
