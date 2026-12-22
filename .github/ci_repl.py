@@ -233,7 +233,7 @@ def hand_edited_provider_lane(binary, work, env):
             read_until(fd, rb">")
             OUT.clear()
             send(fd, b"verify old key\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_model"] == "old-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer old-key", seen["last_auth"]
 
@@ -256,10 +256,10 @@ def hand_edited_provider_lane(binary, work, env):
             read_until(fd, rb"thinking:")
             send(fd, b"\r")
             read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash",
-                             rb">(?:\x1b\[[0-9;]*m)* ")
+                             rb"\x1b\[1m>\x1b\[0m ")
             OUT.clear()
             send(fd, b"verify new key\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_model"] == "new-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer new-key", seen["last_auth"]
 
@@ -271,12 +271,12 @@ def hand_edited_provider_lane(binary, work, env):
             read_until(fd, rb"thinking:")
             read_until(fd, rb"high")
             send(fd, b"\x1b[B\x1b[B\r")
-            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb"\x1b\[1m>\x1b\[0m ")
             with open(config_path) as f:
                 assert json.load(f)["models"]["thinking"] == "high"
             OUT.clear()
             send(fd, b"verify thinking effort\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_model"] == "new-flash"
             assert seen["last_effort"] == "high", seen["last_effort"]
 
@@ -362,7 +362,7 @@ def model_default_lane(binary, env):
                 send(fd, b"new-flash\r")
                 read_until(fd, rb"thinking:")
                 send(fd, b"\r")
-                read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash", rb">(?:\x1b\[[0-9;]*m)* ")
+                read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash", rb"\x1b\[1m>\x1b\[0m ")
                 with open(config_path) as f:
                     assert json.load(f)["models"]["default"] == "mock/new-flash"
                 with open(pins_path, "rb") as f:
@@ -370,7 +370,7 @@ def model_default_lane(binary, env):
                 assert b"pinned for" not in out_bytes(), "the core must not claim to pin the directory"
                 OUT.clear()
                 send(fd, b"remember this model\r")
-                read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+                read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
                 assert seen["last_model"] == "new-flash", "the current session must switch too"
                 if enabled:
                     deadline = time.monotonic() + 3
