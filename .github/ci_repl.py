@@ -287,7 +287,7 @@ def hand_edited_provider_lane(binary, work, env):
             send(fd, b"live composer probe\r")
             read_until(fd, rb"live output above composer")
             send(fd, b"/thinking low\r")
-            read_until(fd, rb"Thinking: low \(next model request\)")
+            read_until(fd, rb"Thinking: High \xe2\x86\x92 Low")
             send(fd, b"live supplement one\r")
             read_until(fd, rb"1 pending")
             send(fd, b"live supplement two\r")

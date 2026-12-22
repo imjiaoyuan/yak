@@ -63,7 +63,14 @@ pub fn repl(
         } else {
             let (draft, cursor) = live_input.take_draft();
             editor.restore_draft(draft, cursor);
-            editor.read_line(&prompt, &help, &completer, &is_command)
+            editor.read_line(
+                &prompt,
+                &help,
+                live_input.take_idle_phase(),
+                session.thinking.as_deref(),
+                &completer,
+                &is_command,
+            )
         };
         let line = match result {
             crate::term::lineedit::LineResult::Line(l) => l,
@@ -297,7 +304,13 @@ fn run_task_logged(
     // every later, unrelated message (and re-bill the image each time)
     live_input.begin_task();
     let result = session.run_task_live(text, attachments.clone(), live_input);
-    let remaining = live_input.end_task();
+    use crate::term::lineedit::TaskPhase;
+    let phase = match &result {
+        Ok((outcome, _)) if outcome.interrupted => TaskPhase::Interrupted,
+        Ok(_) => TaskPhase::Ready,
+        Err(_) => TaskPhase::Error,
+    };
+    let remaining = live_input.end_task(phase);
     if remaining > 0 {
         eprintln!("{remaining} unprocessed supplement(s) retained in the input draft");
     }
@@ -588,6 +601,9 @@ fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> V
     let mut lines: Vec<String> = [
         "/model         switch model and thinking effort, saved as the global default",
         "/thinking      choose the current model's thinking effort (or pass a level)",
+        "/th + Tab      open the thinking picker with Enter; arrows and Enter select, Esc cancels",
+        "during a task: Enter submits a supplement; /next <task> queues a separate task",
+        "Esc / Ctrl+C  interrupt the running task",
         "/resume [ID]   load a past session (id/prefix, or pick)",
         "/tree          jump between branches of this session",
         "/clear         fresh session",

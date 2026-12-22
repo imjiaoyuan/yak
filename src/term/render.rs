@@ -357,7 +357,7 @@ impl TaskView {
         self.close_thinking();
         self.streamed_any = true;
         if let Some(input) = &self.input {
-            input.set_task_status("responding".into());
+            input.set_task_status(crate::term::lineedit::TaskPhase::Running);
         }
         crate::core::sync::lock(&self.renderer).push_delta(text);
         self.ensure_flusher();

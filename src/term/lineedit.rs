@@ -95,6 +95,8 @@ impl LineEditor {
         &mut self,
         prompt: &str,
         help: &str,
+        phase: TaskPhase,
+        effort: Option<&str>,
         completer: &dyn Fn(&str) -> Vec<String>,
         is_command: &dyn Fn(&str) -> bool,
     ) -> LineResult {
@@ -106,15 +108,11 @@ impl LineEditor {
         let mut kitty = Some(KittyKeys::new());
         let mut focus_mode = Some(FocusReport::new());
         let mut out = std::io::stderr();
-        let _ = write!(out, "{prompt}");
-        let _ = out.flush();
-        let mut line = InputLine::new();
+        let mut line = InputLine::new(phase, effort);
 
         let mut buf = std::mem::take(&mut self.draft);
         let mut cursor = self.draft_cursor.min(buf.len());
-        if !buf.is_empty() {
-            line.draw(&mut out, prompt, &buf, cursor, is_command);
-        }
+        line.draw(&mut out, prompt, &buf, cursor, is_command);
         let mut nav = Nav::live(self.history.len());
         // single-entry kill buffer: ctrl+k/u/w and alt+d/backspace write,
         // ctrl+y pastes it back (it survives submit and clear)
@@ -141,6 +139,9 @@ impl LineEditor {
                     RawByte::Timeout => {}
                 }
             };
+            // A completed error/interruption is visible at the idle prompt.
+            // Editing a new draft moves the display back to Ready.
+            line.phase = TaskPhase::Ready;
             // kitty-protocol terminals re-encode plain ctrl+letter keys as
             // CSI u (`ctrl+c` arrives as CSI 99;5u): fold them back to the
             // C0 byte so every ctrl binding keeps working. A lone ESC (no
@@ -326,6 +327,7 @@ impl LineEditor {
                         Err(why) => notice = Some(why),
                     }
                     if let Some(why) = notice {
+                        line.settle(&mut out, prompt, &buf, is_command);
                         let _ = writeln!(
                             out,
                             "{}({why}){}",
@@ -338,7 +340,7 @@ impl LineEditor {
                 }
                 0x0f => {
                     // ctrl+o: full help page
-                    let _ = writeln!(out);
+                    line.settle(&mut out, prompt, &buf, is_command);
                     let _ = writeln!(out, "{help}");
                     line.rows = 0; // the region restarts below the help text
                     line.draw(&mut out, prompt, &buf, cursor, is_command);
@@ -483,7 +485,7 @@ impl LineEditor {
                             line.draw(&mut out, prompt, &buf, cursor, is_command);
                         }
                         None if candidates.len() > 1 => {
-                            let _ = writeln!(out);
+                            line.settle(&mut out, prompt, &buf, is_command);
                             let listing: Vec<&str> = candidates
                                 .iter()
                                 .map(|s| s.as_str())
@@ -1028,6 +1030,8 @@ struct InputLine {
     /// so a mismatch means `rows` no longer maps the screen — repaint from a
     /// fresh region instead of walking a stale count upward
     width: usize,
+    phase: TaskPhase,
+    effort: Option<String>,
 }
 
 /// Hanging indent for wrapped input rows, matching the chrome column.
@@ -1116,8 +1120,13 @@ impl Drop for FocusReport {
 }
 
 impl InputLine {
-    fn new() -> InputLine {
-        InputLine { rows: 0, width: 0 }
+    fn new(phase: TaskPhase, effort: Option<&str>) -> InputLine {
+        InputLine {
+            rows: 0,
+            width: 0,
+            phase,
+            effort: effort.map(str::to_string),
+        }
     }
 
     fn draw(
@@ -1129,16 +1138,23 @@ impl InputLine {
         is_command: &dyn Fn(&str) -> bool,
     ) {
         let cols = crate::term::columns();
+        let c = crate::theme::cursor();
         if self.rows > 0 && self.width != 0 && self.width != cols {
-            let _ = writeln!(out);
+            let _ = write!(out, "{}\r{}", c.up(self.rows), c.clear_below());
             self.rows = 0;
         }
         self.width = cols;
-        let c = crate::theme::cursor();
         if self.rows > 0 {
             let _ = write!(out, "{}", c.up(self.rows));
         }
-        let _ = write!(out, "\r");
+        let _ = write!(out, "\r{}", c.clear_line);
+        let status = task_status_frame(
+            self.phase,
+            self.effort.as_deref(),
+            self.effort.as_deref(),
+            cols,
+        );
+        let _ = writeln!(out, "{status}");
         let (crow, ccol, last) = self.render(out, prompt, buf, cursor, is_command);
         let _ = write!(out, "{}", c.clear_below());
         if last > crow {
@@ -1146,7 +1162,7 @@ impl InputLine {
         }
         let _ = write!(out, "{}", c.column(ccol + 1));
         let _ = out.flush();
-        self.rows = crow;
+        self.rows = crow + 1;
     }
 
     /// Final render plus newline; the region ends and row tracking resets.
@@ -1160,8 +1176,12 @@ impl InputLine {
         if self.rows > 0 {
             let _ = write!(out, "{}", crate::theme::cursor().up(self.rows));
         }
-        let _ = write!(out, "\r");
+        // Replace the transient status and editor region with the submitted
+        // prompt, so Ready/Interrupted/Error never accumulate in scrollback.
+        let c = crate::theme::cursor();
+        let _ = write!(out, "\r{}", c.clear_line);
         let _ = self.render(out, prompt, buf, buf.len(), is_command);
+        let _ = write!(out, "{}", c.clear_below());
         let _ = writeln!(out);
         let _ = out.flush();
         self.rows = 0;
@@ -1627,6 +1647,95 @@ fn clamp_top(sel: usize, len: usize, budget: usize, top: usize) -> usize {
     top
 }
 
+/// The live terminal's visible task phase; model and tool scheduling stay
+/// in the agent loop. Only the presentation consumes these values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskPhase {
+    #[default]
+    Ready,
+    Thinking,
+    Running,
+    Waiting,
+    Interrupted,
+    Error,
+}
+
+impl TaskPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Thinking => "Thinking",
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::Interrupted => "Interrupted",
+            Self::Error => "Error",
+        }
+    }
+
+    /// The requested semantic colors, with the nearest 256-color index for
+    /// terminals that do not advertise truecolor.
+    fn palette(self) -> ((u8, u8, u8), u8) {
+        match self {
+            Self::Ready => ((156, 163, 175), 248),
+            Self::Thinking => ((96, 165, 250), 75),
+            Self::Running => ((34, 197, 94), 41),
+            Self::Waiting => ((234, 179, 8), 178),
+            Self::Interrupted => ((249, 115, 22), 202),
+            Self::Error => ((239, 68, 68), 203),
+        }
+    }
+
+    fn color(self) -> String {
+        let (rgb, ansi) = self.palette();
+        crate::theme::status_color(rgb, ansi)
+    }
+}
+
+fn effort_title(level: Option<&str>) -> String {
+    let mut chars = level.unwrap_or("default").chars();
+    chars.next().map_or_else(
+        || "Default".into(),
+        |first| first.to_uppercase().collect::<String>() + chars.as_str(),
+    )
+}
+
+fn task_status_text(phase: TaskPhase, applied: Option<&str>, selected: Option<&str>) -> String {
+    let effort = if applied == selected {
+        effort_title(applied)
+    } else {
+        format!("{} → {}", effort_title(applied), effort_title(selected))
+    };
+    format!("● {} │ Thinking: {effort}", phase.label())
+}
+
+fn fit_footer_line(text: &str, cols: usize) -> String {
+    use crate::core::render_md::char_width;
+    let mut width = 0;
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take_while(|&ch| {
+            width += char_width(ch);
+            width < cols
+        })
+        .collect()
+}
+
+fn task_status_frame(
+    phase: TaskPhase,
+    applied: Option<&str>,
+    selected: Option<&str>,
+    cols: usize,
+) -> String {
+    let text = task_status_text(phase, applied, selected);
+    let (state, details) = text.split_once(" │ ").expect("status separator");
+    let reset = &crate::theme::err().reset;
+    let state = fit_footer_line(state, cols);
+    let remaining = cols.saturating_sub(crate::core::render_md::cell_width(&state));
+    let details = fit_footer_line(&format!(" │ {details}"), remaining);
+    let gray = crate::theme::status_color((107, 114, 128), 242);
+    format!("{}{state}{reset}{gray}{details}{reset}", phase.color())
+}
+
 /// The REPL's drafts and already-submitted messages outlive a task and any
 /// approval prompt. Only the active watcher reads stdin.
 #[derive(Clone, Default)]
@@ -1642,7 +1751,7 @@ struct LiveInputState {
     next_tasks: std::collections::VecDeque<String>,
     accepting: bool,
     receipt: String,
-    task_status: String,
+    task_status: TaskPhase,
     effort_choices: Vec<Option<String>>,
     effort_applied: Option<String>,
     effort_selected: Option<String>,
@@ -1676,6 +1785,7 @@ impl LiveInput {
     pub fn begin_task(&self) {
         let mut state = crate::core::sync::lock(&self.state);
         state.accepting = true;
+        state.task_status = TaskPhase::Running;
         state.receipt.clear();
     }
 
@@ -1686,7 +1796,7 @@ impl LiveInput {
         state.effort_applied = current.clone();
         state.effort_selected = current;
         state.effort_picker = None;
-        state.task_status.clear();
+        state.task_status = TaskPhase::Running;
     }
 
     /// A selection is a local control, not a user prompt. Repeated selections
@@ -1697,7 +1807,7 @@ impl LiveInput {
             return None;
         }
         state.effort_applied = state.effort_selected.clone();
-        state.receipt = format!("Thinking: {} applied", state.effort_label());
+        state.receipt.clear();
         Some(state.effort_applied.clone())
     }
 
@@ -1705,8 +1815,23 @@ impl LiveInput {
         crate::core::sync::lock(&self.state).effort_selected.clone()
     }
 
-    pub fn set_task_status(&self, status: String) {
-        crate::core::sync::lock(&self.state).task_status = status;
+    pub fn set_task_status(&self, status: TaskPhase) {
+        let mut state = crate::core::sync::lock(&self.state);
+        if state.task_status != TaskPhase::Interrupted {
+            state.task_status = status;
+        }
+    }
+
+    fn interrupt_task(&self) {
+        self.set_task_status(TaskPhase::Interrupted);
+        crate::core::http::request_interrupt();
+    }
+
+    pub fn take_idle_phase(&self) -> TaskPhase {
+        let mut state = crate::core::sync::lock(&self.state);
+        let phase = state.task_status;
+        state.task_status = TaskPhase::Ready;
+        phase
     }
 
     pub fn has_steering(&self) -> bool {
@@ -1727,16 +1852,19 @@ impl LiveInput {
         }
         let messages: Vec<_> = state.pending.drain(..).collect();
         if !messages.is_empty() {
-            state.receipt = format!("Applying {} supplement(s) to this task", messages.len());
+            state.receipt.clear();
         }
         messages
     }
 
     /// Cancellation, errors and hard limits leave unprocessed supplements in
     /// an editable draft. They never silently start an independent task.
-    pub fn end_task(&self) -> usize {
+    pub fn end_task(&self, phase: TaskPhase) -> usize {
         let mut state = crate::core::sync::lock(&self.state);
         state.accepting = false;
+        state.task_status = phase;
+        state.effort_picker = None;
+        state.receipt.clear();
         let count = state.pending.len();
         if count > 0 {
             let mut remaining = state.pending.drain(..).collect::<Vec<_>>().join("\n\n");
@@ -1755,23 +1883,16 @@ impl LiveInputState {
     fn insert(&mut self, text: &str) {
         if !text.is_empty() {
             self.cancel_effort_picker();
+            self.receipt.clear();
         }
         self.draft.insert_str(self.cursor, text);
         self.cursor += text.len();
         self.history_index = self.history.len();
     }
 
-    fn effort_label(&self) -> &str {
-        self.effort_selected.as_deref().unwrap_or("default")
-    }
-
     fn choose_effort(&mut self, level: Option<String>) {
         self.effort_selected = level;
-        self.receipt = if self.effort_applied == self.effort_selected {
-            format!("Thinking: {}", self.effort_label())
-        } else {
-            format!("Thinking: {} (next model request)", self.effort_label())
-        };
+        self.receipt.clear();
     }
 
     fn thinking_command(&mut self, text: &str) -> bool {
@@ -1826,7 +1947,7 @@ impl LiveInputState {
 
     fn cancel_effort_picker(&mut self) -> bool {
         if self.effort_picker.take().is_some() {
-            self.receipt = "Thinking selection cancelled".into();
+            self.receipt.clear();
             true
         } else {
             false
@@ -1863,7 +1984,7 @@ impl LiveInputState {
                 self.receipt = format!("Command after task: {text}");
                 self.next_tasks.push_back(message);
             } else if self.accepting && !crate::core::http::interrupted() {
-                self.receipt = format!("Accepted supplement: {text}");
+                self.receipt.clear();
                 self.pending.push_back(message);
             } else {
                 self.receipt = "Task finishing; draft retained for the idle prompt".into();
@@ -1960,80 +2081,53 @@ impl LiveInputState {
 
     /// One visible line with a horizontally scrolling caret; multiline
     /// drafts retain their real newlines, represented here by a return glyph.
-    fn receipt_frame(&self, cols: usize) -> String {
-        if let Some(index) = self.effort_picker {
-            let choices = self
-                .effort_choices
-                .iter()
-                .enumerate()
-                .map(|(i, level)| {
-                    let label = level.as_deref().unwrap_or("default");
-                    if i == index {
-                        format!("[{label}]")
-                    } else {
-                        label.to_string()
-                    }
-                })
-                .collect::<Vec<_>>();
-            let current = choices
-                .get(index)
-                .map(String::as_str)
-                .unwrap_or("[default]");
-            let all = format!(
-                "Thinking: {} | arrows select, Enter apply, Esc cancel",
-                choices.join("  ")
-            );
-            if crate::core::render_md::cell_width(&all) < cols {
-                return all;
-            }
-            return Self::fit_line(
-                &format!(
-                    "Thinking: {current} ({}/{}) | arrows, Enter, Esc",
-                    index + 1,
-                    choices.len()
-                ),
-                cols,
-            );
+    fn picker_frame(&self, cols: usize) -> Option<String> {
+        let index = self.effort_picker?;
+        let choices = self
+            .effort_choices
+            .iter()
+            .enumerate()
+            .map(|(i, level)| {
+                let label = effort_title(level.as_deref());
+                if i == index {
+                    format!("[{label}]")
+                } else {
+                    label
+                }
+            })
+            .collect::<Vec<_>>();
+        let all = format!("> Thinking: {}", choices.join("  "));
+        if crate::core::render_md::cell_width(&all) < cols {
+            return Some(all);
         }
-        let note = if self.receipt.is_empty() {
-            "Enter: supplement  /next: new task  /thinking: effort  Esc: cancel"
-        } else {
-            &self.receipt
-        };
-        Self::fit_line(note, cols)
+        let selected = choices
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or("[Default]");
+        Some(fit_footer_line(
+            &format!("> Thinking: {selected} ({}/{})", index + 1, choices.len()),
+            cols,
+        ))
     }
 
     fn status_frame(&self, cols: usize) -> String {
-        let applied = self.effort_applied.as_deref().unwrap_or("default");
-        let status = if self.task_status.is_empty() {
-            "running"
+        let phase = if crate::core::http::interrupted() {
+            TaskPhase::Interrupted
         } else {
-            &self.task_status
+            self.task_status
         };
-        let text = if self.effort_applied != self.effort_selected {
-            format!(
-                "Thinking: {applied} -> {} (next request) | {status}",
-                self.effort_label()
-            )
-        } else {
-            format!("Thinking: {applied} | {status}")
-        };
-        Self::fit_line(&text, cols)
-    }
-
-    fn fit_line(text: &str, cols: usize) -> String {
-        use crate::core::render_md::char_width;
-        let mut width = 0;
-        text.chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .take_while(|&ch| {
-                width += char_width(ch);
-                width < cols
-            })
-            .collect()
+        task_status_frame(
+            phase,
+            self.effort_applied.as_deref(),
+            self.effort_selected.as_deref(),
+            cols,
+        )
     }
 
     fn frame(&self, cols: usize) -> String {
+        if let Some(picker) = self.picker_frame(cols) {
+            return picker;
+        }
         use crate::core::render_md::char_width;
         let count = format!("> [{} pending] ", self.pending.len());
         let prefix = if self.pending.is_empty() || count.len() + 3 > cols {
@@ -2072,6 +2166,11 @@ impl LiveInputState {
             width += w;
             result.push(ch);
         }
+        if self.draft.is_empty() && !self.receipt.is_empty() && self.pending.is_empty() {
+            result.push_str("  ");
+            result.push_str(&self.receipt);
+            return fit_footer_line(&result, cols);
+        }
         result
     }
 }
@@ -2083,7 +2182,7 @@ struct LiveFooter {
     rows: usize,
     /// Previously reserved rows can become visible again when the window grows.
     stale_rows: Vec<usize>,
-    last_frame: Option<(usize, String, String, String)>,
+    last_frame: Option<(usize, String, String)>,
 }
 
 impl LiveFooter {
@@ -2093,18 +2192,18 @@ impl LiveFooter {
             return None;
         }
         let rows = super::rows();
-        if rows < 6 {
+        if rows < 5 {
             return None;
         }
         let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let c = crate::theme::cursor();
-        // Reserve receipt, status and composer rows. Normal output scrolls
+        // Reserve status and composer rows. Normal output scrolls
         // only in the region above them.
         eprint!(
-            "\n\n\n{}{}{}{}",
-            c.up(3),
+            "\n\n{}{}{}{}",
+            c.up(2),
             c.save_position(),
-            c.scroll_region(rows - 3),
+            c.scroll_region(rows - 2),
             c.restore_position()
         );
         let _ = std::io::stderr().flush();
@@ -2117,32 +2216,28 @@ impl LiveFooter {
 
     fn draw(&mut self, input: &LiveInput) {
         let cols = super::columns();
-        let (receipt, status, frame) = {
+        let (status, frame) = {
             let state = crate::core::sync::lock(&input.state);
-            (
-                state.receipt_frame(cols),
-                state.status_frame(cols),
-                state.frame(cols),
-            )
+            (state.status_frame(cols), state.frame(cols))
         };
         let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let c = crate::theme::cursor();
-        let rows = super::rows().max(6);
-        let output_bottom = rows - 3;
+        let rows = super::rows().max(5);
+        let output_bottom = rows - 2;
         #[cfg(windows)]
         let cursor = crate::platform::console_cursor_position();
         #[cfg(not(windows))]
         let cursor: Option<(usize, usize)> = None;
         let outside = cursor.is_some_and(|(row, _)| row > output_bottom);
-        let current_frame = (cols, receipt, status, frame);
+        let current_frame = (cols, status, frame);
         if self.rows == rows && !outside && self.last_frame.as_ref() == Some(&current_frame) {
             return;
         }
-        let (_, receipt, status, frame) = &current_frame;
+        let (_, status, frame) = &current_frame;
         let mut margins = String::new();
         if self.rows != rows || outside {
             if self.rows != rows {
-                for old in [self.rows - 2, self.rows - 1, self.rows] {
+                for old in [self.rows - 1, self.rows] {
                     if !self.stale_rows.contains(&old) {
                         self.stale_rows.push(old);
                     }
@@ -2171,17 +2266,11 @@ impl LiveFooter {
         };
         let p = crate::theme::err();
         let output = format!(
-            "{}{}{margins}{}{}{}{receipt}{}{}{}{}{status}{}{}{}{}{frame}{}{restore}",
+            "{}{}{margins}{}{}{status}{}{}{}{frame}{}{restore}",
             c.hide(),
             c.save_position(),
-            c.position(rows - 2, 1),
-            c.clear_line,
-            p.dim,
-            p.reset,
             c.position(rows - 1, 1),
             c.clear_line,
-            p.gray,
-            p.reset,
             c.position(rows, 1),
             c.clear_line,
             p.bold,
@@ -2201,11 +2290,9 @@ impl Drop for LiveFooter {
         let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let c = crate::theme::cursor();
         eprint!(
-            "{}{}{}{}{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}",
             c.save_position(),
             c.reset_scroll_region(),
-            c.position(super::rows().saturating_sub(2), 1),
-            c.clear_line,
             c.position(super::rows().saturating_sub(1), 1),
             c.clear_line,
             c.position(super::rows(), 1),
@@ -2239,17 +2326,17 @@ fn live_char(term: &mut RawTerm, b: u8) -> Option<char> {
 fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atomic::AtomicBool) {
     use std::sync::atomic::Ordering;
     if b == 0x03 {
-        crate::core::http::request_interrupt();
+        input.interrupt_task();
         return;
     }
     if b == 0x1b {
         match term.escape_seq() {
             Some(Esc::FocusIn) => super::set_focused(true),
             Some(Esc::FocusOut) => super::set_focused(false),
-            Some(Esc::Key(99, 5)) => crate::core::http::request_interrupt(),
+            Some(Esc::Key(99, 5)) => input.interrupt_task(),
             None | Some(Esc::Alone | Esc::Key(27, _)) => {
                 if !crate::core::sync::lock(&input.state).cancel_effort_picker() {
-                    crate::core::http::request_interrupt();
+                    input.interrupt_task();
                 }
             }
             Some(Esc::PasteStart) => {
@@ -2479,11 +2566,7 @@ mod tests {
         {
             let mut state = crate::core::sync::lock(&input.state);
             assert!(state.thinking_command("/thinking low"));
-            assert!(
-                state
-                    .status_frame(100)
-                    .contains("high -> low (next request)")
-            );
+            assert!(state.status_frame(100).contains("High → Low"));
             assert!(state.thinking_command("/thinking low"));
             assert!(state.thinking_command("/thinking invalid"));
             assert!(state.receipt.contains("Unsupported thinking level"));
@@ -2507,7 +2590,7 @@ mod tests {
         {
             let mut state = crate::core::sync::lock(&input.state);
             assert!(state.thinking_command("/thinking"));
-            assert!(state.receipt_frame(100).contains("[low]"));
+            assert!(state.frame(100).contains("[Low]"));
             assert!(state.move_effort_picker(true));
 
             // A subsequent slash command must close the stale selector.
@@ -2518,17 +2601,17 @@ mod tests {
             // Suppress the duplicate history write while exercising submit.
             state.history.push("/thinking".into());
             state.submit();
-            assert!(state.receipt_frame(100).contains("[low]"));
+            assert!(state.frame(100).contains("[Low]"));
             assert!(state.draft.is_empty());
             assert!(state.move_effort_picker(true));
             state.submit();
             assert!(state.effort_picker.is_none());
-            assert_eq!(state.effort_label(), "high");
+            assert_eq!(state.effort_selected.as_deref(), Some("high"));
 
             state.insert("/th");
             state.complete();
             state.submit();
-            assert!(state.receipt_frame(100).contains("[high]"));
+            assert!(state.frame(100).contains("[High]"));
             assert!(state.cancel_effort_picker());
             state.insert("unfinished supplement");
             assert_eq!(state.draft, "unfinished supplement");
@@ -2550,6 +2633,59 @@ mod tests {
         assert!(state.effort_picker.is_none());
         assert_eq!(state.draft, "/thinking");
         assert!(state.effort_selected.as_deref() == Some("low"));
+    }
+
+    #[test]
+    fn concise_status_uses_real_phase_and_effort() {
+        for phase in [
+            TaskPhase::Ready,
+            TaskPhase::Thinking,
+            TaskPhase::Running,
+            TaskPhase::Waiting,
+            TaskPhase::Interrupted,
+            TaskPhase::Error,
+        ] {
+            assert_eq!(
+                task_status_text(phase, None, None),
+                format!("● {} │ Thinking: Default", phase.label())
+            );
+        }
+        assert_eq!(
+            task_status_text(TaskPhase::Running, Some("low"), Some("high")),
+            "● Running │ Thinking: Low → High"
+        );
+        let state = LiveInputState::default();
+        assert!(!state.frame(100).contains("supplement"));
+        assert!(!state.status_frame(100).contains("/next"));
+    }
+
+    #[test]
+    fn task_phase_palette_keeps_the_six_semantic_colors() {
+        let expected = [
+            (TaskPhase::Ready, ((156, 163, 175), 248)),
+            (TaskPhase::Thinking, ((96, 165, 250), 75)),
+            (TaskPhase::Running, ((34, 197, 94), 41)),
+            (TaskPhase::Waiting, ((234, 179, 8), 178)),
+            (TaskPhase::Interrupted, ((249, 115, 22), 202)),
+            (TaskPhase::Error, ((239, 68, 68), 203)),
+        ];
+        for (phase, palette) in expected {
+            assert_eq!(phase.palette(), palette);
+        }
+    }
+
+    #[test]
+    fn footer_status_fits_the_terminal_and_drops_auxiliary_text_first() {
+        for cols in [1, 2, 8, 16, 24, 80] {
+            let frame = task_status_frame(TaskPhase::Running, Some("low"), Some("high"), cols);
+            assert!(!frame.contains('\n'));
+            let plain = crate::core::text::strip_ansi(&frame);
+            assert!(crate::core::render_md::cell_width(&plain) < cols.max(1));
+        }
+        assert!(
+            task_status_frame(TaskPhase::Running, Some("low"), Some("high"), 80)
+                .contains("Low \u{2192} High")
+        );
     }
 
     #[test]

@@ -25,8 +25,10 @@ if os.name != "nt":
     sys.exit(0)
 
 requests = []
-arrived = [threading.Event() for _ in range(3)]
-release = [threading.Event() for _ in range(3)]
+arrived = [threading.Event() for _ in range(7)]
+release = [threading.Event() for _ in range(7)]
+first_reasoning = threading.Event()
+first_stream = threading.Event()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -37,7 +39,14 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         index = len(requests)
         requests.append(body)
-        assert index < 3, index
+        assert index < 7, index
+        if index == 4:
+            arrived[index].set()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"message": "native mock failure"}}).encode())
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -47,9 +56,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
             self.wfile.flush()
 
+        if index == 0:
+            arrived[index].set()
+            assert first_reasoning.wait(20)
         chunk({"reasoning_content": f"working {index + 1}"})
         arrived[index].set()
         if index == 0:
+            assert first_stream.wait(20)
             for line in range(35):
                 chunk({"content": f"native stream line {line}\n"})
                 time.sleep(0.025)
@@ -61,11 +74,25 @@ class Handler(BaseHTTPRequestHandler):
             chunk({"tool_calls": [{"index": 0, "id": "live-tool", "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]})
             chunk({}, "tool_calls")
-        else:
+        elif index <= 4:
             assert release[index].wait(30), index
-            chunk({"content": f"model round {index + 1} finished"}, "stop")
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+            try:
+                chunk({"content": f"model round {index + 1} finished"}, "stop")
+            except (BrokenPipeError, ConnectionResetError):
+                if index == 3:
+                    return
+                raise
+        else:
+            # Two ordinary tasks after the terminal error: each follows an idle
+            # /th completion and selection and proves the effort rides the
+            # request and is saved for the next conversation.
+            chunk({"content": f"post-task answer {index}"}, "stop")
+        try:
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            if index != 3:
+                raise
 
 
 class Coord(ctypes.Structure):
@@ -238,7 +265,9 @@ def main(binary, late_setting=False):
             console = None
             try:
                 console = Console(proc)
-                console.check(lambda rows: any("mock/test-model" in x for x in rows), "startup")
+                console.check(lambda rows: any("mock/test-model" in x for x in rows)
+                              and any("Ready" in x and "Thinking: Default" in x for x in rows),
+                              "startup Ready")
                 console.shorten()
                 time.sleep(0.25)
                 console.write("/thinking high\r")
@@ -246,30 +275,37 @@ def main(binary, late_setting=False):
                               "set initial effort")
                 console.write("native console task\r")
                 assert arrived[0].wait(15)
-                console.check(lambda r: r[-1].startswith(">") and "Thinking: high" in r[-2],
-                              "initial status and input")
+                console.check(lambda r: r[-1].startswith(">") and "Waiting" in r[-2]
+                              and "Thinking: High" in r[-2], "waiting before first token")
+                first_reasoning.set()
+                console.check(lambda r: "Thinking " in r[-2] and "Thinking: High" in r[-2],
+                              "reasoning status")
+                first_stream.set()
+                console.check(lambda r: "Running" in r[-2] and r[-1].startswith(">"),
+                              "streaming status")
                 # Re-opening /thinking must work even if an earlier picker
                 # was left open. Typing a new command returns to the editor.
                 console.write("/th\t\r")
-                console.check(lambda r: "[high]" in r[-3], "first live picker")
+                console.check(lambda r: "[High]" in r[-1], "first live picker")
                 console.write("/th\t")
-                console.check(lambda r: "/thinking" in r[-1] and "selection cancelled" in r[-3],
+                console.check(lambda r: "/thinking" in r[-1] and "Thinking:" not in r[-1],
                               "repeat Tab completion while previous picker is open")
                 console.write("\r")
-                console.check(lambda r: "[high]" in r[-3] and "/thinking" not in r[-1],
+                console.check(lambda r: "[High]" in r[-1] and "/thinking" not in r[-1],
                               "reopened live picker")
                 console.arrow(0x26)
-                console.check(lambda r: "[low]" in r[-3], "select low")
+                console.check(lambda r: "[Low]" in r[-1], "select low")
                 console.write("\r")
-                rows = console.check(lambda r: "high -> low" in r[-2] and r[-1].startswith(">"),
+                rows = console.check(lambda r: "High \u2192 Low" in r[-2] and r[-1].startswith(">"),
                                      "live effort selection")
                 console.write("/th\t\r")
-                console.check(lambda r: "[low]" in r[-3], "picker after confirmed selection")
+                console.check(lambda r: "[Low]" in r[-1], "picker after confirmed selection")
                 console.write("\x1b")
-                console.check(lambda r: "selection cancelled" in r[-3], "cancel repeated picker")
-                assert sum("next model request" in x for x in rows) <= 1, rows
-                console.check(lambda r: any("native stream line 34" in x for x in r[:-3])
-                              and "high -> low" in r[-2] and r[-1].startswith(">"),
+                console.check(lambda r: r[-1].startswith(">") and "Thinking:" not in r[-1], "cancel repeated picker")
+                assert sum("\u25cf " in x and "Thinking:" in x for x in rows) == 1, rows
+                assert all("Enter: supplement" not in x and "arrows select" not in x for x in rows), rows
+                console.check(lambda r: any("native stream line 34" in x for x in r[:-2])
+                              and "High \u2192 Low" in r[-2] and r[-1].startswith(">"),
                               "footer after 35 streamed rows")
                 console.write("supplement for next round\r")
                 console.check(lambda r: "1 pending" in r[-1], "supplement")
@@ -277,34 +313,35 @@ def main(binary, late_setting=False):
                 assert arrived[1].wait(15)
                 assert requests[0]["reasoning_effort"] == "high"
                 assert requests[1]["reasoning_effort"] == "low"
-                console.check(lambda r: "running" in r[-2] and r[-1].startswith(">"),
+                console.check(lambda r: "Running" in r[-2] and r[-1].startswith(">"),
                               "tool status above composer")
                 console.write("/th\t\r")
-                console.check(lambda r: "[low]" in r[-3] and r[-1].startswith(">"), "live picker")
+                console.check(lambda r: "[Low]" in r[-1] and r[-1].startswith(">"), "live picker")
                 console.arrow(0x28)
-                console.check(lambda r: "[high]" in r[-3], "arrow select high")
+                console.check(lambda r: "[High]" in r[-1], "arrow select high")
                 if late_setting:
                     console.write("\x1b")
-                    console.check(lambda r: "selection cancelled" in r[-3], "cancel picker")
+                    console.check(lambda r: r[-1].startswith(">") and "Thinking:" not in r[-1], "cancel picker")
                 else:
                     console.write("\r")
-                    console.check(lambda r: "low -> high" in r[-2], "new selection pending")
+                    console.check(lambda r: "Low \u2192 High" in r[-2], "new selection pending")
                 console.write("draft during tool")
                 console.check(lambda r: "draft during tool" in r[-1], "draft during tool")
                 assert arrived[2].wait(20), "no third model request"
                 expected = "low" if late_setting else "high"
                 assert requests[2]["reasoning_effort"] == expected, requests[2]
-                console.check(lambda r: "draft during tool" in r[-1] and f"Thinking: {expected}" in r[-2],
+                console.check(lambda r: "draft during tool" in r[-1] and f"Thinking: {expected.title()}" in r[-2],
                               "draft after tool")
                 if late_setting:
                     console.write("\x15/thinking high\r")
-                    console.check(lambda r: "low -> high" in r[-2], "selection after final request")
+                    console.check(lambda r: "Low \u2192 High" in r[-2], "selection after final request")
                     console.write("draft during tool")
                 release[2].set()
-                console.check(lambda r: any(x == "> draft during tool" for x in r)
-                              and any("model round 3 finished" in x for x in r)
-                              and not r[-2].startswith("Thinking:"),
-                              "draft after completion")
+                console.check(lambda r: any(x == "> draft during tool" and i > 0
+                              and "Ready" in r[i-1] and "Thinking: High" in r[i-1]
+                              for i, x in enumerate(r))
+                              and any("model round 3 finished" in x for x in r),
+                              "draft after completion and Ready")
                 assert len(requests) == 3
                 assert json.loads(config.read_text(encoding="utf-8"))["models"]["thinking"] == "high"
                 console.write("\x15/th\t")
@@ -313,10 +350,74 @@ def main(binary, late_setting=False):
                 console.check(lambda r: any("thinking:" in x for x in r), "idle picker after task")
                 console.write("\x1b")
                 time.sleep(0.25)
+                console.write("interrupt test\r")
+                assert arrived[3].wait(15)
+                console.check(lambda r: "Thinking " in r[-2], "thinking before interrupt")
+                console.write("\x03")
+                console.check(lambda r: any("Interrupted" in x and "Thinking: High" in x for x in r),
+                              "interrupted status")
+                release[3].set()
+                console.check(lambda r: any(x.startswith(">") and i > 0
+                              and "Interrupted" in r[i-1] for i, x in enumerate(r)),
+                              "interrupted idle prompt")
+                console.write("error test\r")
+                assert arrived[4].wait(15)
+                console.check(lambda r: any(x.startswith(">") and i > 0
+                              and "Error" in r[i-1] and "Thinking: High" in r[i-1]
+                              for i, x in enumerate(r)), "terminal error status")
+
+                # Consecutive idle conversations: /th must complete, open the
+                # picker, and apply the selection every time, not just once.
+                def tail_line(rows):
+                    return next((row for row in reversed(rows) if row.strip()), "")
+
+                console.write("/th\t")
+                console.check(lambda r: tail_line(r) == "> /thinking",
+                              "idle completion after error")
+                console.write("\r")
+                console.check(lambda r: any("thinking:" in x for x in r),
+                              "idle picker after error")
+                console.write("\x1b[B")
+                time.sleep(0.15)
+                console.write("\x1b[B")
+                time.sleep(0.15)
+                console.write("\r")
+                console.check(lambda r: any("thinking \u2192 low" in x for x in r),
+                              "idle picker selects low after error")
+                assert json.loads(config.read_text(encoding="utf-8"))["models"]["thinking"] == "low"
+                console.write("post error one\r")
+                assert arrived[5].wait(15)
+                console.check(lambda r: any("post-task answer 5" in x for x in r)
+                              and any("Ready" in x and "Thinking: Low" in x for x in r),
+                              "first idle-selected task")
+                assert requests[5]["reasoning_effort"] == "low"
+                console.write("/th\t")
+                console.check(lambda r: tail_line(r) == "> /thinking",
+                              "second consecutive idle completion")
+                console.write("\r")
+                console.check(lambda r: any("thinking:" in x for x in r),
+                              "second consecutive idle picker")
+                console.write("\x1b[B")
+                time.sleep(0.15)
+                console.write("\x1b[B")
+                time.sleep(0.15)
+                console.write("\r")
+                console.check(lambda r: any("thinking \u2192 high" in x for x in r),
+                              "second consecutive idle selection")
+                assert json.loads(config.read_text(encoding="utf-8"))["models"]["thinking"] == "high"
+                console.write("post error two\r")
+                assert arrived[6].wait(15)
+                console.check(lambda r: any("post-task answer 6" in x for x in r)
+                              and any("Ready" in x and "Thinking: High" in x for x in r),
+                              "second idle-selected task")
+                assert requests[6]["reasoning_effort"] == "high"
+                assert len(requests) == 7
                 console.write("/exit\r")
                 assert proc.wait(timeout=10) == 0
                 print("Native console live footer and thinking steering passed", flush=True)
             finally:
+                first_reasoning.set()
+                first_stream.set()
                 for gate in release:
                     gate.set()
                 if proc.poll() is None:

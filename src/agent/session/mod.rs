@@ -491,7 +491,15 @@ impl Session {
             // home the column too: `up` alone keeps it (mid-row after a
             // spinner frame), and a clear from column 20 would leave the
             // first 20 cells of the block's top row on screen
-            eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
+            if input.is_some() {
+                eprint!(
+                    "{}{}",
+                    c.up(painted),
+                    c.clear_rows(painted.min(crate::term::rows().saturating_sub(2)))
+                );
+            } else {
+                eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
+            }
             use std::io::Write;
             let _ = std::io::stderr().flush();
             lanes_painted.set(0);
@@ -530,7 +538,13 @@ impl Session {
                 out.push('\n');
             }
             if painted < painted_before {
-                out.push_str(c.clear_below());
+                if input.is_some() {
+                    out.push_str(&c.clear_rows(
+                        (painted_before - painted).min(crate::term::rows().saturating_sub(2)),
+                    ));
+                } else {
+                    out.push_str(c.clear_below());
+                }
             }
             // the cursor stays hidden: the spinner row below the block owns
             // it (a `show` here parked a visible cursor next to the running
