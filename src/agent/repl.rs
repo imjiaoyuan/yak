@@ -39,6 +39,9 @@ pub fn repl(
         // directory change, not after every submitted line.
         let is_command = |buf: &str| slash_command_line(buf, &command_set);
         let completer = |buf: &str| {
+            if buf == "/th" {
+                return vec!["/thinking".to_string()];
+            }
             let mut out = completions(buf, &skill_names, &cwd);
             if let Some(arg) = buf.strip_prefix('/')
                 && !arg.contains(' ')

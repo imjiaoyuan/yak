@@ -248,9 +248,25 @@ def main(binary, late_setting=False):
                 assert arrived[0].wait(15)
                 console.check(lambda r: r[-1].startswith(">") and "Thinking: high" in r[-2],
                               "initial status and input")
-                console.write("/thinking low\r")
+                # Re-opening /thinking must work even if an earlier picker
+                # was left open. Typing a new command returns to the editor.
+                console.write("/th\t\r")
+                console.check(lambda r: "[high]" in r[-3], "first live picker")
+                console.write("/th\t")
+                console.check(lambda r: "/thinking" in r[-1] and "selection cancelled" in r[-3],
+                              "repeat Tab completion while previous picker is open")
+                console.write("\r")
+                console.check(lambda r: "[high]" in r[-3] and "/thinking" not in r[-1],
+                              "reopened live picker")
+                console.arrow(0x26)
+                console.check(lambda r: "[low]" in r[-3], "select low")
+                console.write("\r")
                 rows = console.check(lambda r: "high -> low" in r[-2] and r[-1].startswith(">"),
                                      "live effort selection")
+                console.write("/th\t\r")
+                console.check(lambda r: "[low]" in r[-3], "picker after confirmed selection")
+                console.write("\x1b")
+                console.check(lambda r: "selection cancelled" in r[-3], "cancel repeated picker")
                 assert sum("next model request" in x for x in rows) <= 1, rows
                 console.check(lambda r: any("native stream line 34" in x for x in r[:-3])
                               and "high -> low" in r[-2] and r[-1].startswith(">"),
@@ -291,7 +307,13 @@ def main(binary, late_setting=False):
                               "draft after completion")
                 assert len(requests) == 3
                 assert json.loads(config.read_text(encoding="utf-8"))["models"]["thinking"] == "high"
-                console.write("\x15/exit\r")
+                console.write("\x15/th\t")
+                console.check(lambda r: any(x == "> /thinking" for x in r), "idle completion after task")
+                console.write("\r")
+                console.check(lambda r: any("thinking:" in x for x in r), "idle picker after task")
+                console.write("\x1b")
+                time.sleep(0.25)
+                console.write("/exit\r")
                 assert proc.wait(timeout=10) == 0
                 print("Native console live footer and thinking steering passed", flush=True)
             finally:

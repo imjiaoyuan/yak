@@ -1753,6 +1753,9 @@ impl LiveInput {
 
 impl LiveInputState {
     fn insert(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.cancel_effort_picker();
+        }
         self.draft.insert_str(self.cursor, text);
         self.cursor += text.len();
         self.history_index = self.history.len();
@@ -1831,12 +1834,15 @@ impl LiveInputState {
     }
 
     fn submit(&mut self) {
-        if let Some(index) = self.effort_picker.take() {
+        if self.draft.is_empty()
+            && let Some(index) = self.effort_picker.take()
+        {
             if let Some(level) = self.effort_choices.get(index).cloned() {
                 self.choose_effort(level);
             }
             return;
         }
+        self.cancel_effort_picker();
         let message = std::mem::take(&mut self.draft);
         self.cursor = 0;
         if !message.trim().is_empty() {
@@ -1870,6 +1876,7 @@ impl LiveInputState {
     }
 
     fn previous(&mut self) {
+        self.cancel_effort_picker();
         if self.history_index == self.history.len() {
             self.stashed = self.draft.clone();
         }
@@ -1881,6 +1888,7 @@ impl LiveInputState {
     }
 
     fn next(&mut self) {
+        self.cancel_effort_picker();
         if self.history_index < self.history.len() {
             self.history_index += 1;
             self.draft = self
@@ -1893,6 +1901,7 @@ impl LiveInputState {
     }
 
     fn backspace(&mut self) {
+        self.cancel_effort_picker();
         if let Some((start, _)) = self.draft[..self.cursor].char_indices().next_back() {
             self.draft.replace_range(start..self.cursor, "");
             self.cursor = start;
@@ -1900,6 +1909,7 @@ impl LiveInputState {
     }
 
     fn delete(&mut self) {
+        self.cancel_effort_picker();
         if let Some(ch) = self.draft[self.cursor..].chars().next() {
             self.draft
                 .replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
@@ -1921,7 +1931,15 @@ impl LiveInputState {
     }
 
     fn complete(&mut self) {
-        if self.move_effort_picker(true) {
+        if self.draft.is_empty() && self.move_effort_picker(true) {
+            return;
+        }
+        self.cancel_effort_picker();
+        // /th is the documented quick entry to the thinking picker, even
+        // when an extension also exposes a command with that prefix.
+        if self.draft == "/th" {
+            self.draft = "/thinking".into();
+            self.cursor = self.draft.len();
             return;
         }
         if !self.draft.starts_with('/') || self.draft.contains(char::is_whitespace) {
@@ -2299,6 +2317,7 @@ fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atom
         0x10 => state.previous(),
         0x0e => state.next(),
         0x15 => {
+            state.cancel_effort_picker();
             let end = state.cursor;
             state.draft.replace_range(..end, "");
             state.cursor = 0;
@@ -2481,23 +2500,56 @@ mod tests {
     }
 
     #[test]
-    fn live_thinking_picker_preserves_draft_and_can_cancel() {
+    fn live_thinking_picker_returns_focus_to_new_input() {
         let input = LiveInput::default();
         input.configure_thinking(vec!["low".into(), "high".into()], Some("low".into()));
+        input.set_commands(&["thinking".into(), "threads".into()], &[]);
         {
             let mut state = crate::core::sync::lock(&input.state);
-            state.insert("unfinished supplement");
             assert!(state.thinking_command("/thinking"));
             assert!(state.receipt_frame(100).contains("[low]"));
             assert!(state.move_effort_picker(true));
-            assert!(state.cancel_effort_picker());
-            assert!(state.thinking_command("/thinking"));
+
+            // A subsequent slash command must close the stale selector.
+            state.insert("/th");
+            assert!(state.effort_picker.is_none());
+            state.complete();
+            assert_eq!(state.draft, "/thinking");
+            // Suppress the duplicate history write while exercising submit.
+            state.history.push("/thinking".into());
+            state.submit();
+            assert!(state.receipt_frame(100).contains("[low]"));
+            assert!(state.draft.is_empty());
             assert!(state.move_effort_picker(true));
             state.submit();
+            assert!(state.effort_picker.is_none());
+            assert_eq!(state.effort_label(), "high");
+
+            state.insert("/th");
+            state.complete();
+            state.submit();
+            assert!(state.receipt_frame(100).contains("[high]"));
+            assert!(state.cancel_effort_picker());
+            state.insert("unfinished supplement");
             assert_eq!(state.draft, "unfinished supplement");
         }
         assert_eq!(input.take_effort(), Some(Some("high".into())));
         assert!(input.pop().is_none());
+    }
+
+    #[test]
+    fn stale_picker_cannot_intercept_a_nonempty_draft() {
+        let input = LiveInput::default();
+        input.configure_thinking(vec!["low".into(), "high".into()], Some("low".into()));
+        input.set_commands(&["thinking".into()], &[]);
+        let mut state = crate::core::sync::lock(&input.state);
+        assert!(state.thinking_command("/thinking"));
+        state.draft = "/th".into();
+        state.cursor = state.draft.len();
+        state.complete();
+        assert!(state.effort_picker.is_none());
+        assert_eq!(state.draft, "/thinking");
+        assert!(state.effort_selected.as_deref() == Some("low"));
     }
 
     #[test]
