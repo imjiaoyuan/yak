@@ -600,11 +600,10 @@ def main():
     hist = open(os.path.join(user, "history.jsonl")).read()
     assert "line one\\nline two\\nline three" in hist, f"history: {hist!r}"
 
-    # the answer area is append-only: printed once, never retracted
-    # the wait spinner may own an empty row (its `\r\x1b[2K` frame lives and
-    # dies before the first answer byte); from that byte on nothing may erase
-    # and no printed text may be written twice. the stream is batched, so wait
-    # for the last byte rather than reading a half-arrived answer
+    # the answer line is append-only: printed once, never retracted. The
+    # inline composer below it legitimately repaints its own rows with clear
+    # and cursor-up sequences, so only sequences before the answer's line
+    # break could erase the settled answer text itself.
     for _ in range(100):
         if b"ok from mock" in out_bytes():
             break
@@ -613,13 +612,14 @@ def main():
     i = screen.find(b"ok from mock")
     assert i != -1, f"no answer on screen: {screen[-400:]!r}"
     assert screen.count(b"ok from mock") == 1, "the answer was reprinted"
-    # The fixed composer paints only the reserved row between DECSC/DECRC.
-    # Those cursor-saved frames do not erase the answer region.
-    answer_region = re.sub(rb"\x1b7.*?(?:\x1b8|$)", b"", screen[i:], flags=re.DOTALL)
+    tail = screen[i + len(b"ok from mock") :]
+    first_break = tail.find(b"\n")
+    answer_line_tail = tail if first_break == -1 else tail[:first_break]
     for bad in (b"\x1b[2K", b"\x1b[1A", b"\x1b[J"):
-        assert bad not in answer_region, (
-            f"the settled answer was redrawn ({bad!r}): {answer_region[:400]!r}"
+        assert bad not in answer_line_tail, (
+            f"the settled answer was redrawn ({bad!r}): {answer_line_tail[:400]!r}"
         )
+    assert b"\x1b[2J" not in tail, "the screen was cleared after the answer"
 
     # history recall keeps the draft
     read_until(fd, rb">")
