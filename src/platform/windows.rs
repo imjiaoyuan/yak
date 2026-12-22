@@ -49,6 +49,7 @@ unsafe extern "system" {
         read: *mut u32,
     ) -> i32;
     fn GetConsoleScreenBufferInfo(h: *mut c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
+    fn SetConsoleWindowInfo(h: *mut c_void, absolute: i32, window: *const SmallRect) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
 }
@@ -247,21 +248,53 @@ fn console_input_handle() -> Option<*mut c_void> {
     (!invalid).then_some(h)
 }
 
-/// Cursor coordinates relative to the visible console window. Windows
-/// console scrollback can change its viewport origin during output, so a
-/// saved DEC cursor position alone is not sufficient for a fixed footer.
-pub fn console_cursor_position() -> Option<(usize, usize)> {
-    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+/// Whether the user scrolled the console viewport away from the live cursor.
+/// While true the TUI defers background writes so continuous output cannot
+/// pull the viewport back to the bottom.
+pub fn viewport_scrolled_away() -> bool {
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     if handle.is_null() || handle as usize == usize::MAX {
-        return None;
+        return false;
     }
     let mut info = unsafe { std::mem::zeroed::<ConsoleScreenBufferInfo>() };
     if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
-        return None;
+        return false;
     }
-    let row = i32::from(info.cursor_position.y) - i32::from(info.window.top) + 1;
-    let col = i32::from(info.cursor_position.x) - i32::from(info.window.left) + 1;
-    Some((row.max(1) as usize, col.max(1) as usize))
+    let cursor = i32::from(info.cursor_position.y);
+    cursor < i32::from(info.window.top) || cursor > i32::from(info.window.bottom)
+}
+
+/// Keep the given number of rows below the buffer cursor inside the visible
+/// window. Called after a terminal resize shrunk the window: the native
+/// console keeps its old viewport top when the height shrinks, which would
+/// otherwise leave the inline footer below the visible area.
+pub fn ensure_cursor_footer_visible(rows_below_cursor: usize) {
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle as usize == usize::MAX {
+        return;
+    }
+    let mut info = unsafe { std::mem::zeroed::<ConsoleScreenBufferInfo>() };
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return;
+    }
+    let height = i32::from(info.window.bottom) - i32::from(info.window.top) + 1;
+    let buffer_height = i32::from(info.size.y).max(height);
+    let desired_bottom = i32::from(info.cursor_position.y) + rows_below_cursor as i32;
+    if desired_bottom <= i32::from(info.window.bottom) {
+        return;
+    }
+    let max_top = (buffer_height - height).max(0);
+    let new_top = (i32::from(info.window.top) + (desired_bottom - i32::from(info.window.bottom)))
+        .min(max_top)
+        .max(0);
+    let new_bottom = new_top + height - 1;
+    let rect = SmallRect {
+        left: info.window.left,
+        top: new_top as i16,
+        right: info.window.right,
+        bottom: new_bottom as i16,
+    };
+    let _ = unsafe { SetConsoleWindowInfo(handle, 1, &rect) };
 }
 
 pub fn term_size() -> TermSize {

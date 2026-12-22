@@ -204,19 +204,13 @@ impl Cursor {
         format!("\x1b[{n}A")
     }
 
-    /// Clear exactly the known rows of an output block, then return to the
-    /// block's start. Unlike clear_below, this preserves the fixed footer.
-    pub fn clear_rows(&self, count: usize) -> String {
-        if !self.rows_live || count == 0 {
+    /// Move down `n` rows (`ESC [ n B`) without scrolling; stops at the
+    /// bottom of the visible screen.
+    pub fn down(&self, n: usize) -> String {
+        if !self.rows_live || n == 0 {
             return String::new();
         }
-        let mut out = String::from(self.clear_line);
-        for _ in 1..count {
-            out.push_str("\x1b[1B");
-            out.push_str(self.clear_line);
-        }
-        out.push_str(&self.up(count - 1));
-        out
+        format!("\x1b[{n}B")
     }
 
     /// Erase from the cursor to the end of the screen (`ESC [ J`): the
@@ -235,36 +229,6 @@ impl Cursor {
     /// for when the redraw loop ends.
     pub fn show(&self) -> &'static str {
         if self.rows_live { "\x1b[?25h" } else { "" }
-    }
-
-    /// Save and restore the output cursor while painting the fixed input row.
-    pub fn save_position(&self) -> &'static str {
-        if self.rows_live { "\x1b7" } else { "" }
-    }
-
-    pub fn restore_position(&self) -> &'static str {
-        if self.rows_live { "\x1b8" } else { "" }
-    }
-
-    /// Limit normal output scrolling to the rows above the input bar.
-    pub fn scroll_region(&self, bottom: usize) -> String {
-        if self.rows_live {
-            format!("\x1b[1;{bottom}r")
-        } else {
-            String::new()
-        }
-    }
-
-    pub fn reset_scroll_region(&self) -> &'static str {
-        if self.rows_live { "\x1b[r" } else { "" }
-    }
-
-    pub fn position(&self, row: usize, col: usize) -> String {
-        if self.rows_live {
-            format!("\x1b[{row};{col}H")
-        } else {
-            String::new()
-        }
     }
 
     /// Move to 1-based column `col` of the current row (`ESC [ n G`).

@@ -3,6 +3,7 @@
 //! platform-specific implementation lives in `crate::platform`.
 
 pub mod lineedit;
+pub(crate) mod live;
 pub mod render;
 pub mod ticker;
 

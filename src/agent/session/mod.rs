@@ -248,7 +248,40 @@ impl Session {
         self.usage = crate::core::http::Usage::default();
         self.last_usage = None;
         self.context_marker = None;
+        // A new conversation starts from the configured default, not the
+        // thinking level another conversation happened to use.
+        self.thinking = self.configured_default_thinking();
         self.refresh_extension_context();
+    }
+
+    /// Parse a raw thinking spelling against the active model, matching the
+    /// startup path in `commands::session`.
+    fn normalize_thinking(&self, raw: Option<&str>) -> Option<String> {
+        let raw = raw?;
+        let parsed = match self
+            .model
+            .as_ref()
+            .filter(|model| model.has_thinking_profile())
+        {
+            Some(model) => model.parse_thinking(raw),
+            None => crate::providers::parse_thinking_level(raw),
+        };
+        parsed.ok().flatten()
+    }
+
+    /// The global `models.thinking` default normalized for the active model.
+    fn configured_default_thinking(&self) -> Option<String> {
+        let raw = crate::agent::settings::load().default_thinking;
+        self.normalize_thinking(raw.as_deref())
+    }
+
+    /// Persist this conversation's current thinking effort to the thread
+    /// sidecar (a no-op for a fresh conversation without an id yet).
+    pub fn persist_thread_thinking(&self) -> Result<(), String> {
+        let Some(cid) = self.conversation_id.as_deref() else {
+            return Ok(());
+        };
+        crate::agent::thread_prefs::set_thinking(cid, self.thinking.as_deref())
     }
 
     /// Claim the writer lock for the current conversation. Returns Ok when
@@ -348,9 +381,21 @@ impl Session {
                 .transpose()?
         };
         let rebuilt = rebuild_turns(turns)?;
+        let rebuilt_thinking = rebuilt.thinking;
+        let saved_pref = crate::agent::thread_prefs::thinking(cid)?;
         self.seed = rebuilt.messages;
         self.system = rebuilt.system;
         self.usage = rebuilt.usage;
+        // Restore the conversation's own effort: sidecar first (idle
+        // `/thinking` changes before the next turn), then the last turn's
+        // recorded option, then the configured global default.
+        self.thinking = match saved_pref {
+            Some(level) => level.and_then(|value| self.normalize_thinking(Some(&value))),
+            None => match rebuilt_thinking {
+                Some(level) => level.and_then(|value| self.normalize_thinking(Some(&value))),
+                None => self.configured_default_thinking(),
+            },
+        };
         self.conversation_id = Some(cid.to_string());
         if !keep_lock {
             self.thread_lock = next_lock;
@@ -358,6 +403,7 @@ impl Session {
         self.branch_parent = None;
         self.last_usage = None;
         self.context_marker = None;
+        self.refresh_extension_context();
         Ok(())
     }
 
@@ -482,30 +528,29 @@ impl Session {
         let lane_rows = std::cell::RefCell::new(Vec::<(String, String)>::new());
         let lanes_painted = std::cell::Cell::new(0usize);
         let erase_lanes = |lanes_painted: &std::cell::Cell<usize>| {
+            if input.is_some() {
+                crate::term::live::set_lanes(Vec::new());
+                lanes_painted.set(0);
+                return;
+            }
             let painted = lanes_painted.get();
             if painted == 0 {
                 return;
             }
             let _guard = crate::core::sync::lock(crate::theme::row_lock());
             let c = crate::theme::cursor();
-            // home the column too: `up` alone keeps it (mid-row after a
-            // spinner frame), and a clear from column 20 would leave the
-            // first 20 cells of the block's top row on screen
-            if input.is_some() {
-                eprint!(
-                    "{}{}",
-                    c.up(painted),
-                    c.clear_rows(painted.min(crate::term::rows().saturating_sub(2)))
-                );
-            } else {
-                eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
-            }
+            eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
             use std::io::Write;
             let _ = std::io::stderr().flush();
             lanes_painted.set(0);
         };
         let draw_lanes = |rows: &[(String, String)], lanes_painted: &std::cell::Cell<usize>| {
             if rows.is_empty() {
+                return;
+            }
+            if input.is_some() {
+                crate::term::live::set_lanes(rows.to_vec());
+                lanes_painted.set(rows.len());
                 return;
             }
             // one row-lock guard, one write, one flush per frame: an erase
@@ -538,13 +583,7 @@ impl Session {
                 out.push('\n');
             }
             if painted < painted_before {
-                if input.is_some() {
-                    out.push_str(&c.clear_rows(
-                        (painted_before - painted).min(crate::term::rows().saturating_sub(2)),
-                    ));
-                } else {
-                    out.push_str(c.clear_below());
-                }
+                out.push_str(c.clear_below());
             }
             // the cursor stays hidden: the spinner row below the block owns
             // it (a `show` here parked a visible cursor next to the running
@@ -580,7 +619,6 @@ impl Session {
                         .is_some_and(|(n, p)| n == &name && p == &preview);
                     approved_echo.borrow_mut().take();
                     if !dup {
-                        let _guard = crate::core::sync::lock(crate::theme::row_lock());
                         crate::agent::tools::print_action_line(
                             crate::agent::tools::display_verb(&name),
                             &preview,
@@ -613,12 +651,6 @@ impl Session {
                         let n = logged.get() + 1;
                         logged.set(n);
                         if n <= LOG_HEAD {
-                            // the streamed line prints under the row lock —
-                            // the spinner frame waits, then redraws on the
-                            // fresh row below on its next tick, so the
-                            // tool's clock runs for the whole call
-                            let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                            eprint!("{}", crate::theme::cursor().clear_line);
                             crate::agent::tools::print_output_block(&line);
                         } else {
                             // beyond the head the count rides the spinner's
@@ -639,7 +671,6 @@ impl Session {
                             // the spinner's own stop retracted its row:
                             // nothing to add
                         } else {
-                            let _guard = crate::core::sync::lock(crate::theme::row_lock());
                             crate::agent::tools::print_result_block(&summary, is_error);
                         }
                         // the measured duration stays on the `--json`
@@ -679,10 +710,11 @@ impl Session {
                     // the user needs (and the only place it is said)
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
-                    eprintln!(
-                        "{}! compaction stalled: {reason} — the context stays over the window{}",
+                    let line = format!(
+                        "{}! compaction stalled: {reason} — the context stays over the window{}\n",
                         p.red, p.reset
                     );
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamRecovered { chars, error } => {
@@ -696,19 +728,20 @@ impl Session {
                     } else {
                         format!("thinking cut off ({chars} chars)")
                     };
-                    if crate::providers::is_truncation(&error) {
+                    let line = if crate::providers::is_truncation(&error) {
                         // the transport closed cleanly but the provider never
                         // said it was done: that is a warning about the answer
                         // on screen, not a failed link like a mid-stream drop
-                        eprintln!("{}! {error}; {what}, retrying{}", p.red, p.reset);
+                        format!("{}! {error}; {what}, retrying{}\n", p.red, p.reset)
                     } else {
-                        eprintln!(
-                            "{}{}stream dropped ({error}) — {what}{}",
+                        format!(
+                            "{}{}stream dropped ({error}) — {what}{}\n",
                             p.dim,
                             crate::theme::NOTICE,
                             p.reset
-                        );
-                    }
+                        )
+                    };
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamContinued { chars, error } => {
@@ -716,19 +749,20 @@ impl Session {
                     let p = crate::theme::err();
                     // the cut landed after answer text began: that text is
                     // kept and the next round continues from it
-                    if crate::providers::is_truncation(&error) {
-                        eprintln!(
-                            "{}! {error}; partial answer kept ({chars} chars), continuing{}",
+                    let line = if crate::providers::is_truncation(&error) {
+                        format!(
+                            "{}! {error}; partial answer kept ({chars} chars), continuing{}\n",
                             p.red, p.reset
-                        );
+                        )
                     } else {
-                        eprintln!(
-                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}",
+                        format!(
+                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}\n",
                             p.dim,
                             crate::theme::NOTICE,
                             p.reset
-                        );
-                    }
+                        )
+                    };
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::ToolResultsPruned { count: _ } => {
@@ -766,16 +800,13 @@ impl Session {
             let mut batch = Vec::with_capacity(messages.len());
             for text in messages {
                 {
-                    let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                    eprintln!("\n{}→ user supplement{}", p.bold, p.reset);
-                    eprintln!(
-                        "{}",
-                        crate::core::render_md::wrap_block(
-                            &text,
-                            crate::term::columns().max(20).saturating_sub(2),
-                            2
-                        )
+                    let wrapped = crate::core::render_md::wrap_block(
+                        &text,
+                        crate::term::columns().max(20).saturating_sub(2),
+                        2,
                     );
+                    let block = format!("\n{}→ user supplement{}\n{wrapped}\n", p.bold, p.reset);
+                    crate::term::live::write_stderr(&block);
                 }
                 let mut attachments = Vec::new();
                 crate::agent::repl::attach_local_files(&text, &mut attachments, supports_pdf);
@@ -814,8 +845,9 @@ impl Session {
                 match crate::core::config::try_set_default_thinking(level.as_deref()) {
                     Ok(()) => saved_effort = level.clone(),
                     Err(error) => {
-                        let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                        eprintln!("Warning: could not save thinking: {error}");
+                        crate::term::live::write_stderr(&format!(
+                            "Warning: could not save thinking: {error}\n"
+                        ));
                     }
                 }
             }
@@ -850,6 +882,12 @@ impl Session {
                     crate::core::config::try_set_default_thinking(self.thinking.as_deref())
             {
                 eprintln!("Warning: could not save thinking: {error}");
+            }
+            // Always record the conversation's final effort: a late change
+            // back to the starting level must still override an intermediate
+            // turn option on resume.
+            if let Err(error) = self.persist_thread_thinking() {
+                eprintln!("Warning: could not save conversation thinking: {error}");
             }
         }
         // The input thread can observe one last key after core cleanup.
@@ -910,6 +948,7 @@ impl Session {
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),
+            thinking: self.thinking.as_deref(),
         };
         let manual_billing = std::cell::Cell::new(crate::core::http::Usage::default());
         let mut on_update = |u: AgentUpdate| {
@@ -1260,6 +1299,7 @@ impl Session {
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),
+            thinking: self.thinking.as_deref(),
         };
         on_session(self.conversation_id.as_deref());
         self.refresh_extension_context();

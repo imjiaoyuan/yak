@@ -358,23 +358,27 @@ pub(crate) fn print_action_line(verb: &str, preview: &str, diff: Option<&str>) {
 pub(crate) fn print_output_block(text: &str) {
     let width = crate::term::columns().max(20);
     let p = crate::theme::err();
+    let mut out = String::new();
     for line in text.lines() {
         let wrapped = crate::core::render_md::wrap_block(line, width, 2);
-        eprintln!("{}{wrapped}{}", p.gray, p.reset);
+        out.push_str(&format!("{}{wrapped}{}\n", p.gray, p.reset));
     }
+    crate::term::live::write_stderr(&out);
 }
 
 /// Shared final-result chrome for live execution and stored history replay.
 pub(crate) fn print_result_block(summary: &str, is_error: bool) {
     if is_error {
         let p = crate::theme::err();
+        let mut out = String::new();
         for (i, line) in summary.lines().enumerate() {
             if i == 0 {
-                eprintln!("{}{}  ✗ {line}{}", p.dim, p.red, p.reset);
+                out.push_str(&format!("{}{}  ✗ {line}{}\n", p.dim, p.red, p.reset));
             } else {
-                eprintln!("{}  {line}{}", p.red, p.reset);
+                out.push_str(&format!("{}  {line}{}\n", p.red, p.reset));
             }
         }
+        crate::term::live::write_stderr(&out);
     } else {
         print_output_block(summary);
     }

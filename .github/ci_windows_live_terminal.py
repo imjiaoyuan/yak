@@ -238,6 +238,30 @@ class Console:
         wincheck(kernel.WriteConsoleInputW(self.input, ctypes.byref(record), 1, ctypes.byref(count)))
 
 
+
+
+def find_footer(rows):
+    """Return (status_index, input_index) for the current status + composer.
+    Works for both the live task footer and the idle prompt, wherever the
+    content currently ends (not anchored to the window bottom)."""
+    status_words = ("Ready", "Thinking", "Running", "Waiting", "Interrupted", "Error")
+    for i in range(len(rows) - 2, -1, -1):
+        if "Thinking:" in rows[i] and any(w in rows[i] for w in status_words):
+            if rows[i + 1].startswith(">"):
+                return i, i + 1
+    return None
+
+
+def status_has(rows, needle):
+    foot = find_footer(rows)
+    return foot is not None and needle in rows[foot[0]]
+
+
+def composer_has(rows, needle):
+    foot = find_footer(rows)
+    return foot is not None and needle in rows[foot[1]]
+
+
 def main(binary, late_setting=False):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -266,7 +290,8 @@ def main(binary, late_setting=False):
             try:
                 console = Console(proc)
                 console.check(lambda rows: any("mock/test-model" in x for x in rows)
-                              and any("Ready" in x and "Thinking: Default" in x for x in rows),
+                              and status_has(rows, "Ready")
+                              and status_has(rows, "Thinking: Default"),
                               "startup Ready")
                 console.shorten()
                 time.sleep(0.25)
@@ -275,66 +300,77 @@ def main(binary, late_setting=False):
                               "set initial effort")
                 console.write("native console task\r")
                 assert arrived[0].wait(15)
-                console.check(lambda r: r[-1].startswith(">") and "Waiting" in r[-2]
-                              and "Thinking: High" in r[-2], "waiting before first token")
+                console.check(lambda r: composer_has(r, ">") and status_has(r, "Waiting")
+                              and status_has(r, "Thinking: High"), "waiting before first token")
                 first_reasoning.set()
-                console.check(lambda r: "Thinking " in r[-2] and "Thinking: High" in r[-2],
-                              "reasoning status")
+                console.check(lambda r: status_has(r, "Thinking")
+                              and status_has(r, "Thinking: High"), "reasoning status")
                 first_stream.set()
-                console.check(lambda r: "Running" in r[-2] and r[-1].startswith(">"),
+                console.check(lambda r: status_has(r, "Running") and composer_has(r, ">"),
                               "streaming status")
                 # Re-opening /thinking must work even if an earlier picker
                 # was left open. Typing a new command returns to the editor.
                 console.write("/th\t\r")
-                console.check(lambda r: "[High]" in r[-1], "first live picker")
+                console.check(lambda r: composer_has(r, "[High]"), "first live picker")
                 console.write("/th\t")
-                console.check(lambda r: "/thinking" in r[-1] and "Thinking:" not in r[-1],
+                console.check(lambda r: composer_has(r, "/thinking")
+                              and not composer_has(r, "Thinking:"),
                               "repeat Tab completion while previous picker is open")
                 console.write("\r")
-                console.check(lambda r: "[High]" in r[-1] and "/thinking" not in r[-1],
+                console.check(lambda r: composer_has(r, "[High]")
+                              and not composer_has(r, "/thinking"),
                               "reopened live picker")
                 console.arrow(0x26)
-                console.check(lambda r: "[Low]" in r[-1], "select low")
+                console.check(lambda r: composer_has(r, "[Low]"), "select low")
                 console.write("\r")
-                rows = console.check(lambda r: "High \u2192 Low" in r[-2] and r[-1].startswith(">"),
+                rows = console.check(lambda r: status_has(r, "High \u2192 Low")
+                                     and composer_has(r, ">"),
                                      "live effort selection")
                 console.write("/th\t\r")
-                console.check(lambda r: "[Low]" in r[-1], "picker after confirmed selection")
+                console.check(lambda r: composer_has(r, "[Low]"), "picker after confirmed selection")
                 console.write("\x1b")
-                console.check(lambda r: r[-1].startswith(">") and "Thinking:" not in r[-1], "cancel repeated picker")
+                console.check(lambda r: composer_has(r, ">")
+                              and not composer_has(r, "Thinking:"), "cancel repeated picker")
                 assert sum("\u25cf " in x and "Thinking:" in x for x in rows) == 1, rows
                 assert all("Enter: supplement" not in x and "arrows select" not in x for x in rows), rows
-                console.check(lambda r: any("native stream line 34" in x for x in r[:-2])
-                              and "High \u2192 Low" in r[-2] and r[-1].startswith(">"),
+                console.check(lambda r: any("native stream line 34" in x for x in r)
+                              and status_has(r, "High \u2192 Low")
+                              and composer_has(r, ">"),
                               "footer after 35 streamed rows")
                 console.write("supplement for next round\r")
-                console.check(lambda r: "1 pending" in r[-1], "supplement")
+                console.check(lambda r: composer_has(r, "1 pending"), "supplement")
                 release[0].set()
                 assert arrived[1].wait(15)
                 assert requests[0]["reasoning_effort"] == "high"
                 assert requests[1]["reasoning_effort"] == "low"
-                console.check(lambda r: "Running" in r[-2] and r[-1].startswith(">"),
+                console.check(lambda r: status_has(r, "Running") and composer_has(r, ">"),
                               "tool status above composer")
                 console.write("/th\t\r")
-                console.check(lambda r: "[Low]" in r[-1] and r[-1].startswith(">"), "live picker")
+                console.check(lambda r: composer_has(r, "[Low]")
+                              and composer_has(r, ">"), "live picker")
                 console.arrow(0x28)
-                console.check(lambda r: "[High]" in r[-1], "arrow select high")
+                console.check(lambda r: composer_has(r, "[High]"), "arrow select high")
                 if late_setting:
                     console.write("\x1b")
-                    console.check(lambda r: r[-1].startswith(">") and "Thinking:" not in r[-1], "cancel picker")
+                    console.check(lambda r: composer_has(r, ">")
+                                  and not composer_has(r, "Thinking:"), "cancel picker")
                 else:
                     console.write("\r")
-                    console.check(lambda r: "Low \u2192 High" in r[-2], "new selection pending")
+                    console.check(lambda r: status_has(r, "Low \u2192 High"),
+                                  "new selection pending")
                 console.write("draft during tool")
-                console.check(lambda r: "draft during tool" in r[-1], "draft during tool")
+                console.check(lambda r: composer_has(r, "draft during tool"),
+                              "draft during tool")
                 assert arrived[2].wait(20), "no third model request"
                 expected = "low" if late_setting else "high"
                 assert requests[2]["reasoning_effort"] == expected, requests[2]
-                console.check(lambda r: "draft during tool" in r[-1] and f"Thinking: {expected.title()}" in r[-2],
+                console.check(lambda r: composer_has(r, "draft during tool")
+                              and status_has(r, f"Thinking: {expected.title()}"),
                               "draft after tool")
                 if late_setting:
                     console.write("\x15/thinking high\r")
-                    console.check(lambda r: "Low \u2192 High" in r[-2], "selection after final request")
+                    console.check(lambda r: status_has(r, "Low \u2192 High"),
+                                  "selection after final request")
                     console.write("draft during tool")
                 release[2].set()
                 console.check(lambda r: any(x == "> draft during tool" and i > 0
@@ -352,7 +388,8 @@ def main(binary, late_setting=False):
                 time.sleep(0.25)
                 console.write("interrupt test\r")
                 assert arrived[3].wait(15)
-                console.check(lambda r: "Thinking " in r[-2], "thinking before interrupt")
+                console.check(lambda r: status_has(r, "Thinking"),
+                              "thinking before interrupt")
                 console.write("\x03")
                 console.check(lambda r: any("Interrupted" in x and "Thinking: High" in x for x in r),
                               "interrupted status")

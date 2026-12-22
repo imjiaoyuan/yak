@@ -214,6 +214,7 @@ fn persist_test_round(session: &mut Session, messages: &[Msg]) {
             model: session.model.as_ref().expect("test session has a model"),
             cwd: &session.cwd,
             system: session.system.as_deref(),
+            thinking: session.thinking.as_deref(),
         },
         None,
         messages,
@@ -1607,6 +1608,7 @@ fn a_branch_parent_is_consumed_once() {
             model: &model,
             cwd: &dir,
             system: None,
+            thinking: None,
         },
         None,
         &[Msg::User {
@@ -1680,6 +1682,55 @@ fn a_replay_keeps_the_assistant_effort_for_the_cache_items() {
     });
     assert_eq!(effort.as_deref(), Some("low"), "effort survives the store");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuilding_a_thread_restores_the_last_recorded_thinking_effort() {
+    let turn = |id: &str, effort: &str| StoredTurn {
+        v: crate::core::threads::THREAD_FORMAT_VERSION,
+        id: id.into(),
+        parent: None,
+        ts: "2026-08-23T01:00:00+00:00".into(),
+        mode: "agent".into(),
+        model: "prov/m".into(),
+        cwd: None,
+        system: None,
+        prompt: id.into(),
+        response: String::new(),
+        reasoning: None,
+        usage: None,
+        duration_ms: None,
+        options: vec![("thinking".to_string(), effort.to_string())],
+        messages: vec![Msg::User {
+            text: id.into(),
+            attachments: Vec::new(),
+        }],
+    };
+    let turns = vec![turn("t1", "high"), turn("t2", "default")];
+    let rebuilt = rebuild_turns(&turns).expect("the linear thread rebuilds");
+    assert_eq!(
+        rebuilt.thinking,
+        Some(None),
+        "the newest turn records model default"
+    );
+    let turns = vec![turn("t1", "default"), turn("t2", "low")];
+    let rebuilt = rebuild_turns(&turns).expect("the linear thread rebuilds");
+    assert_eq!(rebuilt.thinking, Some(Some("low".into())));
+}
+
+#[test]
+fn restoring_a_thread_uses_its_recorded_thinking_effort() {
+    let mut session = tight_session(vec![Msg::user("fresh")]);
+    session.thinking = None;
+    let cid = "01RESTORETHINKINGTEST0000";
+    let turn: StoredTurn = serde_json::from_value(serde_json::json!({
+        "id": "t1", "ts": "now", "mode": "agent", "model": "mock/m",
+        "options": [["thinking", "high"]],
+        "messages": [{"role": "user", "text": "resumed"}]
+    }))
+    .unwrap();
+    session.restore_thread(cid, &[turn]).unwrap();
+    assert_eq!(session.thinking.as_deref(), Some("high"));
 }
 
 /// Replaying an explicit chain prefix is what a `/tree` jump seeds the

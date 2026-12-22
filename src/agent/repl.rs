@@ -1133,6 +1133,9 @@ fn repl_command(
                 if let Err(e) = crate::core::config::try_set_default_thinking(thinking.as_deref()) {
                     eprintln!("Warning: could not save thinking: {e}");
                 }
+                if let Err(e) = session.persist_thread_thinking() {
+                    eprintln!("Warning: could not save conversation thinking: {e}");
+                }
             }
             eprintln!(
                 "{}model → {}{}",
@@ -1169,6 +1172,9 @@ fn repl_command(
                     crate::core::config::try_set_default_thinking(session.thinking.as_deref())
                 {
                     eprintln!("Warning: could not save thinking: {e}");
+                }
+                if let Err(e) = session.persist_thread_thinking() {
+                    eprintln!("Warning: could not save conversation thinking: {e}");
                 }
                 eprintln!(
                     "thinking → {}",

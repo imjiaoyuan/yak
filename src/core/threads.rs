@@ -291,6 +291,12 @@ pub fn names_path() -> std::path::PathBuf {
     config::threads_dir().join("thread-names.json")
 }
 
+/// Per-thread preferences (thinking effort and future conversation-scoped
+/// settings) beside the threads store; see `agent::thread_prefs`.
+pub fn prefs_path() -> std::path::PathBuf {
+    config::threads_dir().join("thread-prefs.json")
+}
+
 impl Store {
     /// The default store under the user directory.
     pub fn open() -> Result<Store, String> {

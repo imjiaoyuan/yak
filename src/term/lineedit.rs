@@ -136,7 +136,9 @@ impl LineEditor {
                 }
                 match term.next_byte() {
                     RawByte::Key(b) => break b,
-                    RawByte::Timeout => {}
+                    RawByte::Timeout => {
+                        line.resize_if_needed(&mut out, prompt, &buf, cursor, is_command);
+                    }
                 }
             };
             // A completed error/interruption is visible at the idle prompt.
@@ -1030,6 +1032,12 @@ struct InputLine {
     /// so a mismatch means `rows` no longer maps the screen — repaint from a
     /// fresh region instead of walking a stale count upward
     width: usize,
+    /// terminal height last painted at; a vertical resize is handled on the
+    /// read loop's poll timeout
+    height: usize,
+    /// rows the input region occupies below the cursor (used to keep the
+    /// idle prompt visible when the window shrinks)
+    below: usize,
     phase: TaskPhase,
     effort: Option<String>,
 }
@@ -1124,6 +1132,8 @@ impl InputLine {
         InputLine {
             rows: 0,
             width: 0,
+            height: 0,
+            below: 0,
             phase,
             effort: effort.map(str::to_string),
         }
@@ -1163,6 +1173,28 @@ impl InputLine {
         let _ = write!(out, "{}", c.column(ccol + 1));
         let _ = out.flush();
         self.rows = crow + 1;
+        self.width = cols;
+        self.height = crate::term::rows();
+        self.below = last.saturating_sub(crow);
+    }
+
+    /// Redraw the idle input region when the window size changed, keeping the
+    /// prompt visible after a shrink. Polled from the read loop's timeout.
+    fn resize_if_needed(
+        &mut self,
+        out: &mut std::io::Stderr,
+        prompt: &str,
+        buf: &str,
+        cursor: usize,
+        is_command: &dyn Fn(&str) -> bool,
+    ) {
+        let cols = crate::term::columns();
+        let height = crate::term::rows();
+        if self.rows == 0 || (self.width == cols && self.height == height) {
+            return;
+        }
+        self.draw(out, prompt, buf, cursor, is_command);
+        crate::platform::ensure_cursor_footer_visible(self.below);
     }
 
     /// Final render plus newline; the region ends and row tracking resets.
@@ -1185,6 +1217,7 @@ impl InputLine {
         let _ = writeln!(out);
         let _ = out.flush();
         self.rows = 0;
+        self.below = 0;
     }
 
     /// Paint prompt + buffer as hard-wrapped rows (the prompt fills the
@@ -1802,23 +1835,60 @@ impl LiveInput {
     /// A selection is a local control, not a user prompt. Repeated selections
     /// coalesce; the request already in flight keeps its original effort.
     pub fn take_effort(&self) -> Option<Option<String>> {
-        let mut state = crate::core::sync::lock(&self.state);
-        if state.effort_applied == state.effort_selected {
-            return None;
-        }
-        state.effort_applied = state.effort_selected.clone();
-        state.receipt.clear();
-        Some(state.effort_applied.clone())
+        let changed = {
+            let mut state = crate::core::sync::lock(&self.state);
+            if state.effort_applied == state.effort_selected {
+                return None;
+            }
+            state.effort_applied = state.effort_selected.clone();
+            state.receipt.clear();
+            Some(state.effort_applied.clone())
+        };
+        crate::term::live::refresh();
+        changed
     }
 
     pub fn selected_effort(&self) -> Option<String> {
         crate::core::sync::lock(&self.state).effort_selected.clone()
     }
 
+    /// The lines of the inline footer: transient tool lanes first, then
+    /// the minimal status bar, then the composer row. Every returned line
+    /// fits within `cols` so the footer never soft-wraps.
+    pub(crate) fn footer_lines(&self, lanes: &[(String, String)], cols: usize) -> Vec<String> {
+        let state = crate::core::sync::lock(&self.state);
+        let p = crate::theme::err();
+        let mut lines = Vec::new();
+        let width = cols.max(20).saturating_sub(2);
+        for (lane, text) in lanes {
+            let wrapped = crate::core::render_md::wrap_block(&format!("{lane}: {text}"), width, 2);
+            for line in wrapped.split('\n') {
+                lines.push(format!(
+                    "{}{}{}",
+                    p.gray,
+                    fit_footer_line(line, cols),
+                    p.reset
+                ));
+            }
+        }
+        lines.push(state.status_frame(cols));
+        let frame = fit_footer_line(&state.frame(cols), cols);
+        lines.push(format!("{}{frame}{}", p.bold, p.reset));
+        lines
+    }
+
     pub fn set_task_status(&self, status: TaskPhase) {
-        let mut state = crate::core::sync::lock(&self.state);
-        if state.task_status != TaskPhase::Interrupted {
-            state.task_status = status;
+        let changed = {
+            let mut state = crate::core::sync::lock(&self.state);
+            if state.task_status != TaskPhase::Interrupted && state.task_status != status {
+                state.task_status = status;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            crate::term::live::refresh();
         }
     }
 
@@ -2175,132 +2245,24 @@ impl LiveInputState {
     }
 }
 
-/// Keep the physical cursor in the output scroll region and use a painted
-/// caret inside the reserved last row. Drawing is serialized with the
-/// spinner, lane updates and streamed stdout.
-struct LiveFooter {
-    rows: usize,
-    /// Previously reserved rows can become visible again when the window grows.
-    stale_rows: Vec<usize>,
-    last_frame: Option<(usize, String, String)>,
-}
+/// Lightweight handle around the shared inline footer state. It activates
+/// the footer at the start of a live task and removes it on drop; all actual
+/// layout and repainting lives in `term::live`.
+struct LiveFooter;
 
 impl LiveFooter {
-    fn new() -> Option<Self> {
-        use std::io::IsTerminal;
-        if !crate::theme::cursor().rows_live || !std::io::stdout().is_terminal() {
-            return None;
-        }
-        let rows = super::rows();
-        if rows < 5 {
-            return None;
-        }
-        let _guard = crate::core::sync::lock(crate::theme::row_lock());
-        let c = crate::theme::cursor();
-        // Reserve status and composer rows. Normal output scrolls
-        // only in the region above them.
-        eprint!(
-            "\n\n{}{}{}{}",
-            c.up(2),
-            c.save_position(),
-            c.scroll_region(rows - 2),
-            c.restore_position()
-        );
-        let _ = std::io::stderr().flush();
-        Some(Self {
-            rows,
-            stale_rows: Vec::new(),
-            last_frame: None,
-        })
+    fn new(input: &LiveInput) -> Option<Self> {
+        crate::term::live::activate(input.clone()).then_some(LiveFooter)
     }
 
-    fn draw(&mut self, input: &LiveInput) {
-        let cols = super::columns();
-        let (status, frame) = {
-            let state = crate::core::sync::lock(&input.state);
-            (state.status_frame(cols), state.frame(cols))
-        };
-        let _guard = crate::core::sync::lock(crate::theme::row_lock());
-        let c = crate::theme::cursor();
-        let rows = super::rows().max(5);
-        let output_bottom = rows - 2;
-        #[cfg(windows)]
-        let cursor = crate::platform::console_cursor_position();
-        #[cfg(not(windows))]
-        let cursor: Option<(usize, usize)> = None;
-        let outside = cursor.is_some_and(|(row, _)| row > output_bottom);
-        let current_frame = (cols, status, frame);
-        if self.rows == rows && !outside && self.last_frame.as_ref() == Some(&current_frame) {
-            return;
-        }
-        let (_, status, frame) = &current_frame;
-        let mut margins = String::new();
-        if self.rows != rows || outside {
-            if self.rows != rows {
-                for old in [self.rows - 1, self.rows] {
-                    if !self.stale_rows.contains(&old) {
-                        self.stale_rows.push(old);
-                    }
-                }
-                self.rows = rows;
-            }
-            margins.push_str(&c.scroll_region(output_bottom));
-            self.stale_rows.retain(|&old| {
-                if old <= output_bottom {
-                    margins.push_str(&c.position(old, 1));
-                    margins.push_str(c.clear_line);
-                }
-                old > rows
-            });
-        }
-        let restore = if let Some((row, col)) = cursor {
-            if outside {
-                // If a native console's viewport moved, recover on a new
-                // output row. Never restore a cursor into the input area.
-                format!("{}\n", c.position(output_bottom, 1))
-            } else {
-                c.position(row, col.min(cols.max(1)))
-            }
-        } else {
-            c.restore_position().to_string()
-        };
-        let p = crate::theme::err();
-        let output = format!(
-            "{}{}{margins}{}{}{status}{}{}{}{frame}{}{restore}",
-            c.hide(),
-            c.save_position(),
-            c.position(rows - 1, 1),
-            c.clear_line,
-            c.position(rows, 1),
-            c.clear_line,
-            p.bold,
-            p.reset,
-        );
-        // One write, with the same lock used by streamed output. In the live
-        // mode the ticker only publishes state; it never positions the cursor.
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(output.as_bytes());
-        let _ = stderr.flush();
-        self.last_frame = Some(current_frame);
+    fn draw(&mut self) {
+        crate::term::live::refresh();
     }
 }
 
 impl Drop for LiveFooter {
     fn drop(&mut self) {
-        let _guard = crate::core::sync::lock(crate::theme::row_lock());
-        let c = crate::theme::cursor();
-        eprint!(
-            "{}{}{}{}{}{}{}{}",
-            c.save_position(),
-            c.reset_scroll_region(),
-            c.position(super::rows().saturating_sub(1), 1),
-            c.clear_line,
-            c.position(super::rows(), 1),
-            c.clear_line,
-            c.restore_position(),
-            c.show()
-        );
-        let _ = std::io::stderr().flush();
+        crate::term::live::deactivate();
     }
 }
 
@@ -2437,7 +2399,7 @@ impl KeyWatcher {
         };
         let flag = stop.clone();
         // Establish the initial scroll margin before the agent starts writing.
-        let mut footer = input.as_ref().and_then(|_| LiveFooter::new());
+        let mut footer = input.as_ref().and_then(LiveFooter::new);
         let handle = std::thread::spawn(move || {
             let input = input.filter(|_| footer.is_some());
             if let Some(input) = &input {
@@ -2456,7 +2418,7 @@ impl KeyWatcher {
                     break;
                 }
                 if let (Some(input), Some(footer)) = (&input, footer.as_mut()) {
-                    footer.draw(input);
+                    footer.draw();
                     if let RawByte::Key(b) = term.next_byte() {
                         live_key(&mut term, input, b, &flag);
                     }

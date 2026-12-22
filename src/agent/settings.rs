@@ -116,7 +116,17 @@ fn positive_cap(agent: &serde_json::Value, key: &str, problems: &mut Vec<String>
 }
 
 pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
-    let mut s = AgentSettings::default();
+    // `models.thinking` lives at the top level, not under `[agent]`: read it
+    // before the early return so a config without an `agent` section still
+    // keeps its configured default effort.
+    let mut s = AgentSettings {
+        default_thinking: value
+            .get("models")
+            .and_then(|m| m.get("thinking"))
+            .and_then(|t| t.as_str())
+            .map(str::to_string),
+        ..AgentSettings::default()
+    };
     let Some(agent) = value.get("agent") else {
         return s;
     };
@@ -148,11 +158,6 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
         .get("cache_ttl")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    s.default_thinking = value
-        .get("models")
-        .and_then(|m| m.get("thinking"))
-        .and_then(|t| t.as_str())
-        .map(str::to_string);
     s.max_rounds =
         positive_cap(agent, "max_rounds", &mut s.problems).map(|n| match usize::try_from(n) {
             Ok(n) => n,
@@ -170,6 +175,12 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
 #[cfg(test)]
 mod agent_settings_tests {
     use super::*;
+
+    #[test]
+    fn a_thinking_default_is_read_without_an_agent_section() {
+        let s = parse(r#"{"models": {"default": "a/b", "thinking": "high"}}"#);
+        assert_eq!(s.default_thinking.as_deref(), Some("high"));
+    }
 
     /// The ceiling is a gateway property: absent unless configured.
     #[test]

@@ -95,9 +95,7 @@ impl Renderer {
     fn flush_pending(&mut self) {
         if !self.pending.is_empty() {
             let out = std::mem::take(&mut self.pending);
-            let _guard = crate::core::sync::lock(crate::theme::row_lock());
-            print!("{out}");
-            let _ = std::io::stdout().flush();
+            crate::term::live::write_stdout(&out);
             self.dangling = !out.ends_with('\n');
             crate::term::screen()
                 .dangling
@@ -339,8 +337,8 @@ impl TaskView {
                 if self.show_trace {
                     let pad = " ".repeat(self.indent);
                     let p = crate::theme::err();
-                    let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                    eprintln!("{}{pad}thinking ... end{}", p.gray, p.reset);
+                    let line = format!("{}{pad}thinking ... end{}\n", p.gray, p.reset);
+                    crate::term::live::write_stderr(&line);
                 }
             }
         }

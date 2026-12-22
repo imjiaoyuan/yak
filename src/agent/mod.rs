@@ -11,6 +11,7 @@ pub mod repl;
 pub mod session;
 pub mod settings;
 pub mod system_prompt;
+pub mod thread_prefs;
 pub mod tools;
 
 use crate::agent::ext::Extensions;
