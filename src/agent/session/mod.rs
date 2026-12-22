@@ -7,7 +7,7 @@ use crate::agent::approval;
 use crate::agent::compact::CompactConfig;
 use crate::agent::{
     AgentOptions, AgentUpdate, ApprovalRequest, ApprovalResponse, RunCallbacks, RunRequest,
-    run_agent,
+    SteerPoint, SteerResult, run_agent,
 };
 use crate::core::threads::{self, StoredTurn, ThreadLock};
 use crate::providers::{Msg, ResolvedModel};
@@ -16,6 +16,7 @@ use crate::providers::{Msg, ResolvedModel};
 /// the preallocated turn id every persisted round under it uses.
 #[derive(Default)]
 struct EventMeta {
+    task_id: Option<String>,
     thread: Option<String>,
     turn: Option<String>,
 }
@@ -247,7 +248,40 @@ impl Session {
         self.usage = crate::core::http::Usage::default();
         self.last_usage = None;
         self.context_marker = None;
+        // A new conversation starts from the configured default, not the
+        // thinking level another conversation happened to use.
+        self.thinking = self.configured_default_thinking();
         self.refresh_extension_context();
+    }
+
+    /// Parse a raw thinking spelling against the active model, matching the
+    /// startup path in `commands::session`.
+    fn normalize_thinking(&self, raw: Option<&str>) -> Option<String> {
+        let raw = raw?;
+        let parsed = match self
+            .model
+            .as_ref()
+            .filter(|model| model.has_thinking_profile())
+        {
+            Some(model) => model.parse_thinking(raw),
+            None => crate::providers::parse_thinking_level(raw),
+        };
+        parsed.ok().flatten()
+    }
+
+    /// The global `models.thinking` default normalized for the active model.
+    fn configured_default_thinking(&self) -> Option<String> {
+        let raw = crate::agent::settings::load().default_thinking;
+        self.normalize_thinking(raw.as_deref())
+    }
+
+    /// Persist this conversation's current thinking effort to the thread
+    /// sidecar (a no-op for a fresh conversation without an id yet).
+    pub fn persist_thread_thinking(&self) -> Result<(), String> {
+        let Some(cid) = self.conversation_id.as_deref() else {
+            return Ok(());
+        };
+        crate::agent::thread_prefs::set_thinking(cid, self.thinking.as_deref())
     }
 
     /// Claim the writer lock for the current conversation. Returns Ok when
@@ -347,9 +381,21 @@ impl Session {
                 .transpose()?
         };
         let rebuilt = rebuild_turns(turns)?;
+        let rebuilt_thinking = rebuilt.thinking;
+        let saved_pref = crate::agent::thread_prefs::thinking(cid)?;
         self.seed = rebuilt.messages;
         self.system = rebuilt.system;
         self.usage = rebuilt.usage;
+        // Restore the conversation's own effort: sidecar first (idle
+        // `/thinking` changes before the next turn), then the last turn's
+        // recorded option, then the configured global default.
+        self.thinking = match saved_pref {
+            Some(level) => level.and_then(|value| self.normalize_thinking(Some(&value))),
+            None => match rebuilt_thinking {
+                Some(level) => level.and_then(|value| self.normalize_thinking(Some(&value))),
+                None => self.configured_default_thinking(),
+            },
+        };
         self.conversation_id = Some(cid.to_string());
         if !keep_lock {
             self.thread_lock = next_lock;
@@ -357,6 +403,7 @@ impl Session {
         self.branch_parent = None;
         self.last_usage = None;
         self.context_marker = None;
+        self.refresh_extension_context();
         Ok(())
     }
 
@@ -407,6 +454,24 @@ impl Session {
         prompt: &str,
         attachments: Vec<crate::providers::Attachment>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_terminal(prompt, attachments, None)
+    }
+
+    pub fn run_task_live(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        input: &crate::term::lineedit::LiveInput,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_terminal(prompt, attachments, Some(input))
+    }
+
+    fn run_task_terminal(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        input: Option<&crate::term::lineedit::LiveInput>,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
         if self.unattended_allow && !self.extensions.has_gate() {
             eprintln!(
                 "{}--approval allow with no gate plugin installed: every tool call runs \
@@ -419,6 +484,11 @@ impl Session {
             return self.run_task_json(prompt, attachments);
         }
         let unattended_allow = self.unattended_allow;
+        if input.is_some()
+            && let Some(model) = self.model.as_mut()
+        {
+            model.refresh_thinking_levels();
+        }
         // no model yet: /model configures one, but a task cannot run without it
         let Some(model) = self.model.as_ref() else {
             return Err("No model configured. Use /model to pick one.".to_string());
@@ -428,7 +498,15 @@ impl Session {
         // trace and footer (indent 2); tool chrome stays local
         // shared behind a RefCell so the approval callback can pause the
         // spinner before printing its banner (otherwise they race mid-line)
-        let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
+        if let Some(input) = input {
+            input.configure_thinking(model.thinking_levels(), self.thinking.clone());
+        }
+        let view = std::cell::RefCell::new(crate::term::render::TaskView::new_with_input(
+            2,
+            &model_id,
+            true,
+            input.cloned(),
+        ));
         view.borrow_mut().terminal_md(2);
         let task_start = std::time::Instant::now();
         // an approval prompt already echoed the command; the matching
@@ -450,15 +528,17 @@ impl Session {
         let lane_rows = std::cell::RefCell::new(Vec::<(String, String)>::new());
         let lanes_painted = std::cell::Cell::new(0usize);
         let erase_lanes = |lanes_painted: &std::cell::Cell<usize>| {
+            if input.is_some() {
+                crate::term::live::set_lanes(Vec::new());
+                lanes_painted.set(0);
+                return;
+            }
             let painted = lanes_painted.get();
             if painted == 0 {
                 return;
             }
             let _guard = crate::core::sync::lock(crate::theme::row_lock());
             let c = crate::theme::cursor();
-            // home the column too: `up` alone keeps it (mid-row after a
-            // spinner frame), and a clear from column 20 would leave the
-            // first 20 cells of the block's top row on screen
             eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
             use std::io::Write;
             let _ = std::io::stderr().flush();
@@ -466,6 +546,11 @@ impl Session {
         };
         let draw_lanes = |rows: &[(String, String)], lanes_painted: &std::cell::Cell<usize>| {
             if rows.is_empty() {
+                return;
+            }
+            if input.is_some() {
+                crate::term::live::set_lanes(rows.to_vec());
+                lanes_painted.set(rows.len());
                 return;
             }
             // one row-lock guard, one write, one flush per frame: an erase
@@ -566,12 +651,6 @@ impl Session {
                         let n = logged.get() + 1;
                         logged.set(n);
                         if n <= LOG_HEAD {
-                            // the streamed line prints under the row lock —
-                            // the spinner frame waits, then redraws on the
-                            // fresh row below on its next tick, so the
-                            // tool's clock runs for the whole call
-                            let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                            eprint!("{}", crate::theme::cursor().clear_line);
                             crate::agent::tools::print_output_block(&line);
                         } else {
                             // beyond the head the count rides the spinner's
@@ -631,10 +710,11 @@ impl Session {
                     // the user needs (and the only place it is said)
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
-                    eprintln!(
-                        "{}! compaction stalled: {reason} — the context stays over the window{}",
+                    let line = format!(
+                        "{}! compaction stalled: {reason} — the context stays over the window{}\n",
                         p.red, p.reset
                     );
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamRecovered { chars, error } => {
@@ -648,19 +728,20 @@ impl Session {
                     } else {
                         format!("thinking cut off ({chars} chars)")
                     };
-                    if crate::providers::is_truncation(&error) {
+                    let line = if crate::providers::is_truncation(&error) {
                         // the transport closed cleanly but the provider never
                         // said it was done: that is a warning about the answer
                         // on screen, not a failed link like a mid-stream drop
-                        eprintln!("{}! {error}; {what}, retrying{}", p.red, p.reset);
+                        format!("{}! {error}; {what}, retrying{}\n", p.red, p.reset)
                     } else {
-                        eprintln!(
-                            "{}{}stream dropped ({error}) — {what}{}",
+                        format!(
+                            "{}{}stream dropped ({error}) — {what}{}\n",
                             p.dim,
                             crate::theme::NOTICE,
                             p.reset
-                        );
-                    }
+                        )
+                    };
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamContinued { chars, error } => {
@@ -668,19 +749,20 @@ impl Session {
                     let p = crate::theme::err();
                     // the cut landed after answer text began: that text is
                     // kept and the next round continues from it
-                    if crate::providers::is_truncation(&error) {
-                        eprintln!(
-                            "{}! {error}; partial answer kept ({chars} chars), continuing{}",
+                    let line = if crate::providers::is_truncation(&error) {
+                        format!(
+                            "{}! {error}; partial answer kept ({chars} chars), continuing{}\n",
                             p.red, p.reset
-                        );
+                        )
                     } else {
-                        eprintln!(
-                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}",
+                        format!(
+                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}\n",
                             p.dim,
                             crate::theme::NOTICE,
                             p.reset
-                        );
-                    }
+                        )
+                    };
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::ToolResultsPruned { count: _ } => {
@@ -697,20 +779,54 @@ impl Session {
                 }
             }
         };
-        // the terminal has no live input surface mid-run (the KeyWatcher
-        // swallows everything but the interrupt keys), so nothing can steer
-        let mut no_steering = || None;
-        // esc or ctrl-c during a running task requests a cooperative
-        // interrupt; the watcher is paused around approval prompts, which
-        // read the same stdin
-        let mut watcher = crate::term::lineedit::KeyWatcher::start();
-        let mut on_approval = |req: ApprovalRequest| {
-            // keystrokes have no meaning while the watcher runs, so stopping
-            // it just hands the terminal back to the approval prompt
-            watcher.stop();
-            // silence the spinner and close the thinking trace so the
-            // banner lands on a clean line
+        let supports_pdf = model.kind == "anthropic";
+        let mut steering = |point| {
+            let Some(input) = input else {
+                return SteerResult::Empty;
+            };
+            if point == SteerPoint::Probe {
+                return if input.has_steering() {
+                    SteerResult::Pending
+                } else {
+                    SteerResult::Empty
+                };
+            }
+            let messages = input.take_steering(point == SteerPoint::Finish);
+            if messages.is_empty() {
+                return SteerResult::Empty;
+            }
             view.borrow_mut().pause();
+            let p = crate::theme::err();
+            let mut batch = Vec::with_capacity(messages.len());
+            for text in messages {
+                {
+                    let wrapped = crate::core::render_md::wrap_block(
+                        &text,
+                        crate::term::columns().max(20).saturating_sub(2),
+                        2,
+                    );
+                    let block = format!("\n{}→ user supplement{}\n{wrapped}\n", p.bold, p.reset);
+                    crate::term::live::write_stderr(&block);
+                }
+                let mut attachments = Vec::new();
+                crate::agent::repl::attach_local_files(&text, &mut attachments, supports_pdf);
+                batch.push((text, attachments));
+            }
+            view.borrow_mut().resume_wait();
+            SteerResult::Messages(batch)
+        };
+        // Approval prompts retain exclusive ownership of stdin, while the
+        // composer's queued messages and unfinished draft remain intact.
+        let start_watcher = || match input {
+            Some(input) => crate::term::lineedit::KeyWatcher::start_with_input(Some(input.clone())),
+            None => crate::term::lineedit::KeyWatcher::start(),
+        };
+        let mut watcher = start_watcher();
+        let mut on_approval = |req: ApprovalRequest| {
+            // Pause the composer and hand stdin exclusively to the approval
+            // prompt. Its saved draft and queued supplements survive.
+            view.borrow_mut().pause();
+            watcher.stop();
             let answer = if unattended_allow {
                 ApprovalResponse::Allow
             } else {
@@ -719,8 +835,23 @@ impl Session {
             if !unattended_allow && !matches!(answer, ApprovalResponse::Deny) {
                 *approved_echo.borrow_mut() = Some((req.tool.to_string(), req.preview.to_string()));
             }
-            watcher = crate::term::lineedit::KeyWatcher::start();
+            watcher = start_watcher();
             answer
+        };
+        let mut saved_effort = self.thinking.clone();
+        let mut take_effort = || {
+            let change = input.and_then(|input| input.take_effort());
+            if let Some(level) = &change {
+                match crate::core::config::try_set_default_thinking(level.as_deref()) {
+                    Ok(()) => saved_effort = level.clone(),
+                    Err(error) => {
+                        crate::term::live::write_stderr(&format!(
+                            "Warning: could not save thinking: {error}\n"
+                        ));
+                    }
+                }
+            }
+            change
         };
         let result = self.run_task_core(
             prompt,
@@ -730,17 +861,37 @@ impl Session {
                 on_round_start: &mut || {},
                 on_round_end: &mut |_, _| {},
                 on_approval: &mut on_approval,
-                steer: &mut no_steering,
+                steer: &mut steering,
+                take_effort: Some(&mut take_effort),
             },
             &mut |_| {},
             None,
         );
+        view.borrow_mut().abort();
         watcher.stop();
+        if let Some(input) = input {
+            let selected = input.selected_effort();
+            if self.thinking != selected {
+                self.thinking = selected;
+                self.refresh_extension_context();
+            }
+            // The last selection can arrive after the last request, even
+            // when it restores the effort that was active at task start.
+            if self.thinking != saved_effort
+                && let Err(error) =
+                    crate::core::config::try_set_default_thinking(self.thinking.as_deref())
+            {
+                eprintln!("Warning: could not save thinking: {error}");
+            }
+            // Always record the conversation's final effort: a late change
+            // back to the starting level must still override an intermediate
+            // turn option on resume.
+            if let Err(error) = self.persist_thread_thinking() {
+                eprintln!("Warning: could not save conversation thinking: {error}");
+            }
+        }
         // The input thread can observe one last key after core cleanup.
         crate::core::http::clear_interrupt();
-        // an interrupted task may never see TurnEnd: flush any partial
-        // markdown line here too (abort is idempotent)
-        view.borrow_mut().abort();
         match result {
             Ok(outcome) => {
                 // one footer per completed task: totals across rounds and
@@ -793,9 +944,11 @@ impl Session {
         view.borrow_mut().terminal_md(2);
         let started = std::time::Instant::now();
         let identity = TaskIdentity {
+            task_id: None,
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),
+            thinking: self.thinking.as_deref(),
         };
         let manual_billing = std::cell::Cell::new(crate::core::http::Usage::default());
         let mut on_update = |u: AgentUpdate| {
@@ -925,13 +1078,21 @@ impl Session {
     pub fn run_task_streamed_pub(
         &mut self,
         prompt: &str,
+        task_id: &str,
         attachments: Vec<crate::providers::Attachment>,
         wire: &mut dyn FnMut(&serde_json::Value),
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+        steer: &mut dyn FnMut(SteerPoint) -> SteerResult,
     ) -> Result<(), String> {
-        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, true)
-            .map(|_| ())
+        self.run_task_streamed_impl(
+            prompt,
+            attachments,
+            wire,
+            approval_sink,
+            steer,
+            Some(task_id),
+        )
+        .map(|_| ())
     }
 
     /// The `--json` shape of [`Self::run_task_streamed`]: stdout events,
@@ -966,7 +1127,7 @@ impl Session {
         };
         // a one-shot task has no input surface while it runs: nothing
         // can arrive to steer it
-        let mut no_steering = || None;
+        let mut no_steering = |_| SteerResult::Empty;
         self.run_task_streamed(
             prompt,
             attachments,
@@ -982,9 +1143,9 @@ impl Session {
         attachments: Vec<crate::providers::Attachment>,
         wire: &mut dyn FnMut(&serde_json::Value),
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+        steer: &mut dyn FnMut(SteerPoint) -> SteerResult,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
-        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, false)
+        self.run_task_streamed_impl(prompt, attachments, wire, approval_sink, steer, None)
     }
 
     fn run_task_streamed_impl(
@@ -993,12 +1154,16 @@ impl Session {
         attachments: Vec<crate::providers::Attachment>,
         wire: &mut dyn FnMut(&serde_json::Value),
         approval_sink: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-        steer: &mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
-        enrich_events: bool,
+        steer: &mut dyn FnMut(SteerPoint) -> SteerResult,
+        task_id: Option<&str>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
         // No KeyWatcher: stdin and approval delivery belong to the caller.
         let wire = std::cell::RefCell::new(wire);
-        let event_meta = std::cell::RefCell::new(EventMeta::default());
+        let enrich_events = task_id.is_some();
+        let event_meta = std::cell::RefCell::new(EventMeta {
+            task_id: task_id.map(str::to_string),
+            ..EventMeta::default()
+        });
         let cwd = self.cwd.clone();
         let mut reasoning = String::new();
         let mut on_update = |update: AgentUpdate| {
@@ -1008,6 +1173,7 @@ impl Session {
             let mut event = event_json(&update);
             if enrich_events {
                 let meta = event_meta.borrow();
+                event["task_id"] = serde_json::json!(meta.task_id);
                 event["thread"] = serde_json::json!(meta.thread);
                 event["turn"] = serde_json::json!(meta.turn);
             }
@@ -1026,24 +1192,33 @@ impl Session {
                 on_round_end: &mut |_, _| {},
                 on_approval: approval_sink,
                 steer,
+                take_effort: None,
             },
             &mut on_session,
             enrich_events.then_some(&event_meta),
         );
         match result {
             Ok(outcome) => {
-                wire.borrow_mut()(&serde_json::json!({
+                let mut event = serde_json::json!({
                     "type": "result", "thread": self.conversation_id,
                     "text": &outcome.final_text, "usage": usage_json(outcome.usage.as_ref()),
                     "interrupted": outcome.interrupted,
-                }));
+                });
+                if enrich_events {
+                    event["task_id"] = serde_json::json!(event_meta.borrow().task_id);
+                }
+                wire.borrow_mut()(&event);
                 Ok((outcome, reasoning))
             }
             Err(failure) => {
-                wire.borrow_mut()(&serde_json::json!({
+                let mut event = serde_json::json!({
                     "type": "error", "thread": self.conversation_id,
                     "message": &failure.message, "text": &failure.text,
-                }));
+                });
+                if enrich_events {
+                    event["task_id"] = serde_json::json!(event_meta.borrow().task_id);
+                }
+                wire.borrow_mut()(&event);
                 Err(failure.message)
             }
         }
@@ -1096,7 +1271,9 @@ impl Session {
             on_round_end: _, // run_task_core persists at its own round boundary
             on_approval,
             steer,
+            mut take_effort,
         } = callbacks;
+        let mut read_effort = || take_effort.as_mut().and_then(|take| take());
         // per-round state shared between the two callbacks: reasoning deltas
         // land through `record_update`, the round boundary consumes and
         // clears it. Interior mutability keeps both closures borrowable at
@@ -1111,10 +1288,18 @@ impl Session {
         // remaining auxiliary billing to that round; anything left after the
         // last round becomes an append-only usage-only turn.
         let pending_billing = std::cell::Cell::new(crate::core::http::Usage::default());
+        let task_id = event_meta
+            .and_then(|meta| meta.borrow().task_id.clone())
+            .unwrap_or_else(crate::core::db::ulid);
+        if let Some(meta) = event_meta {
+            meta.borrow_mut().task_id = Some(task_id.clone());
+        }
         let identity = TaskIdentity {
+            task_id: Some(&task_id),
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),
+            thinking: self.thinking.as_deref(),
         };
         on_session(self.conversation_id.as_deref());
         self.refresh_extension_context();
@@ -1196,6 +1381,7 @@ impl Session {
                 on_round_end: &mut on_round_end,
                 on_approval,
                 steer,
+                take_effort: Some(&mut read_effort),
             },
         );
         crate::core::http::clear_interrupt();

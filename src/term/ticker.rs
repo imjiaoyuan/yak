@@ -25,6 +25,7 @@ pub struct Ticker {
     /// the current phase is a wait on the provider (next round's first
     /// token), not local work: only such a wait earns the prefill hint
     waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    input: Option<crate::term::lineedit::LiveInput>,
 }
 
 /// One spinner row: `⠙ 23s · phase`, plus `· waiting for prefill` once a
@@ -38,7 +39,7 @@ fn frame_text(spin: char, secs: f32, phase: &str, hint: bool) -> String {
 }
 
 impl Ticker {
-    pub fn start(phase: &str) -> Ticker {
+    pub fn start(phase: &str, input: Option<crate::term::lineedit::LiveInput>) -> Ticker {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let f2 = flag.clone();
         let painted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -47,53 +48,59 @@ impl Ticker {
         let w2 = waiting.clone();
         let phase = std::sync::Arc::new(std::sync::Mutex::new(phase.to_string()));
         let phase_text = phase.clone();
-        let handle = std::thread::spawn(move || {
-            const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-            // short sleep slices so stop() joins almost immediately; the
-            // spinner itself only redraws every TICK_MS
-            let t0 = std::time::Instant::now();
-            // the first frame waits a full interval: a wait that ends right
-            // away (the round after a settled answer) must not blink a frame
-            // under text that is already printed
-            let mut last_draw = std::time::Instant::now();
-            let mut frame = 0usize;
-            let p = crate::theme::err();
-            while !f2.load(std::sync::atomic::Ordering::Relaxed) {
-                if last_draw.elapsed() >= TICK_INTERVAL {
-                    let secs = t0.elapsed().as_secs_f32();
-                    let spin = SPINNER[frame % SPINNER.len()];
-                    frame += 1;
-                    let phase = crate::core::sync::lock(&phase_text).clone();
-                    let hint =
-                        w2.load(std::sync::atomic::Ordering::Relaxed) && t0.elapsed() >= HINT_AFTER;
-                    let frame_text = frame_text(spin, secs, &phase, hint);
-                    let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                    let c = crate::theme::cursor();
-                    // a hidden cursor for the whole spin: chrome that
-                    // repaints around the row (lane blocks) must not leave a
-                    // stray cursor parked next to the frame — the spinner owns
-                    // the row, so it owns the cursor state too, and `stop`
-                    // shows it again
-                    eprint!(
-                        "{}{}{}{frame_text}{}",
-                        c.hide(),
-                        c.clear_line,
-                        p.gray,
-                        p.reset
-                    );
-                    let _ = std::io::stderr().flush();
-                    p2.store(true, std::sync::atomic::Ordering::Relaxed);
-                    last_draw = std::time::Instant::now();
+        let handle = if let Some(display) = &input {
+            display.set_task_status(crate::term::lineedit::TaskPhase::Running);
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+                // short sleep slices so stop() joins almost immediately; the
+                // spinner itself only redraws every TICK_MS
+                let t0 = std::time::Instant::now();
+                // the first frame waits a full interval: a wait that ends right
+                // away (the round after a settled answer) must not blink a frame
+                // under text that is already printed
+                let mut last_draw = std::time::Instant::now();
+                let mut frame = 0usize;
+                let p = crate::theme::err();
+                while !f2.load(std::sync::atomic::Ordering::Relaxed) {
+                    if last_draw.elapsed() >= TICK_INTERVAL {
+                        let secs = t0.elapsed().as_secs_f32();
+                        let spin = SPINNER[frame % SPINNER.len()];
+                        frame += 1;
+                        let phase = crate::core::sync::lock(&phase_text).clone();
+                        let hint = w2.load(std::sync::atomic::Ordering::Relaxed)
+                            && t0.elapsed() >= HINT_AFTER;
+                        let frame_text = frame_text(spin, secs, &phase, hint);
+                        let _guard = crate::core::sync::lock(crate::theme::row_lock());
+                        let c = crate::theme::cursor();
+                        // a hidden cursor for the whole spin: chrome that
+                        // repaints around the row (lane blocks) must not leave a
+                        // stray cursor parked next to the frame — the spinner owns
+                        // the row, so it owns the cursor state too, and `stop`
+                        // shows it again
+                        eprint!(
+                            "{}{}{}{frame_text}{}",
+                            c.hide(),
+                            c.clear_line,
+                            p.gray,
+                            p.reset
+                        );
+                        let _ = std::io::stderr().flush();
+                        p2.store(true, std::sync::atomic::Ordering::Relaxed);
+                        last_draw = std::time::Instant::now();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-        });
+            }))
+        };
         Ticker {
             flag: Some(flag),
-            handle: Some(handle),
+            handle,
             phase,
             painted,
             waiting,
+            input,
         }
     }
 
@@ -102,21 +109,43 @@ impl Ticker {
     pub fn set_waiting(&self, waiting: bool) {
         self.waiting
             .store(waiting, std::sync::atomic::Ordering::Relaxed);
+        self.publish_phase();
     }
 
     /// Swap the label without restarting the clock: a relabel must never
     /// read as the wait starting over.
     pub fn set_phase(&self, phase: &str) {
         *crate::core::sync::lock(&self.phase) = phase.to_string();
+        self.publish_phase();
+    }
+
+    fn publish_phase(&self) {
+        use crate::term::lineedit::TaskPhase;
+        if let Some(input) = &self.input {
+            let phase = crate::core::sync::lock(&self.phase);
+            let status = if phase.as_str() == "thinking ..." {
+                TaskPhase::Thinking
+            } else if self.waiting.load(std::sync::atomic::Ordering::Relaxed) {
+                TaskPhase::Waiting
+            } else {
+                TaskPhase::Running
+            };
+            input.set_task_status(status);
+        }
     }
 
     pub fn stop(&mut self) {
+        if let Some(input) = self.input.take() {
+            input.set_task_status(crate::term::lineedit::TaskPhase::Running);
+            return;
+        }
         if let (Some(flag), Some(handle)) = (self.flag.take(), self.handle.take()) {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = handle.join();
             // only retract a row this ticker actually wrote: an erase under a
             // settled answer, or on an empty row, is a redraw of its own
             if self.painted.load(std::sync::atomic::Ordering::Relaxed) {
+                let _guard = crate::core::sync::lock(crate::theme::row_lock());
                 eprint!(
                     "{}{}",
                     crate::theme::cursor().clear_line,

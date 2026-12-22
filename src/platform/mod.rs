@@ -61,6 +61,26 @@ pub use unix::*;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 
+/// Whether the user scrolled the terminal viewport away from the live cursor.
+/// Only the native Windows console exposes this; other terminals implement
+/// scroll lock themselves.
+pub fn viewport_scrolled_away() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::viewport_scrolled_away();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
+/// Keep the rows below the buffer cursor inside the visible window after a
+/// terminal resize. No-op on Unix, whose terminals reflow and keep the cursor
+/// in view themselves.
+pub fn ensure_cursor_footer_visible(rows_below_cursor: usize) {
+    #[cfg(target_os = "windows")]
+    windows::ensure_cursor_footer_visible(rows_below_cursor);
+    #[cfg(not(target_os = "windows"))]
+    let _ = rows_below_cursor;
+}
+
 /// Windows repair for a mandatory integrity label that blocks writing into
 /// yak's own state directories; `false` wherever the concept does not exist.
 /// See the Windows leaf for the exact semantics.

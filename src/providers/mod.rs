@@ -200,8 +200,10 @@ fn resolve_model_tail(
     let qualified = model.qualified_id();
     // defaults: matching catalog data profiles, then provider-level
     // options/headers, then per-model saved options, then caller CLI -o.
-    let mut options: Vec<(String, String)> =
-        catalog::profile_options(&model.kind, &model.base_url, &model.model_id);
+    let mut options = Vec::new();
+    for (key, value) in catalog::profile_options(&model.kind, &model.base_url, &model.model_id) {
+        set_option(&mut options, key, value);
+    }
     for (key, value) in &provider.options {
         set_option(
             &mut options,
@@ -484,6 +486,9 @@ pub(crate) fn tool_result_images(
 /// may reach its body even when the user wrote it into the options table.
 const CLIENT_ONLY_OPTIONS: &[&str] = &[
     "context_window",
+    "thinking_levels",
+    "thinking_style",
+    "thinking_live",
     "replay_reasoning",
     "mid_convo_effort",
     "images",
@@ -924,7 +929,7 @@ pub struct PromptInput<'a> {
     pub attachments: &'a [Attachment],
     /// tools offered to the model (agent mode); empty for plain prompts
     pub tools: &'a [ToolDef],
-    /// reasoning effort level (minimal..xhigh); None sends no parameter
+    /// Model-specific reasoning effort; None sends no parameter
     pub reasoning: Option<&'a str>,
     /// how much of `history` the previous request in this conversation
     /// already carried, as a prefix length (None on the first request).
@@ -947,19 +952,21 @@ pub struct PromptInput<'a> {
 }
 
 /// The reasoning-effort levels accepted by --thinking / /thinking.
-pub const REASONING_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
+pub const REASONING_LEVELS: &[&str] = &[
+    "none", "enabled", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
 /// One --thinking value: "off" (like absence) maps to None, a valid level
 /// to itself, anything else to the shared error.
 pub fn parse_thinking_level(raw: &str) -> Result<Option<String>, String> {
-    if raw == "off" {
+    if matches!(raw, "off" | "default") {
         return Ok(None);
     }
     if is_valid_reasoning_level(raw) {
         Ok(Some(raw.to_string()))
     } else {
         Err(format!(
-            "invalid --thinking '{raw}' (off, minimal, low, medium, high, xhigh)"
+            "invalid --thinking '{raw}' (off, none, enabled, minimal, low, medium, high, xhigh, max)"
         ))
     }
 }
@@ -983,6 +990,70 @@ pub fn thinking_budget(level: &str) -> Option<u64> {
 }
 
 impl ResolvedModel {
+    /// Model-specific capabilities from the provider catalog or user options.
+    pub fn has_thinking_profile(&self) -> bool {
+        behavior_option(self, "thinking_levels").is_some()
+    }
+
+    pub fn thinking_levels(&self) -> Vec<String> {
+        behavior_option(self, "thinking_levels")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Where the official catalog publishes effort metadata, prefer it over presets.
+    pub fn refresh_thinking_levels(&mut self) {
+        let Some(source) = behavior_option(self, "thinking_live") else {
+            return;
+        };
+        if source == "false" {
+            return;
+        }
+        let (url, mut headers) = catalog::fetch_models_url(
+            &self.kind,
+            &self.base_url,
+            self.api_key.as_deref().unwrap_or_default(),
+        );
+        headers.extend(provider_headers(self));
+        match catalog::fetch_model_page(&url, &headers) {
+            Ok(page) => {
+                if let Some(levels) = catalog::model_thinking_levels(&page, &self.model_id, &source)
+                {
+                    set_option(
+                        &mut self.options,
+                        "thinking_levels".into(),
+                        serde_json::to_string(&levels).expect("serializable levels"),
+                    );
+                    // Reuse capabilities for subsequent quick switches in this session.
+                    set_option(&mut self.options, "thinking_live".into(), "false".into());
+                }
+            }
+            Err(error) => eprintln!(
+                "Warning: could not refresh thinking levels; using documented preset: {error}"
+            ),
+        }
+    }
+
+    pub fn parse_thinking(&self, raw: &str) -> Result<Option<String>, String> {
+        if matches!(raw, "off" | "default") {
+            return Ok(None);
+        }
+        let levels = self.thinking_levels();
+        if levels.iter().any(|level| level == raw) {
+            Ok(Some(raw.to_string()))
+        } else {
+            Err(format!(
+                "{} supports: default{}",
+                self.qualified_id(),
+                if levels.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", levels.join(", "))
+                }
+            ))
+        }
+    }
+
     pub fn from_config(
         provider_name: &str,
         p: &Provider,

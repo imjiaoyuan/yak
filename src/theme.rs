@@ -204,6 +204,15 @@ impl Cursor {
         format!("\x1b[{n}A")
     }
 
+    /// Move down `n` rows (`ESC [ n B`) without scrolling; stops at the
+    /// bottom of the visible screen.
+    pub fn down(&self, n: usize) -> String {
+        if !self.rows_live || n == 0 {
+            return String::new();
+        }
+        format!("\x1b[{n}B")
+    }
+
     /// Erase from the cursor to the end of the screen (`ESC [ J`): the
     /// tail of a partially rewritten row block.
     pub fn clear_below(&self) -> &'static str {
@@ -352,6 +361,24 @@ pub fn err() -> &'static Palette {
     *ERR
 }
 
+/// The footer uses explicit semantic colors, with an ANSI-256 fallback for
+/// terminals that do not advertise truecolor. Windows VT supports RGB.
+pub(crate) fn status_color(rgb: (u8, u8, u8), ansi: u8) -> String {
+    if err().reset.is_empty() {
+        return String::new();
+    }
+    status_sgr(rgb, ansi, cfg!(windows) || truecolor_terminal())
+}
+
+fn status_sgr(rgb: (u8, u8, u8), ansi: u8, truecolor: bool) -> String {
+    if truecolor {
+        let (r, g, b) = rgb;
+        format!("\x1b[38;2;{r};{g};{b}m")
+    } else {
+        format!("\x1b[38;5;{ansi}m")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +419,11 @@ mod tests {
         assert!(p.heading.is_empty());
         assert!(p.bold.is_empty());
         assert!(p.reset.is_empty());
+    }
+
+    #[test]
+    fn status_colors_use_foreground_rgb_with_an_ansi_256_fallback() {
+        assert_eq!(status_sgr((34, 197, 94), 41, true), "\x1b[38;2;34;197;94m");
+        assert_eq!(status_sgr((34, 197, 94), 41, false), "\x1b[38;5;41m");
     }
 }

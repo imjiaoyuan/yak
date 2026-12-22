@@ -35,6 +35,9 @@ TRUNCATED_STREAM = (
 
 CLIENT_ONLY_OPTIONS = {
     "context_window",
+    "thinking_levels",
+    "thinking_style",
+    "thinking_live",
     "replay_reasoning",
     "mid_convo_effort",
     "images",
@@ -438,7 +441,9 @@ def build_gemini_body(model, request):
     if reasoning:
         model_id = model.get("model_id", "").removeprefix("models/")
         if model_id.startswith("gemini-2.5"):
-            budget = THINKING_BUDGET.get(reasoning)
+            budget = 0 if reasoning == "none" else THINKING_BUDGET.get(reasoning)
+            if budget is not None:
+                budget = min(budget, 32768 if model_id.startswith("gemini-2.5-pro") else 24576)
             if budget is None:
                 raise ProviderError(f"unsupported Gemini thinking level '{reasoning}'")
             generation["thinkingConfig"] = {

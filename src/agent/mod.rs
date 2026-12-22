@@ -11,6 +11,7 @@ pub mod repl;
 pub mod session;
 pub mod settings;
 pub mod system_prompt;
+pub mod thread_prefs;
 pub mod tools;
 
 use crate::agent::ext::Extensions;
@@ -202,6 +203,71 @@ pub struct RunRequest<'a> {
     pub opts: &'a AgentOptions<'a>,
 }
 
+/// Steering is inspected without consuming it before starting a tool,
+/// drained before a request, and atomically closed at an answer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerPoint {
+    Probe,
+    Drain,
+    Finish,
+}
+
+pub type SteeringMessage = (String, Vec<crate::providers::Attachment>);
+
+pub enum SteerResult {
+    Empty,
+    Pending,
+    Messages(Vec<SteeringMessage>),
+}
+
+impl SteerResult {
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+            || matches!(self, Self::Messages(messages) if !messages.is_empty())
+    }
+}
+
+/// Keep every received instruction and attachment in submission order in the
+/// next user prompt. Any earlier pending input is retained ahead of updates.
+fn append_steering(pending: &mut Option<Msg>, result: SteerResult) -> bool {
+    let SteerResult::Messages(messages) = result else {
+        return false;
+    };
+    if messages.is_empty() {
+        return false;
+    }
+    for (text, attachments) in messages {
+        match pending.as_mut() {
+            Some(Msg::User {
+                text: previous,
+                attachments: existing,
+            }) => {
+                if !previous.is_empty() {
+                    previous.push_str("\n\n");
+                }
+                previous.push_str(&text);
+                existing.extend(attachments);
+            }
+            _ => *pending = Some(Msg::user_with(text, attachments)),
+        }
+    }
+    true
+}
+
+fn notify_input(opts: &AgentOptions<'_>, text: &str, attachments: &[crate::providers::Attachment]) {
+    let mut input_payload = json!({
+        "text": text,
+        "attachments": attachments.iter().map(|a| json!({
+            "path": a.path, "url": a.url, "mime_type": a.mime_type,
+        })).collect::<Vec<_>>(),
+        "cwd": opts.cwd.display().to_string(),
+    });
+    if crate::term::focus_known() {
+        input_payload["focused"] = json!(crate::term::focused());
+    }
+    opts.hooks.fire("input", &input_payload);
+}
+
 /// The two callbacks the loop reports through: chrome updates and approval
 /// questions.
 pub struct RunCallbacks<'a> {
@@ -220,11 +286,12 @@ pub struct RunCallbacks<'a> {
     /// not emit it.
     pub on_round_end: &'a mut dyn FnMut(&[Msg], Option<Usage>),
     pub on_approval: &'a mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-    /// a message that arrives while the run is between rounds: polled after
-    /// each assistant turn's tool calls and before the next model request,
-    /// where it becomes the next `pending` prompt (steering). The one-shot
-    /// surfaces pass a closure that always answers None.
-    pub steer: &'a mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
+    /// Read all steering submitted by the user at a safe boundary. `Finish`
+    /// closes acceptance only when no messages are available. `Probe` never
+    /// consumes a message and lets the loop avoid stale unstarted calls.
+    pub steer: &'a mut dyn FnMut(SteerPoint) -> SteerResult,
+    /// Optional local control, sampled immediately before a model request.
+    pub take_effort: Option<&'a mut dyn FnMut() -> Option<Option<String>>>,
 }
 
 /// The cache anchor a run starts its first round from: the caller's, when it
@@ -256,7 +323,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         on_round_end,
         on_approval,
         steer,
+        mut take_effort,
     } = cb;
+    let mut reasoning = opts.reasoning.clone();
     let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(tools.len());
     tool_defs.extend(
         tools
@@ -296,6 +365,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // set when a replacement compaction (an extension's `compact` reply) ends
     // the task: the loop reports the final round and breaks without a round
     let mut skip_round = false;
+    let mut pending_steering = false;
     // a caller continuing a conversation (a resumed thread, the next task of a
     // REPL session) names the seed here, so the first request of the task
     // carries a second breakpoint on a prefix the provider still holds;
@@ -375,6 +445,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     let on_update: &mut dyn FnMut(AgentUpdate) = &mut emit;
     loop {
         turn += 1;
+        if pending.is_none() {
+            pending_steering = false;
+        }
         current_turn.set(turn);
         drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
         if turn > max_rounds {
@@ -382,6 +455,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             // the empty slice from here persists nothing on top
             drain_background_usage(&mut background_summary, on_update);
             let round_start = history.len();
+            if pending_steering && let Some(input) = pending.take() {
+                history.push(input);
+            }
             return Err(AgentFailure {
                 message: format!(
                     "run stopped at the {max_rounds}-round limit without finishing; the model \
@@ -400,6 +476,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         {
             drain_background_usage(&mut background_summary, on_update);
             let round_start = history.len();
+            if pending_steering && let Some(input) = pending.take() {
+                history.push(input);
+            }
             return Err(AgentFailure {
                 message: format!(
                     "run stopped at the {limit}-token budget (agent.max_tokens) after \
@@ -412,22 +491,17 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 usage: None,
             });
         }
+        // Catch messages that arrived after the preceding tool/answer
+        // boundary, including those submitted during initial setup.
+        if !crate::core::http::interrupted() {
+            pending_steering |= append_steering(&mut pending, steer(SteerPoint::Drain));
+        }
         // one persisted turn per loop iteration: allocate its id before any
         // round event can stream, so live and stored identities agree
         on_round_start();
         opts.hooks.fire("turn_start", &json!({"turn": turn}));
         if let Some(Msg::User { text, attachments }) = pending.as_ref() {
-            let mut input_payload = json!({
-                "text": text,
-                "attachments": attachments.iter().map(|a| json!({
-                    "path": a.path, "url": a.url, "mime_type": a.mime_type,
-                })).collect::<Vec<_>>(),
-                "cwd": opts.cwd.display().to_string(),
-            });
-            if crate::term::focus_known() {
-                input_payload["focused"] = json!(crate::term::focused());
-            }
-            opts.hooks.fire("input", &input_payload);
+            notify_input(opts, text, attachments);
         }
 
         // An overflow retry keeps the pending input, including its collected
@@ -473,12 +547,6 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         }
 
         drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
-        let (pending_prompt, pending_attachments): (&str, &[crate::providers::Attachment]) =
-            match pending.as_ref() {
-                Some(Msg::User { text, attachments }) => (text.as_str(), attachments.as_slice()),
-                _ => ("", &[]),
-            };
-        let has_pending = pending.is_some();
         // Under real pressure rewrite the stale prefix before the compaction
         // check (see `price_and_rewrite`).
         // Every image in the request is billed every round, so only the newest
@@ -543,6 +611,14 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 final_text = text.clone();
             }
             on_round_end(&history, None);
+            if !crate::core::http::interrupted()
+                && turn < max_rounds
+                && (pending_steering || append_steering(&mut pending, steer(SteerPoint::Finish)))
+            {
+                skip_round = false;
+                pending_steering = true;
+                continue;
+            }
             break;
         }
         // the round boundary: a compaction above may have rebuilt the
@@ -552,6 +628,25 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         // of the request, and providers cache by input prefix (DeepSeek
         // context caching, Anthropic prompt caching), so any per-turn suffix
         // here re-bills the whole history at cache-miss price
+        if !crate::core::http::interrupted() {
+            let incoming = steer(SteerPoint::Drain);
+            if let SteerResult::Messages(messages) = &incoming {
+                for (text, attachments) in messages {
+                    notify_input(opts, text, attachments);
+                }
+            }
+            pending_steering |= append_steering(&mut pending, incoming);
+        }
+        let (pending_prompt, pending_attachments): (&str, &[crate::providers::Attachment]) =
+            match pending.as_ref() {
+                Some(Msg::User { text, attachments }) => (text.as_str(), attachments.as_slice()),
+                _ => ("", &[]),
+            };
+        let has_pending = pending.is_some();
+        if let Some(level) = take_effort.as_mut().and_then(|take| take()) {
+            reasoning = level;
+            opts.hooks.set_context_thinking(reasoning.as_deref());
+        }
         let input = PromptInput {
             max_request_bytes: opts.max_request_bytes,
             system: opts.system,
@@ -559,7 +654,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             prompt: pending_prompt,
             attachments: pending_attachments,
             tools: &tool_defs,
-            reasoning: opts.reasoning.as_deref(),
+            reasoning: reasoning.as_deref(),
             cache_anchor: cache_stable,
             cache_key: opts.cache_key,
             cache_ttl: opts.cache_ttl,
@@ -587,7 +682,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 }
                 if round.has_output() {
                     final_text = format!("{continued_prefix}{}", round.text);
-                    round.keep_partial(&mut history, opts.reasoning.clone());
+                    round.keep_partial(&mut history, reasoning.clone());
                 }
                 on_round_end(&history[round_start..], round.usage);
                 break;
@@ -658,7 +753,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 let kept = round.has_output();
                 if kept {
                     final_text = format!("{continued_prefix}{}", round.text);
-                    round.keep_partial(&mut history, opts.reasoning.clone());
+                    round.keep_partial(&mut history, reasoning.clone());
                 }
                 let message = if kept && recoverable_stream {
                     format!("{e} — partial output kept; send `continue` to resume")
@@ -689,7 +784,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     tool_calls: Vec::new(),
                     reasoning: round.reasoning.clone(),
                     reasoning_meta: round.reasoning_meta.clone(),
-                    effort: opts.reasoning.clone(),
+                    effort: reasoning.clone(),
                 });
                 // a usage report on the cut stream covered the request's
                 // prompt; the kept partial is the tail the next estimate
@@ -742,7 +837,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             tool_calls: tool_calls.clone(),
             reasoning: round.reasoning,
             reasoning_meta: round.reasoning_meta,
-            effort: opts.reasoning.clone(),
+            effort: reasoning.clone(),
         });
         final_text = format!("{continued_prefix}{text}");
         last_usage.set(usage);
@@ -853,6 +948,18 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         }
         if stop != StopReason::ToolUse || tool_calls.is_empty() {
             on_round_end(&history[round_start..], usage);
+            // A supplement received during the answer belongs to this same
+            // running task. Continue at the completed response boundary.
+            if !crate::core::http::interrupted()
+                && turn < max_rounds
+                && opts
+                    .max_tokens
+                    .is_none_or(|limit| run_tokens + compaction_tokens.get() < limit)
+                && append_steering(&mut pending, steer(SteerPoint::Finish))
+            {
+                pending_steering = true;
+                continue;
+            }
             break;
         }
         // Read-only calls from one assistant message have no ordering
@@ -865,6 +972,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             CallSinks {
                 on_approval: &mut *on_approval,
                 on_update: &mut *on_update,
+                should_replan: &mut || steer(SteerPoint::Probe).is_pending(),
             },
             &mut history,
         );
@@ -876,8 +984,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         // the next round's prompt, delivered after this turn's tool calls
         // and before the next model request — the one injection point where
         // the conversation is at a coherent boundary
-        if let Some((text, attachments)) = steer() {
-            pending = Some(Msg::user_with(text, attachments));
+        if !crate::core::http::interrupted()
+            && turn < max_rounds
+            && opts
+                .max_tokens
+                .is_none_or(|limit| run_tokens + compaction_tokens.get() < limit)
+        {
+            pending_steering = append_steering(&mut pending, steer(SteerPoint::Drain));
         }
     }
 
@@ -1672,6 +1785,17 @@ fn force_compact(
 struct CallSinks<'a> {
     on_approval: &'a mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     on_update: &'a mut dyn FnMut(AgentUpdate),
+    should_replan: &'a mut dyn FnMut() -> bool,
+}
+
+/// Record a planned but unstarted call so all provider call/result pairs
+/// stay complete even when the user has changed the task direction.
+fn defer_planned_call(call: &ToolCall, history: &mut Vec<Msg>) {
+    history.push(Msg::ToolResult {
+        call_id: call.id.clone(), name: call.name.clone(),
+        content: "Tool call skipped before execution because new user instructions arrived. Re-evaluate the current plan using the latest instructions before issuing another tool call.".into(),
+        error: Some(crate::providers::ToolError::Denied), attachments: Vec::new(),
+    });
 }
 
 /// Execute one assistant message's tool calls: gate them first (extension
@@ -1691,6 +1815,7 @@ fn run_tool_calls(
     let CallSinks {
         on_approval,
         on_update,
+        should_replan,
     } = sinks;
     let mut interrupted = false;
     // a batch of read-only calls runs together; anything that
@@ -1703,7 +1828,14 @@ fn run_tool_calls(
                 .find(|t| t.name() == c.name)
                 .is_some_and(|t| t.tier() == approval::Tier::Read)
         });
-    if readonly_batch {
+    let replan = should_replan();
+    if replan && !crate::core::http::interrupted() {
+        for call in &tool_calls {
+            defer_planned_call(call, history);
+        }
+        return false;
+    }
+    if readonly_batch && !crate::core::http::interrupted() {
         let mut prepared: Vec<(ToolCall, Result<ClearedCall, CallRefusal>)> = Vec::new();
         for mut call in tool_calls {
             let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
@@ -1759,6 +1891,7 @@ fn run_tool_calls(
         }
     } else {
         for mut call in tool_calls {
+            let replan = should_replan();
             if crate::core::http::interrupted() {
                 interrupted = true;
                 history.push(Msg::ToolResult {
@@ -1768,6 +1901,10 @@ fn run_tool_calls(
                     error: Some(crate::providers::ToolError::Interrupted),
                     attachments: Vec::new(),
                 });
+                continue;
+            }
+            if replan {
+                defer_planned_call(&call, history);
                 continue;
             }
             // the measured span of this call's execution; a denial measures

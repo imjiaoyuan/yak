@@ -2013,6 +2013,14 @@ impl Extensions {
         std::mem::take(&mut state.usage)
     }
 
+    /// Publish the effort used for the next main model request.
+    pub(crate) fn set_context_thinking(&self, thinking: Option<&str>) {
+        let mut context = crate::core::sync::lock(&self.context);
+        if let Some(obj) = context.as_object_mut() {
+            obj.insert("thinking".into(), json!(thinking));
+        }
+    }
+
     /// Publish the thread id the moment a round persists it. The context a
     /// task starts with cannot carry a first task's thread (`null` until the
     /// thread file exists), and `agent_end` fires inside the run, before the

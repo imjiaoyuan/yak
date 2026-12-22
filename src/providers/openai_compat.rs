@@ -218,7 +218,22 @@ pub fn build_body(
     // reasoning effort: set before the -o loop so an explicit
     // -o reasoning_effort=... still overrides it
     if let Some(effort) = input.reasoning {
-        body["reasoning_effort"] = json!(effort);
+        match super::behavior_option(m, "thinking_style").as_deref() {
+            Some("deepseek" | "toggle") => {
+                body["thinking"] =
+                    json!({"type": if effort == "none" { "disabled" } else { "enabled" }});
+                if effort != "none" && effort != "enabled" {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
+            Some("adaptive_toggle") => {
+                body["thinking"] =
+                    json!({"type": if effort == "none" { "disabled" } else { "adaptive" }});
+            }
+            Some("enable_thinking") => body["enable_thinking"] = json!(effort != "none"),
+            Some("openrouter") => body["reasoning"] = json!({"effort": effort}),
+            _ => body["reasoning_effort"] = json!(effort),
+        }
     }
     // Cache routing is a vendor capability, not part of Chat Completions.
     if let Some(key) = input
@@ -885,6 +900,34 @@ mod tests {
         assert_eq!(msgs[2]["content"], "a\nb");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "read");
+    }
+
+    #[test]
+    fn deepseek_and_openai_expose_different_effort_levels_and_fields() {
+        let mut m = model("openai-compat");
+        m.base_url = "https://api.deepseek.com".into();
+        m.model_id = "deepseek-flash".into();
+        assert_eq!(m.thinking_levels(), ["none", "low", "high", "max"]);
+        assert!(m.parse_thinking("medium").is_err());
+        let mut i = input(&[], &[]);
+        i.reasoning = Some("max");
+        let body = build_body(&m, &i, true).unwrap();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["reasoning_effort"], "max");
+        i.reasoning = Some("none");
+        let body = build_body(&m, &i, true).unwrap();
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("reasoning_effort").is_none());
+        m.base_url = "https://api.openai.com/v1".into();
+        m.model_id = "gpt-5.5".into();
+        assert_eq!(
+            m.thinking_levels(),
+            ["none", "low", "medium", "high", "xhigh"]
+        );
+        i.reasoning = Some("xhigh");
+        let body = build_body(&m, &i, true).unwrap();
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert!(body.get("thinking").is_none());
     }
 
     #[test]

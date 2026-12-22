@@ -70,7 +70,7 @@ const SPECS: &[OptSpec] = &[
     value_spec!(
         "thinking",
         None,
-        "Reasoning effort: off, minimal, low, medium, high or xhigh",
+        "Reasoning effort (model-specific): off, none, enabled, minimal, low, medium, high, xhigh, max",
         "LEVEL"
     ),
     value_spec!(
@@ -220,7 +220,7 @@ struct Rpc {
     events: std::rc::Rc<std::cell::RefCell<RpcEvents>>,
     /// accepted prompt/steer/follow_up message ids for retry idempotency,
     /// shared with the mid-run command drain
-    seen_messages: std::rc::Rc<std::cell::RefCell<SeenMap>>,
+    seen_messages: std::sync::Arc<std::sync::Mutex<SeenMap>>,
 }
 
 /// The RPC process's event stamper and per-thread journal. Events seen before
@@ -391,6 +391,7 @@ enum Command {
         attachments: Vec<Attachment>,
     },
     Steer {
+        task_id: Option<String>,
         id: Option<String>,
         message_id: Option<String>,
         text: String,
@@ -581,6 +582,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
             attachments: attachments_of(&v)?,
         }),
         "steer" => Ok(Command::Steer {
+            task_id: optional_string(&v, "task_id")?,
             id,
             message_id: optional_string(&v, "message_id")?,
             text: text_of(&v),
@@ -727,6 +729,8 @@ const RPC_FEATURES: &[&str] = &[
     "event-call-ids",
     "unique-approval-ids",
     "idempotent-messages",
+    "mid-task-steering",
+    "event-task-ids",
     "thread-writer-lock",
     "session-queries",
     "message-history",
@@ -780,6 +784,7 @@ const RPC_EVENTS: &[&str] = &[
     "stream_continued",
     "tool_results_pruned",
     "approval_request",
+    "steer_unprocessed",
     "result",
     "error",
 ];
@@ -851,7 +856,10 @@ fn accept_message(
     Ok((data, true))
 }
 
-fn spawn_stdin_reader() -> CmdRx {
+type ActiveRun =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<LiveRun>>>>>;
+
+fn spawn_stdin_reader(active: ActiveRun) -> CmdRx {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -877,7 +885,12 @@ fn spawn_stdin_reader() -> CmdRx {
                             Err((id, msg))
                         }
                     };
-                    if tx.send(item).is_err() {
+                    let active = crate::core::sync::lock(&active);
+                    if let Some(live) = active.as_ref() {
+                        // Accept and acknowledge steering even while the main
+                        // thread is blocked on an HTTP response or tool.
+                        handle_run_item(&mut crate::core::sync::lock(live), item);
+                    } else if tx.send(item).is_err() {
                         break;
                     }
                 }
@@ -920,9 +933,10 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
         queue: Vec::new(),
         deferred: Vec::new(),
         events: std::rc::Rc::new(std::cell::RefCell::new(RpcEvents::new(buffer_events))),
-        seen_messages: std::rc::Rc::new(std::cell::RefCell::new(SeenMap::new())),
+        seen_messages: std::sync::Arc::new(std::sync::Mutex::new(SeenMap::new())),
     };
-    let rx = spawn_stdin_reader();
+    let active: ActiveRun = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let rx = spawn_stdin_reader(active.clone());
     // the session event up front: the thread a client may address, and the
     // protocol stamp it pins its parser to (bumped when a record changes)
     emit_event(
@@ -951,7 +965,7 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
             }
         } else {
             let next = rpc.queue.remove(0);
-            run_one_task(&mut rpc, &rx, next);
+            run_one_task(&mut rpc, &rx, &active, next);
             // commands that parked while the run was live now get answers
             let deferred = std::mem::take(&mut rpc.deferred);
             for item in deferred {
@@ -1001,7 +1015,7 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             };
             let data = serde_json::json!({ "disposition": disposition });
             match accept_message(
-                &mut rpc.seen_messages.borrow_mut(),
+                &mut crate::core::sync::lock(&rpc.seen_messages),
                 "prompt",
                 message_id.as_deref(),
                 &text,
@@ -1019,32 +1033,48 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             true
         }
         Command::Steer {
+            task_id,
             id,
             message_id,
             text,
             attachments,
         } => {
-            // nothing is running: a steer is just the next prompt
-            if text.trim().is_empty() {
-                respond_err(id.as_deref(), "steer", "the message is empty");
-                return true;
-            }
-            let data = serde_json::json!({"disposition": "queued"});
-            match accept_message(
-                &mut rpc.seen_messages.borrow_mut(),
-                "steer",
-                message_id.as_deref(),
-                &text,
-                &attachments,
-                data,
-            ) {
-                Ok((data, fresh)) => {
-                    respond(id.as_deref(), "steer", data);
-                    if fresh {
-                        rpc.queue.push(QueuedMessage { text, attachments });
+            // An idempotent retry of an accepted message still returns its
+            // original acknowledgement after completion. A fresh steer
+            // needs an active task and must not silently start another one.
+            let mut seen = crate::core::sync::lock(&rpc.seen_messages);
+            if message_id
+                .as_ref()
+                .is_some_and(|mid| seen.contains_key(mid))
+            {
+                match accept_message(
+                    &mut seen,
+                    "steer",
+                    message_id.as_deref(),
+                    &text,
+                    &attachments,
+                    serde_json::Value::Null,
+                ) {
+                    Ok((data, _))
+                        if task_id
+                            .as_deref()
+                            .is_none_or(|task| data["task_id"].as_str() == Some(task)) =>
+                    {
+                        respond(id.as_deref(), "steer", data)
                     }
+                    Ok(_) => respond_err(
+                        id.as_deref(),
+                        "steer",
+                        "task_id does not match the acknowledged message",
+                    ),
+                    Err(e) => respond_err(id.as_deref(), "steer", &e),
                 }
-                Err(e) => respond_err(id.as_deref(), "steer", &e),
+            } else {
+                respond_err(
+                    id.as_deref(),
+                    "steer",
+                    "no active task; use prompt to start a new task",
+                );
             }
             true
         }
@@ -1060,7 +1090,7 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             }
             let data = serde_json::json!({"disposition": "queued"});
             match accept_message(
-                &mut rpc.seen_messages.borrow_mut(),
+                &mut crate::core::sync::lock(&rpc.seen_messages),
                 "follow_up",
                 message_id.as_deref(),
                 &text,
@@ -1913,35 +1943,76 @@ fn tree_json(cid: &str) -> Result<serde_json::Value, String> {
 /// Run one queued message as a task, handling the commands that matter
 /// mid-run (steer, interrupt, approval answers) from the wire as they
 /// arrive. Everything else waits for the idle loop (`rpc.deferred`).
-fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
+fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessage) {
     // the ask state both closures share, pre-split from `rpc` so the two
     // closures borrow disjoint fields: the ask itself, its id sequence, and
     // the deferred/requeue sides land in a small struct the closures own
     // through the cell
-    let live = std::cell::RefCell::new(LiveRun {
+    let task_id = crate::core::db::ulid();
+    let live = std::sync::Arc::new(std::sync::Mutex::new(LiveRun {
+        task_id: task_id.clone(),
         steer_queue: Vec::new(),
+        accepting: true,
         pending_approval: None,
         deferred: Vec::new(),
         prompts: Vec::new(),
         seen_messages: rpc.seen_messages.clone(),
-    });
+    }));
+    {
+        // The reader publishes either to the idle channel or to this run
+        // while holding the same lock. Drain the earlier channel messages
+        // first, so their ordering relative to later live arrivals is exact.
+        let mut active = crate::core::sync::lock(active);
+        *active = Some(live.clone());
+        let mut l = crate::core::sync::lock(&live);
+        while let Ok(item) = rx.try_recv() {
+            handle_run_item(&mut l, item);
+        }
+    }
     let events = rpc.events.clone();
     // the wire callback: the same event shapes as --json (RoundEnd never
     // reaches it — persistence, not stream), stamped with this process's
     // monotonic event seq/timestamp and journaled by thread
     let wire_events = events.clone();
-    let mut wire = move |event: &serde_json::Value| emit_event(&wire_events, event);
-
-    // the steer callback the loop polls between rounds: drain what arrived
-    // since the last poll, hand over the oldest steer if one is queued
-    let mut on_steer = || -> Option<(String, Vec<Attachment>)> {
-        drain_run_commands_shared(rx, &live);
-        let mut l = live.borrow_mut();
-        if l.steer_queue.is_empty() {
-            None
+    let mut terminal_event = None;
+    let mut wire = |event: &serde_json::Value| {
+        if matches!(event["type"].as_str(), Some("result" | "error")) {
+            terminal_event = Some(event.clone());
         } else {
-            let q = l.steer_queue.remove(0);
-            Some((q.text, q.attachments))
+            emit_event(&wire_events, event);
+        }
+    };
+
+    // Drain all arrivals at each safe point. Probe merely checks whether
+    // planned calls need re-evaluation. The final empty drain closes the
+    // active task under the same gate used by the stdin reader.
+    let mut on_steer = |point| -> crate::agent::SteerResult {
+        use crate::agent::{SteerPoint, SteerResult};
+        let mut l = crate::core::sync::lock(&live);
+        if point == SteerPoint::Probe {
+            return if l.steer_queue.is_empty() {
+                SteerResult::Empty
+            } else {
+                SteerResult::Pending
+            };
+        }
+        if point == SteerPoint::Finish && l.steer_queue.is_empty() && l.accepting {
+            drop(l);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            l = crate::core::sync::lock(&live);
+            if l.steer_queue.is_empty() {
+                l.accepting = false;
+            }
+        }
+        if l.steer_queue.is_empty() {
+            SteerResult::Empty
+        } else {
+            SteerResult::Messages(
+                std::mem::take(&mut l.steer_queue)
+                    .into_iter()
+                    .map(|q| (q.text, q.attachments))
+                    .collect(),
+            )
         }
     };
 
@@ -1949,9 +2020,11 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     let ask_events = events.clone();
     let mut on_approval = |req: crate::agent::ApprovalRequest| -> crate::agent::ApprovalResponse {
         let (wire_id, answer_rx) = {
-            let mut l = live.borrow_mut();
+            let mut l = crate::core::sync::lock(&live);
             let wire_id = format!("ap{}", crate::core::db::ulid());
-            emit_event(&ask_events, &approval_json(&wire_id, &req));
+            let mut event = approval_json(&wire_id, &req);
+            event["task_id"] = serde_json::json!(l.task_id);
+            emit_event(&ask_events, &event);
             let (tx, answer_rx) = std::sync::mpsc::channel();
             l.pending_approval = Some(PendingApproval {
                 wire_id: wire_id.clone(),
@@ -1961,12 +2034,13 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
         };
         let _ = &wire_id;
         // --approval allow answers unattended without asking the wire
-        if unattended_allow && let Some(p) = live.borrow_mut().pending_approval.take() {
+        if unattended_allow && let Some(p) = crate::core::sync::lock(&live).pending_approval.take()
+        {
             let _ = p.reply.send(crate::agent::ApprovalResponse::Allow);
         }
         loop {
-            // drain while waiting: interrupts and stray steers keep flowing
-            drain_run_commands_shared(rx, &live);
+            // The stdin reader delivers approval answers and steering
+            // directly to the shared run while this thread waits.
             match answer_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                 Ok(verdict) => return verdict,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1987,33 +2061,46 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
     };
 
     let QueuedMessage { text, attachments } = next;
-    let result = rpc.session.run_task_streamed_pub(
+    let _ = rpc.session.run_task_streamed_pub(
         &text,
+        &task_id,
         attachments,
         &mut wire,
         &mut on_approval,
         &mut on_steer,
     );
-    if let Err(e) = result {
+    // Normal completion already closed an empty steer queue. An error,
+    // cancellation or resource cap can leave accepted messages unprocessed;
+    // expose them explicitly, never execute them as an independent task.
+    let (unprocessed, prompts, deferred) = {
+        let mut active = crate::core::sync::lock(active);
+        let mut l = crate::core::sync::lock(&live);
+        l.accepting = false;
+        *active = None;
+        (
+            std::mem::take(&mut l.steer_queue),
+            std::mem::take(&mut l.prompts),
+            std::mem::take(&mut l.deferred),
+        )
+    };
+    for q in unprocessed {
         emit_event(
             &events,
             &serde_json::json!({
-                "type": "error",
-                "thread": rpc.session.conversation_id,
-                "message": e,
+                "type": "steer_unprocessed", "thread": rpc.session.conversation_id, "task_id": task_id,
+                "message": q.text, "attachments": q.attachments.iter().map(|a| serde_json::json!({"path": a.path, "url": a.url, "mime_type": a.mime_type})).collect::<Vec<_>>()
             }),
         );
     }
-    // anything that arrived while the run was live waits for the idle loop
-    drain_run_commands_shared(rx, &live);
-    let l = live.into_inner();
-    for q in l.steer_queue {
+    for q in prompts {
         rpc.queue.push(q);
     }
-    for q in l.prompts {
-        rpc.queue.push(q);
+    rpc.deferred.extend(deferred);
+    // Only publish completion after retiring the active run. A prompt sent
+    // in response to result can now be accepted as a new idle task.
+    if let Some(event) = terminal_event {
+        emit_event(&events, &event);
     }
-    rpc.deferred.extend(l.deferred);
     // an unresolved ask never made it back: drop the waiter
     crate::core::http::clear_interrupt();
     // the task settled: a client that asked for the thread id gets it
@@ -2033,123 +2120,164 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, next: QueuedMessage) {
 /// The state a running task and the wire share, disjoint from the session
 /// borrow the task itself holds.
 struct LiveRun {
+    task_id: String,
     steer_queue: Vec<QueuedMessage>,
+    accepting: bool,
     pending_approval: Option<PendingApproval>,
     deferred: Vec<Command>,
     prompts: Vec<QueuedMessage>,
-    seen_messages: std::rc::Rc<std::cell::RefCell<SeenMap>>,
+    seen_messages: std::sync::Arc<std::sync::Mutex<SeenMap>>,
 }
 
-/// The shared drain: steer and interrupt act at once, approval answers
-/// resolve their waiter, the rest parks for the idle loop (prompts join
-/// the queue). Called from the steer poll and the approval wait alike.
-fn drain_run_commands_shared(rx: &CmdRx, live: &std::cell::RefCell<LiveRun>) {
-    while let Ok(item) = rx.try_recv() {
-        let mut l = live.borrow_mut();
-        match item {
-            Ok(Command::Steer {
-                id,
-                message_id,
-                text,
-                attachments,
-            }) => {
-                // the ack is immediate even mid-run: the message is queued
-                // for the next round boundary, and the client need not wait
-                // for the run to settle to know it landed
-                if text.trim().is_empty() {
-                    respond_err(id.as_deref(), "steer", "the message is empty");
-                } else {
-                    let data = serde_json::json!({"disposition": "queued"});
-                    let accepted = accept_message(
-                        &mut l.seen_messages.borrow_mut(),
-                        "steer",
-                        message_id.as_deref(),
-                        &text,
-                        &attachments,
-                        data,
-                    );
-                    match accepted {
-                        Ok((data, fresh)) => {
-                            respond(id.as_deref(), "steer", data);
-                            if fresh {
-                                l.steer_queue.push(QueuedMessage { text, attachments });
-                            }
+/// Handle an incoming command for the active task. The same mutex covers
+/// submission, message-id deduplication, and the final empty steering drain.
+fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
+    match item {
+        Ok(Command::Steer {
+            task_id,
+            id,
+            message_id,
+            text,
+            attachments,
+        }) => {
+            // the ack is immediate even mid-run: the message is queued
+            // for the next round boundary, and the client need not wait
+            // for the run to settle to know it landed
+            if text.trim().is_empty() {
+                respond_err(id.as_deref(), "steer", "the message is empty");
+            } else if task_id.as_ref().is_some_and(|task| {
+                let seen = crate::core::sync::lock(&l.seen_messages);
+                let prior = message_id.as_ref().and_then(|mid| seen.get(mid));
+                prior.map_or(task != &l.task_id, |prior| {
+                    prior.data["task_id"].as_str() != Some(task)
+                })
+            }) {
+                respond_err(
+                    id.as_deref(),
+                    "steer",
+                    "task_id does not match the active task",
+                );
+            } else if !l.accepting
+                && !message_id
+                    .as_ref()
+                    .is_some_and(|mid| crate::core::sync::lock(&l.seen_messages).contains_key(mid))
+            {
+                respond_err(
+                    id.as_deref(),
+                    "steer",
+                    "active task has completed; use prompt to start a new task",
+                );
+            } else {
+                let data = serde_json::json!({"disposition": "queued", "target": "current_task", "task_id": l.task_id});
+                let accepted = accept_message(
+                    &mut crate::core::sync::lock(&l.seen_messages),
+                    "steer",
+                    message_id.as_deref(),
+                    &text,
+                    &attachments,
+                    data,
+                );
+                match accepted {
+                    Ok((data, fresh)) => {
+                        respond(id.as_deref(), "steer", data);
+                        if fresh {
+                            l.steer_queue.push(QueuedMessage { text, attachments });
                         }
-                        Err(e) => respond_err(id.as_deref(), "steer", &e),
                     }
+                    Err(e) => respond_err(id.as_deref(), "steer", &e),
                 }
             }
-            Ok(cmd @ (Command::Prompt { .. } | Command::FollowUp { .. })) => {
-                // a prompt sent mid-run behaves as a follow-up: the queue
-                // keeps arrival order across both. The response names the
-                // command the client actually sent.
-                let (id, message_id, text, attachments, name) = match cmd {
-                    Command::Prompt {
-                        id,
-                        message_id,
-                        text,
-                        attachments,
-                    } => (id, message_id, text, attachments, "prompt"),
-                    Command::FollowUp {
-                        id,
-                        message_id,
-                        text,
-                        attachments,
-                    } => (id, message_id, text, attachments, "follow_up"),
-                    _ => unreachable!(),
-                };
-                if text.trim().is_empty() {
-                    respond_err(id.as_deref(), name, "the message is empty");
-                } else {
-                    let data = serde_json::json!({"disposition": "queued"});
-                    let accepted = accept_message(
-                        &mut l.seen_messages.borrow_mut(),
-                        name,
-                        message_id.as_deref(),
-                        &text,
-                        &attachments,
-                        data,
-                    );
-                    match accepted {
-                        Ok((data, fresh)) => {
-                            respond(id.as_deref(), name, data);
-                            if fresh {
+        }
+        Ok(cmd @ (Command::Prompt { .. } | Command::FollowUp { .. })) => {
+            // Ordinary prompts received during a task are steering.
+            // Only explicit follow_up requests wait for a separate run.
+            let (id, message_id, text, attachments, name) = match cmd {
+                Command::Prompt {
+                    id,
+                    message_id,
+                    text,
+                    attachments,
+                } => (id, message_id, text, attachments, "prompt"),
+                Command::FollowUp {
+                    id,
+                    message_id,
+                    text,
+                    attachments,
+                } => (id, message_id, text, attachments, "follow_up"),
+                _ => unreachable!(),
+            };
+            if text.trim().is_empty() {
+                respond_err(id.as_deref(), name, "the message is empty");
+            } else if name == "prompt"
+                && !l.accepting
+                && !message_id
+                    .as_ref()
+                    .is_some_and(|mid| crate::core::sync::lock(&l.seen_messages).contains_key(mid))
+            {
+                respond_err(
+                    id.as_deref(),
+                    name,
+                    "active task is finishing; use follow_up explicitly or prompt after result",
+                );
+            } else {
+                let steer = name == "prompt" && l.accepting;
+                let mut data = serde_json::json!({"disposition": "queued", "target": if steer { "current_task" } else { "next_task" }});
+                if steer {
+                    data["task_id"] = serde_json::json!(l.task_id);
+                }
+                let accepted = accept_message(
+                    &mut crate::core::sync::lock(&l.seen_messages),
+                    name,
+                    message_id.as_deref(),
+                    &text,
+                    &attachments,
+                    data,
+                );
+                match accepted {
+                    Ok((data, fresh)) => {
+                        respond(id.as_deref(), name, data);
+                        if fresh {
+                            if steer {
+                                l.steer_queue.push(QueuedMessage { text, attachments });
+                            } else {
                                 l.prompts.push(QueuedMessage { text, attachments });
                             }
                         }
-                        Err(e) => respond_err(id.as_deref(), name, &e),
                     }
+                    Err(e) => respond_err(id.as_deref(), name, &e),
                 }
             }
-            Ok(Command::Interrupt { id }) => {
-                crate::core::http::request_interrupt();
-                respond(
-                    id.as_deref(),
-                    "interrupt",
-                    serde_json::json!({"running": true}),
-                );
-            }
-            Ok(Command::Abort { id }) => {
-                crate::core::http::request_interrupt();
-                respond(id.as_deref(), "abort", serde_json::json!({"running": true}));
-            }
-            Ok(Command::ApprovalResponse {
-                id,
-                request,
-                answer,
-            }) => {
-                // an ack either way: a client that raced the run's end must
-                // learn its answer landed nowhere rather than hang
-                let delivered = resolve_approval(&mut l.pending_approval, &request, &answer);
-                respond(
-                    id.as_deref(),
-                    "approval_response",
-                    serde_json::json!({ "disposition": if delivered { "delivered" } else { "dropped" } }),
-                );
-            }
-            Ok(other) => l.deferred.push(other),
-            Err((id, msg)) => respond_err(id.as_deref(), "parse", &msg),
         }
+        Ok(Command::Interrupt { id }) => {
+            l.accepting = false;
+            crate::core::http::request_interrupt();
+            respond(
+                id.as_deref(),
+                "interrupt",
+                serde_json::json!({"running": true}),
+            );
+        }
+        Ok(Command::Abort { id }) => {
+            l.accepting = false;
+            crate::core::http::request_interrupt();
+            respond(id.as_deref(), "abort", serde_json::json!({"running": true}));
+        }
+        Ok(Command::ApprovalResponse {
+            id,
+            request,
+            answer,
+        }) => {
+            // an ack either way: a client that raced the run's end must
+            // learn its answer landed nowhere rather than hang
+            let delivered = resolve_approval(&mut l.pending_approval, &request, &answer);
+            respond(
+                id.as_deref(),
+                "approval_response",
+                serde_json::json!({ "disposition": if delivered { "delivered" } else { "dropped" } }),
+            );
+        }
+        Ok(other) => l.deferred.push(other),
+        Err((id, msg)) => respond_err(id.as_deref(), "parse", &msg),
     }
 }
 

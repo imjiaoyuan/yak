@@ -34,7 +34,7 @@ const SPECS: &[OptSpec] = &[
     value_spec!(
         "thinking",
         None,
-        "Reasoning effort: off, minimal, low, medium, high or xhigh",
+        "Reasoning effort (model-specific): off, none, enabled, minimal, low, medium, high, xhigh, max",
         "LEVEL"
     ),
     value_spec!(

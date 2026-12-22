@@ -27,6 +27,7 @@ const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const WAIT_OBJECT_0: u32 = 0;
+const KEY_EVENT: u16 = 0x0001;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -35,7 +36,20 @@ unsafe extern "system" {
     fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
     fn ReadConsoleW(h: *mut c_void, buf: *mut u16, len: u32, read: *mut u32, _: *mut c_void)
     -> i32;
+    fn PeekConsoleInputW(
+        h: *mut c_void,
+        record: *mut ConsoleInputRecord,
+        len: u32,
+        read: *mut u32,
+    ) -> i32;
+    fn ReadConsoleInputW(
+        h: *mut c_void,
+        record: *mut ConsoleInputRecord,
+        len: u32,
+        read: *mut u32,
+    ) -> i32;
     fn GetConsoleScreenBufferInfo(h: *mut c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
+    fn SetConsoleWindowInfo(h: *mut c_void, absolute: i32, window: *const SmallRect) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
 }
@@ -61,6 +75,15 @@ struct ConsoleScreenBufferInfo {
     attributes: u16,
     window: SmallRect,
     maximum_window_size: ConsoleCoord,
+}
+
+/// INPUT_RECORD has a WORD event type, natural alignment, and a 16-byte
+/// event union. For KEY_EVENT its first DWORD is the key-down BOOL.
+#[repr(C)]
+struct ConsoleInputRecord {
+    event_type: u16,
+    padding: u16,
+    event: [u32; 4],
 }
 
 /// Win32 raw terminal state.
@@ -114,17 +137,41 @@ impl RawTerm {
     }
 
     fn read_code_unit(&mut self) -> Option<u16> {
-        if unsafe { WaitForSingleObject(self.handle, 100) } != WAIT_OBJECT_0 {
-            return None;
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = 100u32.saturating_sub(start.elapsed().as_millis() as u32);
+            if remaining == 0
+                || unsafe { WaitForSingleObject(self.handle, remaining) } != WAIT_OBJECT_0
+            {
+                return None;
+            }
+            // The wait handle is signaled for every console input record,
+            // including resize, focus and key-up events. ReadConsoleW filters
+            // those records and can then block awaiting an actual character.
+            // Remove non-character events without extending the poll deadline.
+            let mut record = ConsoleInputRecord {
+                event_type: 0,
+                padding: 0,
+                event: [0; 4],
+            };
+            let mut read = 0;
+            if unsafe { PeekConsoleInputW(self.handle, &mut record, 1, &mut read) } == 0
+                || read == 0
+            {
+                return None;
+            }
+            let virtual_key = (record.event[1] >> 16) as u16;
+            let modifier_only = matches!(virtual_key, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
+                && record.event[2] >> 16 == 0;
+            if record.event_type != KEY_EVENT || record.event[0] == 0 || modifier_only {
+                let _ = unsafe { ReadConsoleInputW(self.handle, &mut record, 1, &mut read) };
+                continue;
+            }
+            let mut unit = 0u16;
+            let ok =
+                unsafe { ReadConsoleW(self.handle, &mut unit, 1, &mut read, std::ptr::null_mut()) };
+            return (ok != 0 && read != 0).then_some(unit);
         }
-        let mut unit = 0u16;
-        let mut read = 0u32;
-        let ok =
-            unsafe { ReadConsoleW(self.handle, &mut unit, 1, &mut read, std::ptr::null_mut()) };
-        if ok == 0 || read == 0 {
-            return None;
-        }
-        Some(unit)
     }
 
     fn push_unit(&mut self, unit: u16) -> RawByte {
@@ -199,6 +246,55 @@ fn console_input_handle() -> Option<*mut c_void> {
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     let invalid = h.is_null() || h as usize == usize::MAX;
     (!invalid).then_some(h)
+}
+
+/// Whether the user scrolled the console viewport away from the live cursor.
+/// While true the TUI defers background writes so continuous output cannot
+/// pull the viewport back to the bottom.
+pub fn viewport_scrolled_away() -> bool {
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle as usize == usize::MAX {
+        return false;
+    }
+    let mut info = unsafe { std::mem::zeroed::<ConsoleScreenBufferInfo>() };
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return false;
+    }
+    let cursor = i32::from(info.cursor_position.y);
+    cursor < i32::from(info.window.top) || cursor > i32::from(info.window.bottom)
+}
+
+/// Keep the given number of rows below the buffer cursor inside the visible
+/// window. Called after a terminal resize shrunk the window: the native
+/// console keeps its old viewport top when the height shrinks, which would
+/// otherwise leave the inline footer below the visible area.
+pub fn ensure_cursor_footer_visible(rows_below_cursor: usize) {
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle as usize == usize::MAX {
+        return;
+    }
+    let mut info = unsafe { std::mem::zeroed::<ConsoleScreenBufferInfo>() };
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return;
+    }
+    let height = i32::from(info.window.bottom) - i32::from(info.window.top) + 1;
+    let buffer_height = i32::from(info.size.y).max(height);
+    let desired_bottom = i32::from(info.cursor_position.y) + rows_below_cursor as i32;
+    if desired_bottom <= i32::from(info.window.bottom) {
+        return;
+    }
+    let max_top = (buffer_height - height).max(0);
+    let new_top = (i32::from(info.window.top) + (desired_bottom - i32::from(info.window.bottom)))
+        .min(max_top)
+        .max(0);
+    let new_bottom = new_top + height - 1;
+    let rect = SmallRect {
+        left: info.window.left,
+        top: new_top as i16,
+        right: info.window.right,
+        bottom: new_bottom as i16,
+    };
+    let _ = unsafe { SetConsoleWindowInfo(handle, 1, &rect) };
 }
 
 pub fn term_size() -> TermSize {

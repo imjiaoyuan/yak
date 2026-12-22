@@ -57,6 +57,9 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     let mut resumed = false;
     let mut conv_system: Option<String> = None;
     let mut conv_model: Option<String> = None;
+    // the continued conversation's own thinking effort (Some(None) = model
+    // default), preferred over a newer global default when no CLI flag is set
+    let mut conv_thinking: Option<Option<String>> = None;
     // what the continued thread already spent, so the session's usage totals
     // (and `/status`) describe the conversation, not this process
     let mut conv_usage = crate::core::http::Usage::default();
@@ -81,6 +84,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         // carries its abandoned siblings too, and resuming must land on
         // the branch the thread ended on
         let rebuilt = crate::agent::session::rebuild_turns(&turns)?;
+        let pref = crate::agent::thread_prefs::thinking(&cid)?;
+        conv_thinking = pref.or(rebuilt.thinking);
         seed = rebuilt.messages;
         conv_system = rebuilt.system;
         conv_usage = rebuilt.usage;
@@ -110,6 +115,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
                 );
             }
             let rebuilt = crate::agent::session::rebuild_turns(&turns)?;
+            let pref = crate::agent::thread_prefs::thinking(&cid)?;
+            conv_thinking = pref.or(rebuilt.thinking);
             seed = rebuilt.messages;
             conv_system = rebuilt.system;
             conv_usage = rebuilt.usage;
@@ -139,6 +146,9 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
                 &forked[..forked.len().min(10)],
                 crate::theme::err().reset
             );
+        }
+        if let Some(saved) = &conv_thinking {
+            let _ = crate::agent::thread_prefs::set_thinking(&forked, saved.as_deref());
         }
         conversation_id = Some(forked);
     }
@@ -208,23 +218,13 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         eprintln!("Warning: {warning}");
     }
 
-    // reasoning effort: CLI > the stored global; invalid values are a hard
-    // error on the CLI and a warning from config
-    let thinking: Option<String> = match args.opt(&["thinking"]) {
-        Some(level) => crate::providers::parse_thinking_level(level)?,
-        None => {
-            let level = settings.default_thinking.clone();
-            match level.as_deref() {
-                Some(level) if crate::providers::is_valid_reasoning_level(level) => {
-                    Some(level.to_string())
-                }
-                Some(level) => {
-                    eprintln!("Warning: invalid thinking '{level}' in config, ignored");
-                    None
-                }
-                None => None,
-            }
-        }
+    let requested_thinking = if let Some(flag) = args.opt(&["thinking"]) {
+        Some(flag.to_string())
+    } else if let Some(saved) = conv_thinking.clone() {
+        // the conversation's own level wins over the global default
+        saved
+    } else {
+        settings.default_thinking.clone()
     };
 
     // extensions: the background connect from the top joins here. A failed
@@ -247,7 +247,30 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     extensions.set_required()?;
     if let Some(model) = model.as_mut() {
         extensions.attach_model_provider(model)?;
+        if requested_thinking
+            .as_deref()
+            .is_some_and(|level| !matches!(level, "off" | "default"))
+        {
+            model.refresh_thinking_levels();
+        }
     }
+    let thinking = match requested_thinking.as_deref() {
+        None => None,
+        Some(level) => {
+            let parsed = match model.as_ref().filter(|model| model.has_thinking_profile()) {
+                Some(model) => model.parse_thinking(level),
+                None => crate::providers::parse_thinking_level(level),
+            };
+            match parsed {
+                Ok(value) => value,
+                Err(error) if args.opt(&["thinking"]).is_some() => return Err(error),
+                Err(error) => {
+                    eprintln!("Warning: {error}; using model default");
+                    None
+                }
+            }
+        }
+    };
     let system = crate::agent::system_prompt::build_system_prompt(
         &cwd,
         args.opt(&["system-prompt"]),

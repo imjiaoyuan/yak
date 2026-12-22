@@ -552,6 +552,10 @@ def codex_models(provider):
         window = extract_context_window(model)
         if window is not None:
             metadata[slug] = {"context_window": window}
+        levels = model.get("supported_reasoning_levels")
+        if isinstance(levels, list):
+            efforts = [level.get("effort") for level in levels if isinstance(level, dict) and isinstance(level.get("effort"), str)]
+            metadata.setdefault(slug, {})["thinking_levels"] = efforts
         if visibility == "list":
             priority = model.get("priority")
             if not isinstance(priority, int) or isinstance(priority, bool):
@@ -591,7 +595,11 @@ def provider_model_info(provider):
     if kind != "codex":
         raise ProviderError(f"unsupported provider kind '{kind}'")
     model_id = provider.get("model_id") or ""
-    return {"context_window": metadata_window("codex", model_id)}
+    result = {"context_window": metadata_window("codex", model_id)}
+    entry = (load_metadata_cache().get("codex") or {}).get(model_id) or {}
+    if isinstance(entry.get("thinking_levels"), list):
+        result["thinking_levels"] = entry["thinking_levels"]
+    return result
 
 
 # --- OAuth login flow ------------------------------------------------------

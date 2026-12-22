@@ -128,7 +128,7 @@ fn failed_usage_fixture(
         vec![],
         &mut |event| events.push(event.clone()),
         &mut |_| ApprovalResponse::Deny,
-        &mut || None,
+        &mut |_| crate::agent::SteerResult::Empty,
     );
     // a recoverable stream succeeds whether it was resent (nothing visible)
     // or continued from its partial answer
@@ -210,9 +210,11 @@ fn persist_test_round(session: &mut Session, messages: &[Msg]) {
         &mut session.branch_parent,
         &mut session.persist_error,
         &TaskIdentity {
+            task_id: None,
             model: session.model.as_ref().expect("test session has a model"),
             cwd: &session.cwd,
             system: session.system.as_deref(),
+            thinking: session.thinking.as_deref(),
         },
         None,
         messages,
@@ -797,10 +799,11 @@ fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
     let err = session
         .run_task_streamed_pub(
             "go",
+            "helper-billing-max",
             Vec::new(),
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect_err("the helper plus main round crosses the token budget");
     assert!(err.contains("60-token budget"), "{err}");
@@ -893,10 +896,11 @@ fn failed_helper_partial_usage_is_billed_once() {
     session
         .run_task_streamed_pub(
             "go",
+            "helper-billing-failed",
             Vec::new(),
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("the helper failure is reported to the extension, not the task");
     assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
@@ -993,10 +997,11 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
     session
         .run_task_streamed_pub(
             "first",
+            "helper-async-first",
             Vec::new(),
             &mut |event| first_events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("first task");
     assert_eq!(
@@ -1025,10 +1030,11 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
     let err = session
         .run_task_streamed_pub(
             "second",
+            "helper-async-second",
             Vec::new(),
             &mut |event| second_events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect_err("the idle helper already spends past the new task budget");
     assert!(err.contains("1-token budget"), "{err}");
@@ -1602,9 +1608,11 @@ fn a_branch_parent_is_consumed_once() {
         &mut parent,
         &mut persist_error,
         &TaskIdentity {
+            task_id: None,
             model: &model,
             cwd: &dir,
             system: None,
+            thinking: None,
         },
         None,
         &[Msg::User {
@@ -1678,6 +1686,55 @@ fn a_replay_keeps_the_assistant_effort_for_the_cache_items() {
     });
     assert_eq!(effort.as_deref(), Some("low"), "effort survives the store");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuilding_a_thread_restores_the_last_recorded_thinking_effort() {
+    let turn = |id: &str, effort: &str| StoredTurn {
+        v: crate::core::threads::THREAD_FORMAT_VERSION,
+        id: id.into(),
+        parent: None,
+        ts: "2026-08-23T01:00:00+00:00".into(),
+        mode: "agent".into(),
+        model: "prov/m".into(),
+        cwd: None,
+        system: None,
+        prompt: id.into(),
+        response: String::new(),
+        reasoning: None,
+        usage: None,
+        duration_ms: None,
+        options: vec![("thinking".to_string(), effort.to_string())],
+        messages: vec![Msg::User {
+            text: id.into(),
+            attachments: Vec::new(),
+        }],
+    };
+    let turns = vec![turn("t1", "high"), turn("t2", "default")];
+    let rebuilt = rebuild_turns(&turns).expect("the linear thread rebuilds");
+    assert_eq!(
+        rebuilt.thinking,
+        Some(None),
+        "the newest turn records model default"
+    );
+    let turns = vec![turn("t1", "default"), turn("t2", "low")];
+    let rebuilt = rebuild_turns(&turns).expect("the linear thread rebuilds");
+    assert_eq!(rebuilt.thinking, Some(Some("low".into())));
+}
+
+#[test]
+fn restoring_a_thread_uses_its_recorded_thinking_effort() {
+    let mut session = tight_session(vec![Msg::user("fresh")]);
+    session.thinking = None;
+    let cid = "01RESTORETHINKINGTEST0000";
+    let turn: StoredTurn = serde_json::from_value(serde_json::json!({
+        "id": "t1", "ts": "now", "mode": "agent", "model": "mock/m",
+        "options": [["thinking", "high"]],
+        "messages": [{"role": "user", "text": "resumed"}]
+    }))
+    .unwrap();
+    session.restore_thread(cid, &[turn]).unwrap();
+    assert_eq!(session.thinking.as_deref(), Some("high"));
 }
 
 /// Replaying an explicit chain prefix is what a `/tree` jump seeds the
@@ -2778,7 +2835,7 @@ fn synchronous_compaction_usage_reaches_the_session_total_once() {
             vec![],
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("the compacted task completes");
     server.join().unwrap();

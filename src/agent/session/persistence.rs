@@ -12,10 +12,14 @@ pub(super) struct TaskFailure {
 
 /// The per-task facts every round line carries.
 pub(super) struct TaskIdentity<'a> {
+    pub(super) task_id: Option<&'a str>,
     pub(super) model: &'a crate::providers::ResolvedModel,
     pub(super) cwd: &'a std::path::Path,
     /// the assembled system prompt — stamped on the thread's first line only
     pub(super) system: Option<&'a str>,
+    /// effective thinking effort for the round; stored on the turn so a
+    /// resumed conversation restores its own level
+    pub(super) thinking: Option<&'a str>,
 }
 
 /// Append one agent round to the thread file. A round is the slice of
@@ -55,6 +59,13 @@ pub(super) fn persist_round(
     // and filter conversations by project directory
     let mut turn_options = identity.model.options.clone();
     turn_options.push(("cwd".to_string(), identity.cwd.display().to_string()));
+    turn_options.push((
+        "thinking".to_string(),
+        identity.thinking.unwrap_or("default").to_string(),
+    ));
+    if let Some(task_id) = identity.task_id {
+        turn_options.push(("task_id".into(), task_id.into()));
+    }
     let attached: Vec<String> = messages
         .iter()
         .filter_map(|m| match m {
@@ -323,6 +334,9 @@ pub struct Rebuilt {
     /// session starts its totals here, so `/status` describes the conversation
     /// rather than the process that happened to reopen it
     pub usage: crate::core::http::Usage,
+    /// the last recorded thinking effort on the active branch (`Some(None)`
+    /// means the round ran on model default)
+    pub thinking: Option<Option<String>>,
 }
 
 /// Rebuild a wire-level history (plus the original system prompt) from a
@@ -350,9 +364,17 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
     let mut msgs: Vec<Msg> = Vec::new();
     let mut system: Option<String> = None;
     let mut usage = crate::core::http::Usage::default();
+    let mut thinking: Option<Option<String>> = None;
     for turn in chain.iter().map(|&i| &turns[i]) {
         if system.is_none() {
             system = turn.system.clone();
+        }
+        if let Some((_, value)) = turn.options.iter().find(|(key, _)| key == "thinking") {
+            thinking = Some(if value.is_empty() || value == "default" {
+                None
+            } else {
+                Some(value.clone())
+            });
         }
         if let Some(u) = turn.usage {
             usage.add(u.into());
@@ -405,5 +427,6 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
         messages: msgs,
         system,
         usage,
+        thinking,
     })
 }

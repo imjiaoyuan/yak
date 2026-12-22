@@ -393,7 +393,8 @@ fn deny_callbacks_with<'a>(
         on_round_start: Box::leak(Box::new(|| {})),
         on_round_end: Box::leak(Box::new(|_, _| {})),
         on_approval: deny,
-        steer: Box::leak(Box::new(|| None)),
+        steer: Box::leak(Box::new(|_| SteerResult::Empty)),
+        take_effort: None,
     }
 }
 
@@ -474,7 +475,8 @@ fn deny_callbacks() -> RunCallbacks<'static> {
         on_round_start: Box::leak(Box::new(|| {})),
         on_round_end: Box::leak(Box::new(|_, _| {})),
         on_approval: Box::leak(Box::new(|_| ApprovalResponse::Deny)),
-        steer: Box::leak(Box::new(|| None)),
+        steer: Box::leak(Box::new(|_| SteerResult::Empty)),
+        take_effort: None,
     }
 }
 
@@ -682,7 +684,8 @@ fn a_reasoning_only_cut_stops_resending_at_two_and_keeps_the_last_thinking() {
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .err()
@@ -791,7 +794,8 @@ fn partial_continuations_stop_at_two_and_surface_the_last_cut() {
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .err()
@@ -1265,7 +1269,8 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
             on_round_start: &mut || {},
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the extension compaction must succeed");
@@ -1758,7 +1763,8 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Allow,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the ask is answered by the callback");
@@ -1990,7 +1996,8 @@ fn an_unknown_provider_fails_without_stream_recovery() {
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     );
     let error = match result {
@@ -2003,8 +2010,8 @@ fn an_unknown_provider_fails_without_stream_recovery() {
 
 /// A steering message handed back after a tool round becomes the next
 /// round's prompt: the model sees it after its tool calls, before the next
-/// request — never spliced into a round in flight. A plain tool-free round
-/// settles the run without polling (the next message is the caller's).
+/// request — never spliced into a round in flight. A supplement arriving
+/// during a tool-free answer also continues the same run.
 #[test]
 fn a_steered_message_runs_as_the_next_rounds_prompt() {
     use std::io::{Read, Write};
@@ -2043,8 +2050,8 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
             let mut c = conn;
             let body = read_and_body(&mut c);
             seen2.lock().unwrap().push(body);
-            // round 1 calls a tool (a read-tier no-op), so the loop reaches
-            // the steer poll; round 2 answers plain and settles the run
+            // The first response calls a tool; the next responses answer
+            // directly, testing steering at both kinds of round boundary.
             let out = if seen2.lock().unwrap().len() == 1 {
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"noop\",\"arguments\":\"{}\"}}]}}]}\n\n\
                  data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
@@ -2061,9 +2068,8 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
                 )
                 .as_bytes(),
             );
-            // the run settles on the second round: stop serving so `join`
-            // below can return (the pattern every mock here follows)
-            if seen2.lock().unwrap().len() >= 2 {
+            // The run settles only after both supplements are delivered.
+            if seen2.lock().unwrap().len() >= 3 {
                 break;
             }
         }
@@ -2097,17 +2103,17 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
         }
     }
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(Noop)];
-    let opts = test_opts();
-    // steer exactly once: the first poll (after round 1's tool) hands the
-    // message over, the second (never reached — round 2 settles) would not
-    let mut steered = false;
-    let mut steer = || {
-        if steered {
-            None
-        } else {
-            steered = true;
-            Some(("and now this".to_string(), Vec::new()))
+    let mut opts = test_opts();
+    opts.reasoning = Some("high".into());
+    let completed = std::cell::Cell::new(0);
+    let mut delivered = 0;
+    let mut steer = |point| {
+        if point == SteerPoint::Probe || completed.get() <= delivered || delivered >= 2 {
+            return SteerResult::Empty;
         }
+        delivered += 1;
+        let text = ["and now this", "one more supplement"][delivered - 1];
+        SteerResult::Messages(vec![(text.to_string(), Vec::new())])
     };
     let mut update = |_: AgentUpdate| {};
     let mut deny = |_: ApprovalRequest<'_>| ApprovalResponse::Deny;
@@ -2123,20 +2129,33 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
         RunCallbacks {
             on_update: &mut update,
             on_round_start: &mut || {},
-            on_round_end: &mut |_, _| {},
+            on_round_end: &mut |_, _| completed.set(completed.get() + 1),
             on_approval: &mut deny,
             steer: &mut steer,
+            take_effort: Some(&mut || match completed.get() {
+                1 => Some(Some("low".into())),
+                2 => Some(None),
+                _ => None,
+            }),
         },
     )
     .expect("the steered run completes");
     let prompts = seen.lock().unwrap().clone();
     assert_eq!(
         prompts.len(),
-        2,
-        "the steered message must drive a second request: {prompts:?}"
+        3,
+        "both supplements must drive requests within the same task: {prompts:?}"
     );
     assert!(prompts[1].contains("and now this"), "{prompts:?}");
-    // both user messages are in the final history, in order
+    assert!(prompts[2].contains("one more supplement"), "{prompts:?}");
+    let bodies: Vec<serde_json::Value> = prompts
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+    assert_eq!(bodies[1]["reasoning_effort"], "low");
+    assert!(bodies[2].get("reasoning_effort").is_none());
+    // all user messages are in the final history, in order
     let texts: Vec<&str> = outcome
         .history
         .iter()
@@ -2145,7 +2164,7 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
             _ => None,
         })
         .collect();
-    assert_eq!(texts, ["first", "and now this"]);
+    assert_eq!(texts, ["first", "and now this", "one more supplement"]);
     server.join().unwrap();
 }
 
@@ -2273,7 +2292,8 @@ fn before_request_context_rides_the_first_request_and_persisted_history() {
             on_round_start: &mut || {},
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the run completes");
@@ -2340,7 +2360,8 @@ fn before_request_context_rides_a_tool_continuation_as_a_new_user_turn() {
             on_round_start: &mut || {},
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the tool round and its continuation complete");
@@ -3067,7 +3088,8 @@ fn applied_background_compaction_records_summary_usage_once() {
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("background summary should feed the compaction");
@@ -3244,7 +3266,8 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("a stalled compaction does not fail the run");
@@ -3396,7 +3419,8 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
             on_round_start: &mut || {},
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Deny,
-            steer: &mut || None,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the run completes without crossing the trigger");

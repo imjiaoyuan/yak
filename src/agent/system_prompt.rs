@@ -80,6 +80,7 @@ pub fn build_system_prompt(
                            - When changing multiple separate locations in one file, use one edit call \
                              with multiple entries in edits[] instead of multiple edit calls.\n\
                            - Use write only for new files or complete rewrites.\n\
+                           - Follow user supplements during a running task in their submitted order. If requirements conflict, use the latest user instruction and re-evaluate the remaining work.\n\
                            - Be concise in your responses.\n\
                            - Show file paths clearly when working with files.";
                 base.to_string()

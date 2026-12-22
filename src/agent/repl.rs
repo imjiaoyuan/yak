@@ -11,6 +11,7 @@ pub fn repl(
     mut settings: crate::agent::settings::AgentSettings,
 ) -> Result<i32, String> {
     let mut editor = crate::term::lineedit::LineEditor::new();
+    let live_input = crate::term::lineedit::LiveInput::default();
 
     // ctrl-c during a running task interrupts it instead of killing the REPL
     crate::term::install_sigint_handler();
@@ -38,6 +39,9 @@ pub fn repl(
         // directory change, not after every submitted line.
         let is_command = |buf: &str| slash_command_line(buf, &command_set);
         let completer = |buf: &str| {
+            if buf == "/th" {
+                return vec!["/thinking".to_string()];
+            }
             let mut out = completions(buf, &skill_names, &cwd);
             if let Some(arg) = buf.strip_prefix('/')
                 && !arg.contains(' ')
@@ -52,7 +56,23 @@ pub fn repl(
             }
             out
         };
-        let line = match editor.read_line(&prompt, &help, &completer, &is_command) {
+        live_input.set_commands(&command_set, &skill_names);
+        let result = if let Some(text) = live_input.pop() {
+            eprintln!("{prompt}{text}");
+            crate::term::lineedit::LineResult::Line(text)
+        } else {
+            let (draft, cursor) = live_input.take_draft();
+            editor.restore_draft(draft, cursor);
+            editor.read_line(
+                &prompt,
+                &help,
+                live_input.take_idle_phase(),
+                session.thinking.as_deref(),
+                &completer,
+                &is_command,
+            )
+        };
+        let line = match result {
             crate::term::lineedit::LineResult::Line(l) => l,
             crate::term::lineedit::LineResult::Eof => break,
             crate::term::lineedit::LineResult::Interrupt => {
@@ -99,7 +119,7 @@ pub fn repl(
         // that must reach the auto-attach path below, not a command fallback
         // that never attaches anything
         if text.starts_with('/') && !path_like(text) {
-            if repl_command(&mut session, &mut settings, text) {
+            if repl_command(&mut session, &mut settings, text, &live_input) {
                 break;
             }
             (skill_names, command_names, command_set) = completion_data(&session);
@@ -114,7 +134,13 @@ pub fn repl(
                 .as_ref()
                 .is_some_and(|m| m.kind == "anthropic"),
         );
-        run_task_logged(&mut session, text, &mut attachments, attached > 0);
+        run_task_logged(
+            &mut session,
+            text,
+            &mut attachments,
+            attached > 0,
+            &live_input,
+        );
     }
     restore_default_sigint();
     Ok(0)
@@ -144,7 +170,7 @@ fn completion_data(session: &Session) -> (Vec<String>, Vec<String>, Vec<String>)
 /// glued to the words typed right after it with no space between (like
 /// `…png make-it-this-big`), so the longest existing-file prefix of the
 /// token is what counts, not the whole token.
-fn attach_local_files(
+pub(super) fn attach_local_files(
     text: &str,
     queue: &mut Vec<crate::providers::Attachment>,
     supports_pdf: bool,
@@ -253,6 +279,7 @@ fn run_task_logged(
     text: &str,
     attachments: &mut Vec<crate::providers::Attachment>,
     announced: bool,
+    live_input: &crate::term::lineedit::LiveInput,
 ) {
     crate::core::http::clear_interrupt();
     if !announced && !attachments.is_empty() {
@@ -275,7 +302,19 @@ fn run_task_logged(
     // cloned in and dropped when the task ends, either way: a failed prompt
     // never lands in the history, so keeping its attachment queued would ride
     // every later, unrelated message (and re-bill the image each time)
-    match session.run_task(text, attachments.clone()) {
+    live_input.begin_task();
+    let result = session.run_task_live(text, attachments.clone(), live_input);
+    use crate::term::lineedit::TaskPhase;
+    let phase = match &result {
+        Ok((outcome, _)) if outcome.interrupted => TaskPhase::Interrupted,
+        Ok(_) => TaskPhase::Ready,
+        Err(_) => TaskPhase::Error,
+    };
+    let remaining = live_input.end_task(phase);
+    if remaining > 0 {
+        eprintln!("{remaining} unprocessed supplement(s) retained in the input draft");
+    }
+    match result {
         Ok((outcome, _reasoning)) => {
             attachments.clear();
             if outcome.interrupted {
@@ -324,7 +363,7 @@ fn repl_help(session: &Session) -> String {
     let mut h = String::from(
         "keys      enter submit · ctrl+j, alt+enter or \\ at end = newline · tab complete · ctrl+g editor",
     );
-    h.push_str("\n           ↑/↓ history (or move between lines) · ctrl+o this help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
+    h.push_str("\n           ↑/↓ history (or move between lines) · enter during task adds a supplement · /next text queues another task · ctrl+o help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
     h.push('\n');
     h.push_str(HELP_COMMANDS_LINE);
     h.push('\n');
@@ -450,17 +489,23 @@ fn compact_surface(names: &[String]) -> String {
 }
 
 const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/clear", "/exit", "/model", "/resume", "/tree", "/reload",
+    "/help",
+    "/clear",
+    "/exit",
+    "/model",
+    "/thinking",
+    "/resume",
+    "/tree",
+    "/reload",
 ];
 
 /// The built-in command summary on the ctrl+o help page.
-const HELP_COMMANDS_LINE: &str =
-    "commands   /model /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
+const HELP_COMMANDS_LINE: &str = "commands   /model /thinking /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
 
 /// Whether the line opens with a path rather than a command name. The first
 /// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
 /// existing file — either way `/` is a root here, not a command sigil.
-fn path_like(text: &str) -> bool {
+pub(crate) fn path_like(text: &str) -> bool {
     let word = text.split_whitespace().next().unwrap_or("");
     word.get(1..).is_some_and(|rest| rest.contains('/')) || std::path::Path::new(word).is_file()
 }
@@ -555,6 +600,10 @@ fn suggest_command(text: &str, commands: &[String]) -> Option<String> {
 fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> Vec<String> {
     let mut lines: Vec<String> = [
         "/model         switch model and thinking effort, saved as the global default",
+        "/thinking      choose the current model's thinking effort (or pass a level)",
+        "/th + Tab      open the thinking picker with Enter; arrows and Enter select, Esc cancels",
+        "during a task: Enter submits a supplement; /next <task> queues a separate task",
+        "Esc / Ctrl+C  interrupt the running task",
         "/resume [ID]   load a past session (id/prefix, or pick)",
         "/tree          jump between branches of this session",
         "/clear         fresh session",
@@ -1035,6 +1084,7 @@ fn repl_command(
     session: &mut Session,
     settings: &mut crate::agent::settings::AgentSettings,
     text: &str,
+    live_input: &crate::term::lineedit::LiveInput,
 ) -> bool {
     let (cmd, arg, _) = split_command(text);
     match cmd {
@@ -1057,38 +1107,79 @@ fn repl_command(
                 .as_ref()
                 .map(|m| m.qualified_id())
                 .unwrap_or_default();
-            let Some(choice) = crate::commands::models::cascade_model_picker(
-                &session.extensions,
-                &current,
-                session.thinking.as_deref(),
-            ) else {
+            let Some(choice) =
+                crate::commands::models::cascade_model_picker(&session.extensions, &current)
+            else {
                 return false;
             };
             match session.switch_model(&choice.model) {
-                Ok(()) => {
-                    session.refresh_extension_context();
-                    eprintln!(
-                        "{}model → {}{}",
-                        crate::theme::err().dim,
-                        model_label(session),
-                        crate::theme::err().reset
-                    );
-                }
+                Ok(()) => {}
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return false;
                 }
             }
-            if let Some(thinking) = choice.thinking {
+            let model = session.model.as_mut().expect("switched model");
+            model.refresh_thinking_levels();
+            let previous = session
+                .thinking
+                .as_deref()
+                .filter(|level| model.parse_thinking(level).is_ok());
+            let chosen = crate::commands::models::thinking_picker(model, previous);
+            {
+                let thinking = chosen.unwrap_or_else(|| previous.map(str::to_string));
                 session.thinking = thinking.clone();
                 session.refresh_extension_context();
                 if let Err(e) = crate::core::config::try_set_default_thinking(thinking.as_deref()) {
                     eprintln!("Warning: could not save thinking: {e}");
                 }
+                if let Err(e) = session.persist_thread_thinking() {
+                    eprintln!("Warning: could not save conversation thinking: {e}");
+                }
             }
+            eprintln!(
+                "{}model → {}{}",
+                crate::theme::err().dim,
+                model_label(session),
+                crate::theme::err().reset
+            );
             // Save the global default; directory memory belongs to extensions.
             if let Err(e) = crate::core::config::try_set_default_model(&choice.model) {
                 eprintln!("Warning: could not save the default: {e}");
+            }
+        }
+        "/thinking" => {
+            let Some(model) = session.model.as_mut() else {
+                eprintln!("No model configured. Use /model first.");
+                return false;
+            };
+            model.refresh_thinking_levels();
+            let selected = if arg.is_empty() {
+                crate::commands::models::thinking_picker(model, session.thinking.as_deref())
+            } else {
+                match model.parse_thinking(arg) {
+                    Ok(level) => Some(level),
+                    Err(error) => {
+                        eprintln!("Error: {error}");
+                        return false;
+                    }
+                }
+            };
+            if let Some(thinking) = selected {
+                session.thinking = thinking;
+                session.refresh_extension_context();
+                if let Err(e) =
+                    crate::core::config::try_set_default_thinking(session.thinking.as_deref())
+                {
+                    eprintln!("Warning: could not save thinking: {e}");
+                }
+                if let Err(e) = session.persist_thread_thinking() {
+                    eprintln!("Warning: could not save conversation thinking: {e}");
+                }
+                eprintln!(
+                    "thinking → {}",
+                    session.thinking.as_deref().unwrap_or("model default")
+                );
             }
         }
         "/clear" => {
@@ -1175,7 +1266,7 @@ fn repl_command(
                                 });
                                 session.context_marker = None;
                             }
-                            run_task_logged(session, task, &mut Vec::new(), false);
+                            run_task_logged(session, task, &mut Vec::new(), false, live_input);
                             if session.system != base {
                                 session.system = base;
                                 session.context_marker = None;
@@ -1207,7 +1298,7 @@ fn repl_command(
             }
             // not a builtin and not an extension command: plain task text
             // (covers path-looking words like "/home/me/shot.jpg see?").
-            run_task_logged(session, text, &mut Vec::new(), false);
+            run_task_logged(session, text, &mut Vec::new(), false, live_input);
             return false;
         }
     }
@@ -1563,8 +1654,13 @@ mod tests {
     }
 
     #[test]
-    fn expanded_help_omits_removed_thinking_command() {
-        assert!(!HELP_COMMANDS_LINE.contains("/thinking"));
+    fn thinking_tab_completion_uses_the_builtin_command() {
+        assert_eq!(completions("/th", &[], "."), vec!["/thinking".to_string()]);
+    }
+
+    #[test]
+    fn expanded_help_includes_thinking_command() {
+        assert!(HELP_COMMANDS_LINE.contains("/thinking"));
         for kept in ["/model", "/resume", "/tree", "/clear", "/reload", "/exit"] {
             assert!(HELP_COMMANDS_LINE.contains(kept), "{kept} should be listed");
         }
@@ -1615,11 +1711,13 @@ mod tests {
             .collect();
         for gone in [
             "memory", "init", "settings", "tools", "ask", "quit", "mcp", "skills", "name",
-            "thinking", "compact",
+            "compact",
         ] {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
-        for kept in ["model", "resume", "clear", "reload", "tree", "help", "exit"] {
+        for kept in [
+            "model", "thinking", "resume", "clear", "reload", "tree", "help", "exit",
+        ] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }
     }
