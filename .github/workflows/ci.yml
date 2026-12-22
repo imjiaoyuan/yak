@@ -50,6 +50,14 @@ jobs:
           done
           if (( ${#failed[@]} )); then echo "failed: ${failed[*]}"; exit 1; fi
       - run: cargo build --release
+      - name: Conversation thinking persistence
+        run: python .github/thinking_persistence_test.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+      - name: Windows native console interaction
+        if: matrix.os == 'windows-latest'
+        run: |
+          python .github/ci_windows_live_terminal.py target/release/yak.exe
+          python .github/ci_windows_live_layout.py target/release/yak.exe
+          python .github/ci_windows_thinking_resume.py target/release/yak.exe
       - name: End-to-end smoke
         run: python .github/ci_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Bioinformatics host smoke
