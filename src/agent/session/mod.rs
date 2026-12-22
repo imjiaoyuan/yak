@@ -438,6 +438,11 @@ impl Session {
             return self.run_task_json(prompt, attachments);
         }
         let unattended_allow = self.unattended_allow;
+        if input.is_some()
+            && let Some(model) = self.model.as_mut()
+        {
+            model.refresh_thinking_levels();
+        }
         // no model yet: /model configures one, but a task cannot run without it
         let Some(model) = self.model.as_ref() else {
             return Err("No model configured. Use /model to pick one.".to_string());
@@ -447,7 +452,15 @@ impl Session {
         // trace and footer (indent 2); tool chrome stays local
         // shared behind a RefCell so the approval callback can pause the
         // spinner before printing its banner (otherwise they race mid-line)
-        let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
+        if let Some(input) = input {
+            input.configure_thinking(model.thinking_levels(), self.thinking.clone());
+        }
+        let view = std::cell::RefCell::new(crate::term::render::TaskView::new_with_input(
+            2,
+            &model_id,
+            true,
+            input.cloned(),
+        ));
         view.borrow_mut().terminal_md(2);
         let task_start = std::time::Instant::now();
         // an approval prompt already echoed the command; the matching
@@ -553,6 +566,7 @@ impl Session {
                         .is_some_and(|(n, p)| n == &name && p == &preview);
                     approved_echo.borrow_mut().take();
                     if !dup {
+                        let _guard = crate::core::sync::lock(crate::theme::row_lock());
                         crate::agent::tools::print_action_line(
                             crate::agent::tools::display_verb(&name),
                             &preview,
@@ -611,6 +625,7 @@ impl Session {
                             // the spinner's own stop retracted its row:
                             // nothing to add
                         } else {
+                            let _guard = crate::core::sync::lock(crate::theme::row_lock());
                             crate::agent::tools::print_result_block(&summary, is_error);
                         }
                         // the measured duration stays on the `--json`
@@ -736,15 +751,18 @@ impl Session {
             let p = crate::theme::err();
             let mut batch = Vec::with_capacity(messages.len());
             for text in messages {
-                eprintln!("\n{}→ user supplement{}", p.bold, p.reset);
-                eprintln!(
-                    "{}",
-                    crate::core::render_md::wrap_block(
-                        &text,
-                        crate::term::columns().max(20).saturating_sub(2),
-                        2
-                    )
-                );
+                {
+                    let _guard = crate::core::sync::lock(crate::theme::row_lock());
+                    eprintln!("\n{}→ user supplement{}", p.bold, p.reset);
+                    eprintln!(
+                        "{}",
+                        crate::core::render_md::wrap_block(
+                            &text,
+                            crate::term::columns().max(20).saturating_sub(2),
+                            2
+                        )
+                    );
+                }
                 let mut attachments = Vec::new();
                 crate::agent::repl::attach_local_files(&text, &mut attachments, supports_pdf);
                 batch.push((text, attachments));
@@ -762,10 +780,8 @@ impl Session {
         let mut on_approval = |req: ApprovalRequest| {
             // Pause the composer and hand stdin exclusively to the approval
             // prompt. Its saved draft and queued supplements survive.
-            watcher.stop();
-            // silence the spinner and close the thinking trace so the
-            // banner lands on a clean line
             view.borrow_mut().pause();
+            watcher.stop();
             let answer = if unattended_allow {
                 ApprovalResponse::Allow
             } else {
@@ -777,6 +793,20 @@ impl Session {
             watcher = start_watcher();
             answer
         };
+        let mut saved_effort = self.thinking.clone();
+        let mut take_effort = || {
+            let change = input.and_then(|input| input.take_effort());
+            if let Some(level) = &change {
+                match crate::core::config::try_set_default_thinking(level.as_deref()) {
+                    Ok(()) => saved_effort = level.clone(),
+                    Err(error) => {
+                        let _guard = crate::core::sync::lock(crate::theme::row_lock());
+                        eprintln!("Warning: could not save thinking: {error}");
+                    }
+                }
+            }
+            change
+        };
         let result = self.run_task_core(
             prompt,
             attachments,
@@ -786,16 +816,30 @@ impl Session {
                 on_round_end: &mut |_, _| {},
                 on_approval: &mut on_approval,
                 steer: &mut steering,
+                take_effort: Some(&mut take_effort),
             },
             &mut |_| {},
             None,
         );
+        view.borrow_mut().abort();
         watcher.stop();
+        if let Some(input) = input {
+            let selected = input.selected_effort();
+            if self.thinking != selected {
+                self.thinking = selected;
+                self.refresh_extension_context();
+            }
+            // The last selection can arrive after the last request, even
+            // when it restores the effort that was active at task start.
+            if self.thinking != saved_effort
+                && let Err(error) =
+                    crate::core::config::try_set_default_thinking(self.thinking.as_deref())
+            {
+                eprintln!("Warning: could not save thinking: {error}");
+            }
+        }
         // The input thread can observe one last key after core cleanup.
         crate::core::http::clear_interrupt();
-        // an interrupted task may never see TurnEnd: flush any partial
-        // markdown line here too (abort is idempotent)
-        view.borrow_mut().abort();
         match result {
             Ok(outcome) => {
                 // one footer per completed task: totals across rounds and
@@ -1095,6 +1139,7 @@ impl Session {
                 on_round_end: &mut |_, _| {},
                 on_approval: approval_sink,
                 steer,
+                take_effort: None,
             },
             &mut on_session,
             enrich_events.then_some(&event_meta),
@@ -1173,7 +1218,9 @@ impl Session {
             on_round_end: _, // run_task_core persists at its own round boundary
             on_approval,
             steer,
+            mut take_effort,
         } = callbacks;
+        let mut read_effort = || take_effort.as_mut().and_then(|take| take());
         // per-round state shared between the two callbacks: reasoning deltas
         // land through `record_update`, the round boundary consumes and
         // clears it. Interior mutability keeps both closures borrowable at
@@ -1280,6 +1327,7 @@ impl Session {
                 on_round_end: &mut on_round_end,
                 on_approval,
                 steer,
+                take_effort: Some(&mut read_effort),
             },
         );
         crate::core::http::clear_interrupt();

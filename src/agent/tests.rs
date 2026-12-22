@@ -394,6 +394,7 @@ fn deny_callbacks_with<'a>(
         on_round_end: Box::leak(Box::new(|_, _| {})),
         on_approval: deny,
         steer: Box::leak(Box::new(|_| SteerResult::Empty)),
+        take_effort: None,
     }
 }
 
@@ -475,6 +476,7 @@ fn deny_callbacks() -> RunCallbacks<'static> {
         on_round_end: Box::leak(Box::new(|_, _| {})),
         on_approval: Box::leak(Box::new(|_| ApprovalResponse::Deny)),
         steer: Box::leak(Box::new(|_| SteerResult::Empty)),
+        take_effort: None,
     }
 }
 
@@ -683,6 +685,7 @@ fn a_reasoning_only_cut_stops_resending_at_two_and_keeps_the_last_thinking() {
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .err()
@@ -792,6 +795,7 @@ fn partial_continuations_stop_at_two_and_surface_the_last_cut() {
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_: ApprovalRequest<'_>| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .err()
@@ -1266,6 +1270,7 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the extension compaction must succeed");
@@ -1759,6 +1764,7 @@ fn an_approval_ask_reaches_a_subscribed_extension_and_auto_allows_stay_silent() 
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Allow,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the ask is answered by the callback");
@@ -1991,6 +1997,7 @@ fn an_unknown_provider_fails_without_stream_recovery() {
             on_round_end: &mut |_, _| {},
             on_approval: &mut deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     );
     let error = match result {
@@ -2096,7 +2103,8 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
         }
     }
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(Noop)];
-    let opts = test_opts();
+    let mut opts = test_opts();
+    opts.reasoning = Some("high".into());
     let completed = std::cell::Cell::new(0);
     let mut delivered = 0;
     let mut steer = |point| {
@@ -2124,6 +2132,11 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
             on_round_end: &mut |_, _| completed.set(completed.get() + 1),
             on_approval: &mut deny,
             steer: &mut steer,
+            take_effort: Some(&mut || match completed.get() {
+                1 => Some(Some("low".into())),
+                2 => Some(None),
+                _ => None,
+            }),
         },
     )
     .expect("the steered run completes");
@@ -2135,6 +2148,13 @@ fn a_steered_message_runs_as_the_next_rounds_prompt() {
     );
     assert!(prompts[1].contains("and now this"), "{prompts:?}");
     assert!(prompts[2].contains("one more supplement"), "{prompts:?}");
+    let bodies: Vec<serde_json::Value> = prompts
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+    assert_eq!(bodies[1]["reasoning_effort"], "low");
+    assert!(bodies[2].get("reasoning_effort").is_none());
     // all user messages are in the final history, in order
     let texts: Vec<&str> = outcome
         .history
@@ -2273,6 +2293,7 @@ fn before_request_context_rides_the_first_request_and_persisted_history() {
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the run completes");
@@ -2340,6 +2361,7 @@ fn before_request_context_rides_a_tool_continuation_as_a_new_user_turn() {
             on_round_end: &mut on_round_end,
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the tool round and its continuation complete");
@@ -3067,6 +3089,7 @@ fn applied_background_compaction_records_summary_usage_once() {
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("background summary should feed the compaction");
@@ -3244,6 +3267,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("a stalled compaction does not fail the run");
@@ -3396,6 +3420,7 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
             on_round_end: &mut |_, _| {},
             on_approval: &mut |_| ApprovalResponse::Deny,
             steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
         },
     )
     .expect("the run completes without crossing the trigger");

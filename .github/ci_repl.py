@@ -286,6 +286,8 @@ def hand_edited_provider_lane(binary, work, env):
             live_release.clear()
             send(fd, b"live composer probe\r")
             read_until(fd, rb"live output above composer")
+            send(fd, b"/thinking low\r")
+            read_until(fd, rb"Thinking: low \(next model request\)")
             send(fd, b"live supplement one\r")
             read_until(fd, rb"1 pending")
             send(fd, b"live supplement two\r")
@@ -293,6 +295,9 @@ def hand_edited_provider_lane(binary, work, env):
             live_release.set()
             read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["prompts"][-1] == "live supplement one\n\nlive supplement two"
+            assert seen["last_effort"] == "low", seen["last_effort"]
+            with open(config_path) as f:
+                assert json.load(f)["models"]["thinking"] == "low"
             between = out_bytes().split(b"live output above composer", 1)[1].split(b"ok from mock", 1)[0]
             assert not re.search(rb"\x1b\[1m>\x1b\[0m ", between), "the task returned to idle before steering"
         finally:

@@ -215,6 +215,7 @@ pub struct TaskView {
     renderer: std::sync::Arc<std::sync::Mutex<Renderer>>,
     flusher: Option<crate::term::ticker::FlushTicker>,
     ticker: Option<crate::term::ticker::Ticker>,
+    input: Option<crate::term::lineedit::LiveInput>,
     label: String,
     indent: usize,
     live: bool,
@@ -227,6 +228,15 @@ pub struct TaskView {
 
 impl TaskView {
     pub fn new(indent: usize, label: &str, live: bool) -> TaskView {
+        Self::new_with_input(indent, label, live, None)
+    }
+
+    pub fn new_with_input(
+        indent: usize,
+        label: &str,
+        live: bool,
+        input: Option<crate::term::lineedit::LiveInput>,
+    ) -> TaskView {
         TaskView {
             renderer: std::sync::Arc::new(std::sync::Mutex::new(Renderer::new())),
             flusher: None,
@@ -234,12 +244,13 @@ impl TaskView {
                 // the opening label is the model id: the task's first wait is
                 // the provider's, so a slow prefill explains itself from the
                 // first frame that earns the hint
-                let t = crate::term::ticker::Ticker::start(label);
+                let t = crate::term::ticker::Ticker::start(label, input.clone());
                 t.set_waiting(true);
                 Some(t)
             } else {
                 None
             },
+            input,
             label: label.to_string(),
             indent,
             live,
@@ -307,7 +318,10 @@ impl TaskView {
         // would break the stream mid-word — the streaming text itself
         // already shows liveness
         if self.live && !crate::core::sync::lock(&self.renderer).has_dangling() {
-            self.ticker = Some(crate::term::ticker::Ticker::start(label));
+            self.ticker = Some(crate::term::ticker::Ticker::start(
+                label,
+                self.input.clone(),
+            ));
         }
     }
 
@@ -325,6 +339,7 @@ impl TaskView {
                 if self.show_trace {
                     let pad = " ".repeat(self.indent);
                     let p = crate::theme::err();
+                    let _guard = crate::core::sync::lock(crate::theme::row_lock());
                     eprintln!("{}{pad}thinking ... end{}", p.gray, p.reset);
                 }
             }
@@ -341,6 +356,9 @@ impl TaskView {
         self.stop_ticker();
         self.close_thinking();
         self.streamed_any = true;
+        if let Some(input) = &self.input {
+            input.set_task_status("responding".into());
+        }
         crate::core::sync::lock(&self.renderer).push_delta(text);
         self.ensure_flusher();
     }
@@ -389,7 +407,10 @@ impl TaskView {
     /// has been printed (see `tool_started`).
     pub fn resume_running(&mut self) {
         if self.live && self.ticker.is_none() {
-            self.ticker = Some(crate::term::ticker::Ticker::start("running"));
+            self.ticker = Some(crate::term::ticker::Ticker::start(
+                "running",
+                self.input.clone(),
+            ));
         }
     }
 

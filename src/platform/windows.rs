@@ -247,6 +247,23 @@ fn console_input_handle() -> Option<*mut c_void> {
     (!invalid).then_some(h)
 }
 
+/// Cursor coordinates relative to the visible console window. Windows
+/// console scrollback can change its viewport origin during output, so a
+/// saved DEC cursor position alone is not sufficient for a fixed footer.
+pub fn console_cursor_position() -> Option<(usize, usize)> {
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle.is_null() || handle as usize == usize::MAX {
+        return None;
+    }
+    let mut info = unsafe { std::mem::zeroed::<ConsoleScreenBufferInfo>() };
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return None;
+    }
+    let row = i32::from(info.cursor_position.y) - i32::from(info.window.top) + 1;
+    let col = i32::from(info.cursor_position.x) - i32::from(info.window.left) + 1;
+    Some((row.max(1) as usize, col.max(1) as usize))
+}
+
 pub fn term_size() -> TermSize {
     let cols = std::env::var("COLUMNS")
         .ok()

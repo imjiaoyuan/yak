@@ -289,6 +289,8 @@ pub struct RunCallbacks<'a> {
     /// closes acceptance only when no messages are available. `Probe` never
     /// consumes a message and lets the loop avoid stale unstarted calls.
     pub steer: &'a mut dyn FnMut(SteerPoint) -> SteerResult,
+    /// Optional local control, sampled immediately before a model request.
+    pub take_effort: Option<&'a mut dyn FnMut() -> Option<Option<String>>>,
 }
 
 /// The cache anchor a run starts its first round from: the caller's, when it
@@ -320,7 +322,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         on_round_end,
         on_approval,
         steer,
+        mut take_effort,
     } = cb;
+    let mut reasoning = opts.reasoning.clone();
     let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(tools.len());
     tool_defs.extend(
         tools
@@ -638,6 +642,10 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 _ => ("", &[]),
             };
         let has_pending = pending.is_some();
+        if let Some(level) = take_effort.as_mut().and_then(|take| take()) {
+            reasoning = level;
+            opts.hooks.set_context_thinking(reasoning.as_deref());
+        }
         let input = PromptInput {
             max_request_bytes: opts.max_request_bytes,
             system: opts.system,
@@ -645,7 +653,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             prompt: pending_prompt,
             attachments: pending_attachments,
             tools: &tool_defs,
-            reasoning: opts.reasoning.as_deref(),
+            reasoning: reasoning.as_deref(),
             cache_anchor: cache_stable,
             cache_key: opts.cache_key,
             cache_ttl: opts.cache_ttl,
@@ -673,7 +681,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 }
                 if round.has_output() {
                     final_text = format!("{continued_prefix}{}", round.text);
-                    round.keep_partial(&mut history, opts.reasoning.clone());
+                    round.keep_partial(&mut history, reasoning.clone());
                 }
                 on_round_end(&history[round_start..], round.usage);
                 break;
@@ -744,7 +752,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 let kept = round.has_output();
                 if kept {
                     final_text = format!("{continued_prefix}{}", round.text);
-                    round.keep_partial(&mut history, opts.reasoning.clone());
+                    round.keep_partial(&mut history, reasoning.clone());
                 }
                 let message = if kept && recoverable_stream {
                     format!("{e} — partial output kept; send `continue` to resume")
@@ -775,7 +783,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     tool_calls: Vec::new(),
                     reasoning: round.reasoning.clone(),
                     reasoning_meta: round.reasoning_meta.clone(),
-                    effort: opts.reasoning.clone(),
+                    effort: reasoning.clone(),
                 });
                 // a usage report on the cut stream covered the request's
                 // prompt; the kept partial is the tail the next estimate
@@ -828,7 +836,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             tool_calls: tool_calls.clone(),
             reasoning: round.reasoning,
             reasoning_meta: round.reasoning_meta,
-            effort: opts.reasoning.clone(),
+            effort: reasoning.clone(),
         });
         final_text = format!("{continued_prefix}{text}");
         last_usage.set(usage);

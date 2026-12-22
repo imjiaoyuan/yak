@@ -25,6 +25,7 @@ pub struct Ticker {
     /// the current phase is a wait on the provider (next round's first
     /// token), not local work: only such a wait earns the prefill hint
     waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    input: Option<crate::term::lineedit::LiveInput>,
 }
 
 /// One spinner row: `⠙ 23s · phase`, plus `· waiting for prefill` once a
@@ -38,7 +39,8 @@ fn frame_text(spin: char, secs: f32, phase: &str, hint: bool) -> String {
 }
 
 impl Ticker {
-    pub fn start(phase: &str) -> Ticker {
+    pub fn start(phase: &str, input: Option<crate::term::lineedit::LiveInput>) -> Ticker {
+        let display = input.clone();
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let f2 = flag.clone();
         let painted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -67,6 +69,11 @@ impl Ticker {
                     let hint =
                         w2.load(std::sync::atomic::Ordering::Relaxed) && t0.elapsed() >= HINT_AFTER;
                     let frame_text = frame_text(spin, secs, &phase, hint);
+                    if let Some(display) = &display {
+                        display.set_task_status(frame_text);
+                        last_draw = std::time::Instant::now();
+                        continue;
+                    }
                     let _guard = crate::core::sync::lock(crate::theme::row_lock());
                     let c = crate::theme::cursor();
                     // a hidden cursor for the whole spin: chrome that
@@ -94,6 +101,7 @@ impl Ticker {
             phase,
             painted,
             waiting,
+            input,
         }
     }
 
@@ -114,6 +122,10 @@ impl Ticker {
         if let (Some(flag), Some(handle)) = (self.flag.take(), self.handle.take()) {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = handle.join();
+            if let Some(input) = &self.input {
+                input.set_task_status(String::new());
+                return;
+            }
             // only retract a row this ticker actually wrote: an erase under a
             // settled answer, or on an empty row, is a redraw of its own
             if self.painted.load(std::sync::atomic::Ordering::Relaxed) {

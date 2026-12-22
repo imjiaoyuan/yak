@@ -1642,6 +1642,11 @@ struct LiveInputState {
     next_tasks: std::collections::VecDeque<String>,
     accepting: bool,
     receipt: String,
+    task_status: String,
+    effort_choices: Vec<Option<String>>,
+    effort_applied: Option<String>,
+    effort_selected: Option<String>,
+    effort_picker: Option<usize>,
     commands: Vec<String>,
     history: Vec<String>,
     history_index: usize,
@@ -1672,6 +1677,36 @@ impl LiveInput {
         let mut state = crate::core::sync::lock(&self.state);
         state.accepting = true;
         state.receipt.clear();
+    }
+
+    pub fn configure_thinking(&self, levels: Vec<String>, current: Option<String>) {
+        let mut state = crate::core::sync::lock(&self.state);
+        state.effort_choices = vec![None];
+        state.effort_choices.extend(levels.into_iter().map(Some));
+        state.effort_applied = current.clone();
+        state.effort_selected = current;
+        state.effort_picker = None;
+        state.task_status.clear();
+    }
+
+    /// A selection is a local control, not a user prompt. Repeated selections
+    /// coalesce; the request already in flight keeps its original effort.
+    pub fn take_effort(&self) -> Option<Option<String>> {
+        let mut state = crate::core::sync::lock(&self.state);
+        if state.effort_applied == state.effort_selected {
+            return None;
+        }
+        state.effort_applied = state.effort_selected.clone();
+        state.receipt = format!("Thinking: {} applied", state.effort_label());
+        Some(state.effort_applied.clone())
+    }
+
+    pub fn selected_effort(&self) -> Option<String> {
+        crate::core::sync::lock(&self.state).effort_selected.clone()
+    }
+
+    pub fn set_task_status(&self, status: String) {
+        crate::core::sync::lock(&self.state).task_status = status;
     }
 
     pub fn has_steering(&self) -> bool {
@@ -1723,7 +1758,85 @@ impl LiveInputState {
         self.history_index = self.history.len();
     }
 
+    fn effort_label(&self) -> &str {
+        self.effort_selected.as_deref().unwrap_or("default")
+    }
+
+    fn choose_effort(&mut self, level: Option<String>) {
+        self.effort_selected = level;
+        self.receipt = if self.effort_applied == self.effort_selected {
+            format!("Thinking: {}", self.effort_label())
+        } else {
+            format!("Thinking: {} (next model request)", self.effort_label())
+        };
+    }
+
+    fn thinking_command(&mut self, text: &str) -> bool {
+        let Some(arg) = text.strip_prefix("/thinking") else {
+            return false;
+        };
+        if !arg.is_empty() && !arg.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.effort_picker = Some(
+                self.effort_choices
+                    .iter()
+                    .position(|level| level == &self.effort_selected)
+                    .unwrap_or(0),
+            );
+        } else if matches!(arg, "default" | "off") {
+            self.choose_effort(None);
+        } else if self
+            .effort_choices
+            .iter()
+            .any(|level| level.as_deref() == Some(arg))
+        {
+            self.choose_effort(Some(arg.to_string()));
+        } else {
+            let supported = self
+                .effort_choices
+                .iter()
+                .map(|level| level.as_deref().unwrap_or("default"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.receipt = format!("Unsupported thinking level: {arg}; choose {supported}");
+        }
+        true
+    }
+
+    fn move_effort_picker(&mut self, forward: bool) -> bool {
+        let Some(index) = self.effort_picker.as_mut() else {
+            return false;
+        };
+        let len = self.effort_choices.len();
+        if len > 0 {
+            *index = if forward {
+                (*index + 1) % len
+            } else {
+                (*index + len - 1) % len
+            };
+        }
+        true
+    }
+
+    fn cancel_effort_picker(&mut self) -> bool {
+        if self.effort_picker.take().is_some() {
+            self.receipt = "Thinking selection cancelled".into();
+            true
+        } else {
+            false
+        }
+    }
+
     fn submit(&mut self) {
+        if let Some(index) = self.effort_picker.take() {
+            if let Some(level) = self.effort_choices.get(index).cloned() {
+                self.choose_effort(level);
+            }
+            return;
+        }
         let message = std::mem::take(&mut self.draft);
         self.cursor = 0;
         if !message.trim().is_empty() {
@@ -1731,7 +1844,9 @@ impl LiveInputState {
                 append_history(&message);
             }
             let text = message.trim();
-            if let Some(next) = text.strip_prefix("/next ") {
+            if self.thinking_command(text) {
+                // Local controls never enter either task queue.
+            } else if let Some(next) = text.strip_prefix("/next ") {
                 self.receipt = format!("Next task: {next}");
                 self.next_tasks.push_back(next.to_string());
             } else if text == "/next" {
@@ -1806,6 +1921,9 @@ impl LiveInputState {
     }
 
     fn complete(&mut self) {
+        if self.move_effort_picker(true) {
+            return;
+        }
         if !self.draft.starts_with('/') || self.draft.contains(char::is_whitespace) {
             return;
         }
@@ -1825,14 +1943,70 @@ impl LiveInputState {
     /// One visible line with a horizontally scrolling caret; multiline
     /// drafts retain their real newlines, represented here by a return glyph.
     fn receipt_frame(&self, cols: usize) -> String {
-        use crate::core::render_md::char_width;
+        if let Some(index) = self.effort_picker {
+            let choices = self
+                .effort_choices
+                .iter()
+                .enumerate()
+                .map(|(i, level)| {
+                    let label = level.as_deref().unwrap_or("default");
+                    if i == index {
+                        format!("[{label}]")
+                    } else {
+                        label.to_string()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let current = choices
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or("[default]");
+            let all = format!(
+                "Thinking: {} | arrows select, Enter apply, Esc cancel",
+                choices.join("  ")
+            );
+            if crate::core::render_md::cell_width(&all) < cols {
+                return all;
+            }
+            return Self::fit_line(
+                &format!(
+                    "Thinking: {current} ({}/{}) | arrows, Enter, Esc",
+                    index + 1,
+                    choices.len()
+                ),
+                cols,
+            );
+        }
         let note = if self.receipt.is_empty() {
-            "Enter: supplement  /next: new task  Esc: cancel"
+            "Enter: supplement  /next: new task  /thinking: effort  Esc: cancel"
         } else {
             &self.receipt
         };
+        Self::fit_line(note, cols)
+    }
+
+    fn status_frame(&self, cols: usize) -> String {
+        let applied = self.effort_applied.as_deref().unwrap_or("default");
+        let status = if self.task_status.is_empty() {
+            "running"
+        } else {
+            &self.task_status
+        };
+        let text = if self.effort_applied != self.effort_selected {
+            format!(
+                "Thinking: {applied} -> {} (next request) | {status}",
+                self.effort_label()
+            )
+        } else {
+            format!("Thinking: {applied} | {status}")
+        };
+        Self::fit_line(&text, cols)
+    }
+
+    fn fit_line(text: &str, cols: usize) -> String {
+        use crate::core::render_md::char_width;
         let mut width = 0;
-        note.chars()
+        text.chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
             .take_while(|&ch| {
                 width += char_width(ch);
@@ -1891,6 +2065,7 @@ struct LiveFooter {
     rows: usize,
     /// Previously reserved rows can become visible again when the window grows.
     stale_rows: Vec<usize>,
+    last_frame: Option<(usize, String, String, String)>,
 }
 
 impl LiveFooter {
@@ -1900,71 +2075,106 @@ impl LiveFooter {
             return None;
         }
         let rows = super::rows();
-        if rows < 5 {
+        if rows < 6 {
             return None;
         }
         let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let c = crate::theme::cursor();
-        // Reserve an acknowledgement row and a composer row, even when
-        // the output cursor was already at the terminal bottom.
+        // Reserve receipt, status and composer rows. Normal output scrolls
+        // only in the region above them.
         eprint!(
-            "\n\n{}{}{}{}",
-            c.up(2),
+            "\n\n\n{}{}{}{}",
+            c.up(3),
             c.save_position(),
-            c.scroll_region(rows - 2),
+            c.scroll_region(rows - 3),
             c.restore_position()
         );
         let _ = std::io::stderr().flush();
         Some(Self {
             rows,
             stale_rows: Vec::new(),
+            last_frame: None,
         })
     }
 
     fn draw(&mut self, input: &LiveInput) {
-        let (receipt, frame) = {
+        let cols = super::columns();
+        let (receipt, status, frame) = {
             let state = crate::core::sync::lock(&input.state);
-            let cols = super::columns();
-            (state.receipt_frame(cols), state.frame(cols))
+            (
+                state.receipt_frame(cols),
+                state.status_frame(cols),
+                state.frame(cols),
+            )
         };
         let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let c = crate::theme::cursor();
-        let rows = super::rows().max(5);
-        let margins = if self.rows != rows {
-            for old in [self.rows - 1, self.rows] {
-                if !self.stale_rows.contains(&old) {
-                    self.stale_rows.push(old);
+        let rows = super::rows().max(6);
+        let output_bottom = rows - 3;
+        #[cfg(windows)]
+        let cursor = crate::platform::console_cursor_position();
+        #[cfg(not(windows))]
+        let cursor: Option<(usize, usize)> = None;
+        let outside = cursor.is_some_and(|(row, _)| row > output_bottom);
+        let current_frame = (cols, receipt, status, frame);
+        if self.rows == rows && !outside && self.last_frame.as_ref() == Some(&current_frame) {
+            return;
+        }
+        let (_, receipt, status, frame) = &current_frame;
+        let mut margins = String::new();
+        if self.rows != rows || outside {
+            if self.rows != rows {
+                for old in [self.rows - 2, self.rows - 1, self.rows] {
+                    if !self.stale_rows.contains(&old) {
+                        self.stale_rows.push(old);
+                    }
                 }
+                self.rows = rows;
             }
-            self.rows = rows;
-            let mut repaint = c.scroll_region(rows - 2);
+            margins.push_str(&c.scroll_region(output_bottom));
             self.stale_rows.retain(|&old| {
-                if old < rows - 1 {
-                    repaint.push_str(&c.position(old, 1));
-                    repaint.push_str(c.clear_line);
+                if old <= output_bottom {
+                    margins.push_str(&c.position(old, 1));
+                    margins.push_str(c.clear_line);
                 }
                 old > rows
             });
-            repaint
+        }
+        let restore = if let Some((row, col)) = cursor {
+            if outside {
+                // If a native console's viewport moved, recover on a new
+                // output row. Never restore a cursor into the input area.
+                format!("{}\n", c.position(output_bottom, 1))
+            } else {
+                c.position(row, col.min(cols.max(1)))
+            }
         } else {
-            String::new()
+            c.restore_position().to_string()
         };
         let p = crate::theme::err();
-        eprint!(
-            "{}{}{margins}{}{}{}{receipt}{}{}{}{}{frame}{}{}",
+        let output = format!(
+            "{}{}{margins}{}{}{}{receipt}{}{}{}{}{status}{}{}{}{}{frame}{}{restore}",
             c.hide(),
             c.save_position(),
-            c.position(rows - 1, 1),
+            c.position(rows - 2, 1),
             c.clear_line,
             p.dim,
+            p.reset,
+            c.position(rows - 1, 1),
+            c.clear_line,
+            p.gray,
             p.reset,
             c.position(rows, 1),
             c.clear_line,
             p.bold,
             p.reset,
-            c.restore_position()
         );
-        let _ = std::io::stderr().flush();
+        // One write, with the same lock used by streamed output. In the live
+        // mode the ticker only publishes state; it never positions the cursor.
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(output.as_bytes());
+        let _ = stderr.flush();
+        self.last_frame = Some(current_frame);
     }
 }
 
@@ -1973,9 +2183,11 @@ impl Drop for LiveFooter {
         let _guard = crate::core::sync::lock(crate::theme::row_lock());
         let c = crate::theme::cursor();
         eprint!(
-            "{}{}{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}{}{}",
             c.save_position(),
             c.reset_scroll_region(),
+            c.position(super::rows().saturating_sub(2), 1),
+            c.clear_line,
             c.position(super::rows().saturating_sub(1), 1),
             c.clear_line,
             c.position(super::rows(), 1),
@@ -2016,8 +2228,11 @@ fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atom
         match term.escape_seq() {
             Some(Esc::FocusIn) => super::set_focused(true),
             Some(Esc::FocusOut) => super::set_focused(false),
-            None | Some(Esc::Alone | Esc::Key(27, _) | Esc::Key(99, 5)) => {
-                crate::core::http::request_interrupt()
+            Some(Esc::Key(99, 5)) => crate::core::http::request_interrupt(),
+            None | Some(Esc::Alone | Esc::Key(27, _)) => {
+                if !crate::core::sync::lock(&input.state).cancel_effort_picker() {
+                    crate::core::http::request_interrupt();
+                }
             }
             Some(Esc::PasteStart) => {
                 let mut bytes = Vec::new();
@@ -2046,6 +2261,10 @@ fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atom
             Some(key) => {
                 let mut state = crate::core::sync::lock(&input.state);
                 match key {
+                    Esc::Left if state.move_effort_picker(false) => {}
+                    Esc::Right if state.move_effort_picker(true) => {}
+                    Esc::Up if state.move_effort_picker(false) => {}
+                    Esc::Down if state.move_effort_picker(true) => {}
                     Esc::Left => state.left(),
                     Esc::Right => state.right(),
                     Esc::Home => state.cursor = 0,
@@ -2231,6 +2450,54 @@ mod tests {
         assert!(!crate::core::sync::lock(&input.state).accepting);
         assert_eq!(input.pop().as_deref(), Some("/thinking"));
         assert_eq!(input.take_draft().0, "unfinished draft");
+    }
+
+    #[test]
+    fn live_thinking_changes_are_local_controls_and_apply_at_request_boundary() {
+        let input = LiveInput::default();
+        input.begin_task();
+        input.configure_thinking(vec!["low".into(), "high".into()], Some("high".into()));
+        {
+            let mut state = crate::core::sync::lock(&input.state);
+            assert!(state.thinking_command("/thinking low"));
+            assert!(
+                state
+                    .status_frame(100)
+                    .contains("high -> low (next request)")
+            );
+            assert!(state.thinking_command("/thinking low"));
+            assert!(state.thinking_command("/thinking invalid"));
+            assert!(state.receipt.contains("Unsupported thinking level"));
+            assert!(state.pending.is_empty() && state.next_tasks.is_empty());
+        }
+        assert_eq!(input.take_effort(), Some(Some("low".into())));
+        assert_eq!(input.take_effort(), None);
+        assert_eq!(input.selected_effort(), Some("low".into()));
+        {
+            let mut state = crate::core::sync::lock(&input.state);
+            assert!(state.thinking_command("/thinking default"));
+        }
+        assert_eq!(input.take_effort(), Some(None));
+    }
+
+    #[test]
+    fn live_thinking_picker_preserves_draft_and_can_cancel() {
+        let input = LiveInput::default();
+        input.configure_thinking(vec!["low".into(), "high".into()], Some("low".into()));
+        {
+            let mut state = crate::core::sync::lock(&input.state);
+            state.insert("unfinished supplement");
+            assert!(state.thinking_command("/thinking"));
+            assert!(state.receipt_frame(100).contains("[low]"));
+            assert!(state.move_effort_picker(true));
+            assert!(state.cancel_effort_picker());
+            assert!(state.thinking_command("/thinking"));
+            assert!(state.move_effort_picker(true));
+            state.submit();
+            assert_eq!(state.draft, "unfinished supplement");
+        }
+        assert_eq!(input.take_effort(), Some(Some("high".into())));
+        assert!(input.pop().is_none());
     }
 
     #[test]
