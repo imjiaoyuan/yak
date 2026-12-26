@@ -1098,7 +1098,7 @@ fn background_compaction_summary_is_reused_when_due() {
             let mains = mains2.clone();
             let summaries_done = summaries_done2.clone();
             std::thread::spawn(move || {
-                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let body = loop {
@@ -1162,7 +1162,7 @@ fn background_compaction_summary_is_reused_when_due() {
                 };
                 let _ = c.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                         payload.len()
                     )
                     .as_bytes(),
@@ -2961,7 +2961,7 @@ fn applied_background_compaction_records_summary_usage_once() {
             let mains = mains2.clone();
             let summaries_done = summaries_done2.clone();
             std::thread::spawn(move || {
-                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let body = loop {
@@ -3030,7 +3030,7 @@ fn applied_background_compaction_records_summary_usage_once() {
                 };
                 let _ = c.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                         payload.len()
                     )
                     .as_bytes(),
@@ -3127,7 +3127,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
             let mains = mains2.clone();
             let summaries_done = summaries_done2.clone();
             std::thread::spawn(move || {
-                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let body = loop {
@@ -3166,7 +3166,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
                         });
                         let payload = format!("data: {end}\n\ndata: [DONE]\n\n");
                         format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                             payload.len()
                         )
                     } else {
@@ -3207,7 +3207,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
                         format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
                     };
                     format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                         payload.len()
                     )
                 };
@@ -3309,7 +3309,7 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
             let mains = mains2.clone();
             let done = done2.clone();
             std::thread::spawn(move || {
-                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let body = loop {
@@ -3359,7 +3359,7 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
                 };
                 let _ = c.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{payload}",
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                         payload.len()
                     )
                     .as_bytes(),
