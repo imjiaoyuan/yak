@@ -22,6 +22,29 @@ pub(super) struct OpenedSession {
     pub settings: AgentSettings,
 }
 
+fn resolve_thinking(
+    cli: Option<&str>,
+    configured: Option<&str>,
+    pinned: Option<Option<String>>,
+) -> Result<Option<String>, String> {
+    if let Some(level) = cli {
+        return crate::providers::parse_thinking_level(level);
+    }
+    if let Some(pinned) = pinned {
+        return Ok(pinned);
+    }
+    match configured {
+        Some(level) if crate::providers::is_valid_reasoning_level(level) => {
+            Ok(Some(level.to_string()))
+        }
+        Some(level) => {
+            eprintln!("Warning: invalid thinking '{level}' in config, ignored");
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
 pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, String> {
     let cwd: PathBuf = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd_str = cwd.display().to_string();
@@ -147,24 +170,25 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     // bare interactive start with none of those still opens the REPL: /model
     // lives there, and failing here would dead-end a fresh install before it
     // could pick a provider/model.
-    let mut model = match crate::providers::resolve_run_model(args, conv_model.clone(), &config) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            let bare_interactive = mode == Mode::Interactive
-                && args.opt(&["model"]).is_none()
-                && std::env::var_os("YAK_MODEL").is_none()
-                && conv_model.is_none();
-            if !bare_interactive {
-                return Err(e);
+    let (mut model, pin_thinking) =
+        match crate::providers::resolve_run_model(args, conv_model.clone(), &config) {
+            Ok(run) => (Some(run.model), run.pin_thinking),
+            Err(e) => {
+                let bare_interactive = mode == Mode::Interactive
+                    && args.opt(&["model"]).is_none()
+                    && std::env::var_os("YAK_MODEL").is_none()
+                    && conv_model.is_none();
+                if !bare_interactive {
+                    return Err(e);
+                }
+                eprintln!(
+                    "{}no model configured — use /model to pick one{}",
+                    crate::theme::err().dim,
+                    crate::theme::err().reset
+                );
+                (None, None)
             }
-            eprintln!(
-                "{}no model configured — use /model to pick one{}",
-                crate::theme::err().dim,
-                crate::theme::err().reset
-            );
-            None
-        }
-    };
+        };
 
     // --approval allow: the unattended answer for approval prompts (a
     // subagent child has no terminal to answer one). Only the ask layer is
@@ -208,24 +232,14 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         eprintln!("Warning: {warning}");
     }
 
-    // reasoning effort: CLI > the stored global; invalid values are a hard
-    // error on the CLI and a warning from config
-    let thinking: Option<String> = match args.opt(&["thinking"]) {
-        Some(level) => crate::providers::parse_thinking_level(level)?,
-        None => {
-            let level = settings.default_thinking.clone();
-            match level.as_deref() {
-                Some(level) if crate::providers::is_valid_reasoning_level(level) => {
-                    Some(level.to_string())
-                }
-                Some(level) => {
-                    eprintln!("Warning: invalid thinking '{level}' in config, ignored");
-                    None
-                }
-                None => None,
-            }
-        }
-    };
+    // reasoning effort: CLI > directory pin (when it supplied the model) >
+    // the stored global; invalid CLI values are a hard error, invalid config
+    // values warn once and fall back to the model default
+    let thinking = resolve_thinking(
+        args.opt(&["thinking"]),
+        settings.default_thinking.as_deref(),
+        pin_thinking,
+    )?;
 
     // extensions: the background connect from the top joins here. A failed
     // extension warns and mounts nothing, never aborting the session. The
@@ -348,4 +362,43 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         attachments,
         settings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_thinking_priority_is_cli_then_directory_pin_then_configured() {
+        assert_eq!(
+            resolve_thinking(Some("low"), Some("high"), Some(Some("xhigh".into()))).unwrap(),
+            Some("low".into())
+        );
+        assert_eq!(
+            resolve_thinking(None, Some("high"), Some(Some("minimal".into()))).unwrap(),
+            Some("minimal".into())
+        );
+        // an explicit model default in the directory pin beats the global
+        assert_eq!(
+            resolve_thinking(None, Some("high"), Some(None)).unwrap(),
+            None
+        );
+        // a legacy pin (no thinking field) leaves the configured default alone
+        assert_eq!(
+            resolve_thinking(None, Some("high"), None).unwrap(),
+            Some("high".into())
+        );
+        // CLI off clears even a pinned level; an invalid CLI level fails loudly
+        assert_eq!(
+            resolve_thinking(Some("off"), None, Some(Some("high".into()))).unwrap(),
+            None
+        );
+        assert!(resolve_thinking(Some("extreme"), None, None).is_err());
+    }
+
+    #[test]
+    fn a_malformed_configured_thinking_level_is_ignored() {
+        assert_eq!(resolve_thinking(None, Some("extreme"), None).unwrap(), None);
+        assert_eq!(resolve_thinking(None, None, None).unwrap(), None);
+    }
 }

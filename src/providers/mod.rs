@@ -254,16 +254,28 @@ pub fn resolve_model_by_id(query: &str) -> Result<ResolvedModel, String> {
     resolve_model_tail(&cfg, query, |p| cfg.api_key(p))
 }
 
-/// The per-path model pin: `~/.yak/extensions/model_pin/pins.json`, `{"<dir>":
-/// "provider/model"}` with absolute paths as keys. The longest matching
-/// prefix of cwd wins (a pin on `~/work/a` covers `~/work/a/sub`); the
-/// model itself must still resolve, and one that does not is dropped with
-/// a warning — a stale pin must not dead-end every yak started under its
-/// path. Written by the `model_pin` example extension, which records the
-/// model every task runs on; the core only reads this table.
-pub(crate) fn path_pinned_model(cfg: &crate::core::config::Config) -> Option<String> {
+/// One directory pin: the model plus an optional thinking override. The
+/// thinking field distinguishes a legacy/omitted record (`None`, keep the
+/// configured default) from an explicit model default (`Some(None)`) or a
+/// selected level (`Some(Some("high"))`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PathPin {
+    pub model: String,
+    pub thinking: Option<Option<String>>,
+}
+
+/// The per-path pin: `~/.yak/extensions/model_pin/pins.json`, with absolute
+/// paths as keys and either a legacy `"provider/model"` string or
+/// `{"model": "provider/model", "thinking": "high"}`. The longest matching
+/// prefix of cwd wins (a pin on `~/work/a` covers `~/work/a/sub`); the model
+/// itself must still resolve, and one that does not is dropped with a
+/// warning — a stale pin must not dead-end every yak started under its path.
+/// Written by the `model_pin` example extension, which records the model and
+/// effective thinking depth every task runs on; the core only reads this
+/// table.
+pub(crate) fn path_pinned(cfg: &crate::core::config::Config) -> Option<PathPin> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    path_pinned_model_at(cfg, &user_pins_path(), &cwd)
+    path_pinned_at(cfg, &user_pins_path(), &cwd)
 }
 
 fn user_pins_path() -> std::path::PathBuf {
@@ -279,13 +291,13 @@ fn user_pins_path() -> std::path::PathBuf {
 }
 
 /// The testable body: an explicit pins file and cwd instead of the
-/// process's. Reads one flat `{dir: model}` object; a malformed file warns
-/// and reads as empty rather than dead-ending every start under it.
-fn path_pinned_model_at(
+/// process's. Reads a flat `{dir: model-or-object}` table; a malformed file
+/// warns and reads as empty rather than dead-ending every start under it.
+fn path_pinned_at(
     cfg: &crate::core::config::Config,
     pins_path: &std::path::Path,
     cwd: &std::path::Path,
-) -> Option<String> {
+) -> Option<PathPin> {
     let text = std::fs::read_to_string(pins_path).ok()?;
     let root: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| {
         eprintln!("Warning: cannot parse {}: {e}", pins_path.display());
@@ -294,9 +306,9 @@ fn path_pinned_model_at(
     let pins = root.as_object()?;
     // longest matching prefix: the closest pin to cwd wins. Prefix match is
     // by component, so /a/bc never matches a pin on /a/b
-    let mut hit: Option<(usize, String)> = None;
-    for (dir, model) in pins {
-        let Some(model) = model.as_str() else {
+    let mut hit: Option<(usize, PathPin)> = None;
+    for (dir, value) in pins {
+        let Some(pin) = parse_path_pin(value, dir, pins_path) else {
             continue;
         };
         let base = std::path::Path::new(dir);
@@ -305,27 +317,88 @@ fn path_pinned_model_at(
         }
         let depth = base.components().count();
         if hit.as_ref().is_none_or(|(best, _)| depth > *best) {
-            hit = Some((depth, model.to_string()));
+            hit = Some((depth, pin));
         }
     }
-    let (_, model) = hit?;
-    let resolves = cfg.resolve_model(&model).ok().flatten().is_some();
+    let (_, pin) = hit?;
+    let resolves = cfg.resolve_model(&pin.model).ok().flatten().is_some();
     if !resolves {
         eprintln!(
-            "Warning: pinned model '{model}' for {} in {} does not resolve, ignoring it",
+            "Warning: pinned model '{}' for {} in {} does not resolve, ignoring it",
+            pin.model,
             cwd.display(),
             pins_path.display()
         );
         return None;
     }
-    Some(model)
+    Some(pin)
+}
+
+fn parse_path_pin(
+    value: &serde_json::Value,
+    dir: &str,
+    pins_path: &std::path::Path,
+) -> Option<PathPin> {
+    match value {
+        serde_json::Value::String(model) => Some(PathPin {
+            model: model.clone(),
+            thinking: None,
+        }),
+        serde_json::Value::Object(entry) => {
+            let Some(model) = entry.get("model").and_then(serde_json::Value::as_str) else {
+                eprintln!(
+                    "Warning: pin for {dir} in {} has no string model; ignoring it",
+                    pins_path.display()
+                );
+                return None;
+            };
+            let thinking = match entry.get("thinking") {
+                None => None,
+                Some(serde_json::Value::Null) => Some(None),
+                Some(serde_json::Value::String(raw))
+                    if matches!(raw.as_str(), "" | "off" | "default") =>
+                {
+                    Some(None)
+                }
+                Some(serde_json::Value::String(raw)) if is_valid_reasoning_level(raw) => {
+                    Some(Some(raw.clone()))
+                }
+                Some(other) => {
+                    eprintln!(
+                        "Warning: pinned thinking {other} for {dir} in {} is invalid; using the configured default",
+                        pins_path.display()
+                    );
+                    None
+                }
+            };
+            Some(PathPin {
+                model: model.to_string(),
+                thinking,
+            })
+        }
+        other => {
+            eprintln!(
+                "Warning: pin for {dir} in {} must be a model string or object, not {other}; ignoring it",
+                pins_path.display()
+            );
+            None
+        }
+    }
+}
+
+/// The resolved startup model plus the directory pin's thinking override
+/// when that pin supplied the model (`None` when a flag, environment,
+/// session or project/default model won).
+pub struct ResolvedRun {
+    pub model: ResolvedModel,
+    pub pin_thinking: Option<Option<String>>,
 }
 
 pub fn resolve_run_model(
     args: &crate::core::args::ParsedArgs,
     context: Option<String>,
     cfg: &crate::core::config::Config,
-) -> Result<ResolvedModel, String> {
+) -> Result<ResolvedRun, String> {
     let stored_default = cfg.default_model.clone().filter(|m| {
         let resolves = cfg.resolve_model(m).ok().flatten().is_some();
         if !resolves {
@@ -333,19 +406,29 @@ pub fn resolve_run_model(
         }
         resolves
     });
-    let query = args
+    let mut pin_thinking = None;
+    let direct = args
         .opt(&["model"])
         .map(str::to_string)
         .or_else(|| std::env::var("YAK_MODEL").ok())
-        .or(context)
-        .or_else(|| path_pinned_model(cfg))
-        .or_else(|| project_default_model(cfg))
-        .or(stored_default);
-    let Some(query) = query else {
-        return Err(
-            "No default model configured. Run `yak` and use /model (or edit config.json), or pass -m."
-                .to_string(),
-        );
+        .or(context);
+    let query = match direct {
+        Some(query) => query,
+        None => match path_pinned(cfg) {
+            Some(pin) => {
+                pin_thinking = pin.thinking;
+                pin.model
+            }
+            None => match project_default_model(cfg).or(stored_default) {
+                Some(query) => query,
+                None => {
+                    return Err(
+                        "No default model configured. Run `yak` and use /model (or edit config.json), or pass -m."
+                            .to_string(),
+                    );
+                }
+            },
+        },
     };
     let cli_key = args.opt(&["key"]).map(str::to_string);
     let mut model =
@@ -363,7 +446,10 @@ pub fn resolve_run_model(
     if model.options.iter().any(|(k, _)| k == "context_window") {
         model.context_window = ResolvedModel::take_context_window(&mut model.options)?;
     }
-    Ok(model)
+    Ok(ResolvedRun {
+        model,
+        pin_thinking,
+    })
 }
 
 /// The project-tier model override: `models.default` off the nearest

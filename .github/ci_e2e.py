@@ -132,6 +132,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             seen["last_prompt"] = prompt_of(messages)
             seen["last_messages"] = messages
             seen.setdefault("prompts", []).append(prompt_of(messages))
+        if body.get("model") in ("m-pin", "m-other"):
+            # model_pin lane: record the model and effort the request carries
+            seen.setdefault("pin_bodies", []).append({
+                "model": body.get("model"),
+                "effort": body.get("reasoning_effort"),
+            })
+            self.sse([
+                {"choices": [{"index": 0, "delta": {"content": "pin ok"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ])
+            return
         if body.get("model") == "m-wtw":
             # worktree-writer child: one write whose content comes from the
             # task text ("write: X" → the file says "from X"), so two
@@ -1527,10 +1538,63 @@ def main():
         assert "queried" in q.stdout + q.stderr, f"final answer missing: {(q.stdout + q.stderr)[-300:]!r}"
     seen["data_lane"] = False
 
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    # model_pin lane: one task records the directory's model and effective
+    # effort; the next start in that directory uses both over the global
+    # default, including the effort pinned as a pin object
+    pin_root = tempfile.mkdtemp()
+    pin_user = os.path.join(pin_root, "user")
+    pin_work = os.path.join(pin_root, "work")
+    os.makedirs(os.path.join(pin_user, "extensions"))
+    os.makedirs(pin_work)
+    with open(os.path.join(pin_user, "config.json"), "w") as f:
+        json.dump({
+            "providers": {"mock-pin": {
+                "kind": "openai-compat",
+                "base_url": f"http://127.0.0.1:{PORT}/v1",
+                "api_key": "sk-ci",
+                "models": ["m-pin", "m-other"],
+            }},
+            "models": {"default": "mock-pin/m-other", "thinking": "low"},
+        }, f)
+    pin_plugin = os.path.join(pin_user, "extensions", "model_pin.py")
+    shutil.copy2(os.path.join(root, "extensions", "model_pin.py"), pin_plugin)
+    if sys.platform != "win32":
+        os.chmod(pin_plugin, 0o755)
+    pin_env = dict(env, YAK_USER_PATH=pin_user)
+    seen["pin_bodies"] = []
+    first_pin = run([binary, "--no-session", "-m", "mock-pin/m-pin",
+                     "--thinking", "high", "pin high"],
+                    pin_env, cwd=pin_work, stdin=subprocess.DEVNULL)
+    assert first_pin.returncode == 0, \
+        f"model_pin first task rc={first_pin.returncode} err={first_pin.stderr[-800:]}"
+    pins_path = os.path.join(pin_user, "extensions", "model_pin", "pins.json")
+    expected_pin = {"model": "mock-pin/m-pin", "thinking": "high"}
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            with open(pins_path, encoding="utf-8") as f:
+                pins = json.load(f)
+            if pins and all(v == expected_pin for v in pins.values()):
+                break
+        except (OSError, json.JSONDecodeError):
+            pass
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"model_pin did not write the thinking pin: {pins_path}")
+    second_pin = run([binary, "--no-session", "use pinned effort"],
+                     pin_env, cwd=pin_work, stdin=subprocess.DEVNULL)
+    assert second_pin.returncode == 0, \
+        f"model_pin second task rc={second_pin.returncode} err={second_pin.stderr[-800:]}"
+    bodies = seen.get("pin_bodies") or []
+    assert bodies and bodies[-1]["model"] == "m-pin" \
+        and bodies[-1]["effort"] == "high", \
+        f"pinned model/effort not applied: {bodies!r}"
+
     # the reference-template lane: the node template in extensions speaks the
     # protocol natively (initialize -> advertised tools), so the reference-style
     # extensions can ride the same host
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # Verify the shipped status extension, rather than a test-only Rust replica.
     status_context = {"model": "mock/m", "thread": "status-probe", "usage": {
         "input": 1000, "output": 20, "cached": 960}, "last_usage": {

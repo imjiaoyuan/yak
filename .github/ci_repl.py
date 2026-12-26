@@ -64,6 +64,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         seen["last_model"] = body.get("model")
         seen["last_auth"] = self.headers.get("Authorization")
+        seen["last_effort"] = body.get("reasoning_effort")
         msgs = body.get("messages", [])
         if msgs:
             # the agent appends a volatile `<context>…</context>` budget note
@@ -322,17 +323,21 @@ def model_default_lane(binary, env):
                 read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
                 assert seen["last_model"] == "new-flash", "the current session must switch too"
                 if enabled:
+                    expected_pin = {"model": "mock/new-flash", "thinking": None}
                     deadline = time.monotonic() + 3
                     while time.monotonic() < deadline:
                         try:
                             with open(pins_path) as f:
-                                if json.load(f).get(work) == "mock/new-flash":
+                                if json.load(f).get(work) == expected_pin:
                                     break
                         except json.JSONDecodeError:
                             pass  # the extension may be finishing its write
                         time.sleep(0.05)
                     else:
-                        raise AssertionError("the extension did not remember the task's model")
+                        with open(pins_path) as f:
+                            got = json.load(f).get(work)
+                        raise AssertionError(
+                            f"the extension did not remember model and thinking: {got!r}")
                 else:
                     with open(pins_path, "rb") as f:
                         assert f.read() == original_pins, "without the extension, tasks must not write pins"
@@ -356,6 +361,78 @@ def model_default_lane(binary, env):
                                      capture_output=True, text=True, timeout=15)
                 assert run.returncode == 0, run.stderr
                 assert seen["last_model"] == expected, (enabled, directory, expected, seen["last_model"])
+
+
+def thinking_command_lane(binary, env):
+    """The thinking plugin's /thinking command rides the host action plane:
+    a level sets the session and saves the default, bare opens the picker,
+    and off clears the saved default."""
+    with tempfile.TemporaryDirectory(prefix="yak-thinking-lane-") as root:
+        user = os.path.join(root, "user")
+        work = os.path.join(root, "work")
+        os.makedirs(os.path.join(user, "extensions"))
+        os.makedirs(work)
+        config_path = os.path.join(user, "config.json")
+        with open(config_path, "w") as f:
+            json.dump({
+                "providers": {"mock": {
+                    "kind": "openai-compat",
+                    "base_url": f"http://127.0.0.1:{PORT}/v1",
+                    "api_key": "local-key", "models": ["m-a"],
+                }},
+                "models": {"default": "mock/m-a", "thinking": "low"},
+            }, f)
+        source = os.path.join(os.path.dirname(__file__), "..", "extensions", "thinking.py")
+        target = os.path.join(user, "extensions", "thinking.py")
+        shutil.copy2(source, target)
+        os.chmod(target, 0o755)
+        child_env = dict(env, YAK_USER_PATH=user)
+        seen.clear()
+        OUT.clear()
+        OUT_DONE.clear()
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(work)
+            os.execve(binary, [binary], child_env)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        threading.Thread(target=drain_reader, args=(fd,), daemon=True).start()
+        try:
+            read_until(fd, rb">")
+            OUT.clear()
+            send(fd, b"/thinking high\r")
+            read_until(fd, rb"thinking \xe2\x86\x92 high")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb">(?:\x1b\[[0-9;]*m)* ")
+            with open(config_path) as f:
+                assert json.load(f)["models"]["thinking"] == "high"
+            OUT.clear()
+            send(fd, b"verify high\r")
+            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            assert seen["last_effort"] == "high", seen["last_effort"]
+
+            OUT.clear()
+            send(fd, b"/thinking off\r")
+            read_until(fd, rb"thinking \xe2\x86\x92 model default")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 model default", rb">(?:\x1b\[[0-9;]*m)* ")
+            with open(config_path) as f:
+                assert "thinking" not in json.load(f)["models"]
+            OUT.clear()
+            send(fd, b"verify off\r")
+            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            assert seen["last_effort"] is None, seen["last_effort"]
+        finally:
+            send(fd, b"/exit\r")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    assert os.waitstatus_to_exitcode(status) == 0, status
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            OUT_DONE.wait(2)
+            os.close(fd)
 
 
 def resume_picker_lane(binary, work, env):
@@ -867,6 +944,7 @@ def main():
     resume_picker_lane(binary, work, env)
     hand_edited_provider_lane(binary, work, env)
     model_default_lane(binary, env)
+    thinking_command_lane(binary, env)
     print("repl pty smoke passed")
     return 0
 

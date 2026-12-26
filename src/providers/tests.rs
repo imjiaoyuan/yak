@@ -401,18 +401,21 @@ fn the_closest_path_pin_wins() {
     )
     .unwrap();
     assert_eq!(
-        path_pinned_model_at(&cfg, &pins, &dir.join("work/a/deep/src")),
-        Some("p/m2".to_string())
+        path_pinned_at(&cfg, &pins, &dir.join("work/a/deep/src")),
+        Some(PathPin {
+            model: "p/m2".to_string(),
+            thinking: None,
+        })
     );
     assert_eq!(
-        path_pinned_model_at(&cfg, &pins, &dir.join("work/b")),
-        Some("p/m1".to_string())
+        path_pinned_at(&cfg, &pins, &dir.join("work/b")),
+        Some(PathPin {
+            model: "p/m1".to_string(),
+            thinking: None,
+        })
     );
     // outside every pin: nothing
-    assert_eq!(
-        path_pinned_model_at(&cfg, &pins, &dir.join("elsewhere")),
-        None
-    );
+    assert_eq!(path_pinned_at(&cfg, &pins, &dir.join("elsewhere")), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -427,7 +430,7 @@ fn path_pins_match_by_component_not_bytes() {
     )
     .unwrap();
     // /a/bc is a sibling, not a child, of /a/b
-    assert_eq!(path_pinned_model_at(&cfg, &pins, &dir.join("a/bc")), None);
+    assert_eq!(path_pinned_at(&cfg, &pins, &dir.join("a/bc")), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -441,7 +444,123 @@ fn an_unresolvable_path_pin_is_dropped() {
         serde_json::json!({dir.display().to_string(): "ghost/nope"}).to_string(),
     )
     .unwrap();
-    assert_eq!(path_pinned_model_at(&cfg, &pins, &dir), None);
+    assert_eq!(path_pinned_at(&cfg, &pins, &dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pin_objects_carry_thinking_and_legacy_strings_stay_model_only() {
+    let cfg = crate::core::config::Config {
+        providers: [(
+            "p".to_string(),
+            crate::core::config::Provider {
+                kind: "openai".to_string(),
+                base_url: "https://p.test/v1".to_string(),
+                api_key: None,
+                models: vec!["m1".to_string()],
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let dir = crate::core::testutil::scratch_dir("pins-thinking");
+    let pins = dir.join("model-pins.json");
+    std::fs::write(
+        &pins,
+        serde_json::json!({
+            dir.join("high").display().to_string(): {"model": "p/m1", "thinking": "high"},
+            dir.join("legacy").display().to_string(): "p/m1",
+            dir.join("missing").display().to_string(): {"model": "p/m1"},
+            dir.join("default-null").display().to_string(): {"model": "p/m1", "thinking": null},
+            dir.join("default-word").display().to_string(): {"model": "p/m1", "thinking": "default"},
+            dir.join("off").display().to_string(): {"model": "p/m1", "thinking": "off"},
+            dir.join("invalid").display().to_string(): {"model": "p/m1", "thinking": "extreme"},
+            dir.join("bad-model").display().to_string(): {"thinking": "high"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let pin = |name: &str| path_pinned_at(&cfg, &pins, &dir.join(name));
+    assert_eq!(
+        pin("high"),
+        Some(PathPin {
+            model: "p/m1".into(),
+            thinking: Some(Some("high".into())),
+        })
+    );
+    assert_eq!(
+        pin("legacy"),
+        Some(PathPin {
+            model: "p/m1".into(),
+            thinking: None,
+        })
+    );
+    assert_eq!(
+        pin("missing"),
+        Some(PathPin {
+            model: "p/m1".into(),
+            thinking: None,
+        })
+    );
+    for name in ["default-null", "default-word", "off"] {
+        assert_eq!(
+            pin(name),
+            Some(PathPin {
+                model: "p/m1".into(),
+                thinking: Some(None),
+            }),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        pin("invalid"),
+        Some(PathPin {
+            model: "p/m1".into(),
+            thinking: None,
+        })
+    );
+    assert_eq!(pin("bad-model"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_deeper_pin_shadows_the_ancestors_thinking_too() {
+    let cfg = crate::core::config::Config {
+        providers: [(
+            "p".to_string(),
+            crate::core::config::Provider {
+                kind: "openai".to_string(),
+                base_url: "https://p.test/v1".to_string(),
+                api_key: None,
+                models: vec!["m1".to_string()],
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let dir = crate::core::testutil::scratch_dir("pins-thinking-nested");
+    let pins = dir.join("model-pins.json");
+    std::fs::write(
+        &pins,
+        serde_json::json!({
+            dir.join("work").display().to_string(): {"model": "p/m1", "thinking": "low"},
+            dir.join("work/a").display().to_string(): {"model": "p/m1", "thinking": "xhigh"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        path_pinned_at(&cfg, &pins, &dir.join("work/a/src")).map(|pin| pin.thinking),
+        Some(Some(Some("xhigh".into())))
+    );
+    assert_eq!(
+        path_pinned_at(&cfg, &pins, &dir.join("work/b")).map(|pin| pin.thinking),
+        Some(Some(Some("low".into())))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

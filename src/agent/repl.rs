@@ -1031,6 +1031,21 @@ fn command_reply_text(reply: &serde_json::Value) -> String {
     }
 }
 
+/// An extension command's `action: "thinking"` reply. `Ok(None)` asks the
+/// host to open its picker; `Ok(Some(level))` carries an explicit level
+/// (`None` inside means the model default from `/thinking off`).
+fn thinking_action_level(reply: &serde_json::Value) -> Result<Option<Option<String>>, String> {
+    match reply.get("level") {
+        None => Ok(None),
+        Some(serde_json::Value::String(raw)) => {
+            crate::providers::parse_thinking_level(raw).map(Some)
+        }
+        Some(other) => Err(format!(
+            "extension thinking action level must be a string, not {other}"
+        )),
+    }
+}
+
 fn repl_command(
     session: &mut Session,
     settings: &mut crate::agent::settings::AgentSettings,
@@ -1148,9 +1163,8 @@ fn repl_command(
                 let context = command_context(session);
                 match ext.run_command(name, arg, Some(&context)) {
                     Ok(reply) => {
-                        if reply.get("action").and_then(serde_json::Value::as_str)
-                            == Some("compact")
-                        {
+                        let action = reply.get("action").and_then(serde_json::Value::as_str);
+                        if action == Some("compact") {
                             let focus = reply
                                 .get("focus")
                                 .and_then(serde_json::Value::as_str)
@@ -1158,6 +1172,30 @@ fn repl_command(
                                 .map(str::to_string);
                             if let Err(e) = session.compact_manual(focus.as_deref()) {
                                 eprintln!("Error: {e}");
+                            }
+                        } else if action == Some("thinking") {
+                            let selected = match thinking_action_level(&reply) {
+                                Ok(Some(level)) => Some(level),
+                                Ok(None) => crate::commands::models::thinking_picker(
+                                    session.thinking.as_deref(),
+                                ),
+                                Err(e) => {
+                                    eprintln!("Error: {e}");
+                                    return false;
+                                }
+                            };
+                            if let Some(thinking) = selected {
+                                session.thinking = thinking;
+                                session.refresh_extension_context();
+                                if let Err(e) = crate::core::config::try_set_default_thinking(
+                                    session.thinking.as_deref(),
+                                ) {
+                                    eprintln!("Warning: could not save thinking: {e}");
+                                }
+                                eprintln!(
+                                    "thinking → {}",
+                                    session.thinking.as_deref().unwrap_or("model default")
+                                );
                             }
                         } else if let Some(task) =
                             reply.get("task").and_then(serde_json::Value::as_str)
@@ -1230,6 +1268,20 @@ mod tests {
         );
         let json = command_reply_text(&serde_json::json!({"a": 1}));
         assert_eq!(json, "{\n  \"a\": 1\n}");
+    }
+
+    #[test]
+    fn extension_thinking_action_accepts_levels_and_requests_the_picker() {
+        let absent = serde_json::json!({"action": "thinking"});
+        assert_eq!(thinking_action_level(&absent), Ok(None));
+        let high = serde_json::json!({"action": "thinking", "level": "high"});
+        assert_eq!(thinking_action_level(&high), Ok(Some(Some("high".into()))));
+        let off = serde_json::json!({"action": "thinking", "level": "off"});
+        assert_eq!(thinking_action_level(&off), Ok(Some(None)));
+        let invalid = serde_json::json!({"action": "thinking", "level": "extreme"});
+        assert!(thinking_action_level(&invalid).is_err());
+        let wrong = serde_json::json!({"action": "thinking", "level": 3});
+        assert!(thinking_action_level(&wrong).is_err());
     }
 
     #[test]
