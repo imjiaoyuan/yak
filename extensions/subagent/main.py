@@ -1032,16 +1032,9 @@ def run_child(binary, agent, prompt, label, depth, isolate=False, merge_lock=Non
 # team mode — resident teammates over `yak --rpc`
 #
 # A teammate is a long-lived child process driven by the rpc protocol: we
-# write one command per stdin line (steer for everything: while the teammate
-# runs it joins its current round, while it is idle the child itself turns it
-# into the next task), and a reader thread per teammate parses its stdout.
-# The final answer of each run arrives as the --json-shaped `result` event;
-# `steer`/`prompt` answer immediately with a disposition we do not need.
-# Busy tracking is a counter of runs we still owe a result for: an idle-send
-# starts one run (+1), a mid-run steer rides the run already being counted.
-# Both races self-correct: a steer that lands on a just-idle teammate becomes
-# its own run and its result lands when expected is already 0, and a steer
-# that rides a run we thought finished is decremented by that run's result.
+# write prompt when idle and steer while running. The reader accounts for
+# actual acknowledgements, so racing completion cannot silently lose a message
+# or inflate the count of expected results.
 _TEAM = {}
 _TEAM_LOCK = threading.RLock()
 _TEAM_SEQ = [0]
@@ -1107,24 +1100,33 @@ def team_register(session_thread, name, entry):
 
 
 def _mate_send(mate, message):
-    """One steer frame to a teammate; returns (accepted, was_idle, why_not)."""
+    """Submit one message and wait for its RPC acknowledgement."""
     with _TEAM_LOCK:
         idle = not mate["busy"]
-        frame = json.dumps({"id": "m%d" % _TEAM_SEQ[0], "type": "steer", "message": message})
+        ident = "m%d" % _TEAM_SEQ[0]
         _TEAM_SEQ[0] += 1
+        kind = "prompt" if idle else "steer"
+        frame = json.dumps({"id": ident, "type": kind, "message": message})
+        ready = threading.Event()
+        response = {}
+        mate["acks"][ident] = (ready, response)
     try:
         with _TEAM_IO:
             mate["proc"].stdin.write(frame + "\n")
             mate["proc"].stdin.flush()
+        if not ready.wait(10):
+            return False, idle, "timed out waiting for teammate acknowledgement"
+        if not response.get("success"):
+            return False, idle, response.get("error") or "teammate rejected the message"
+        with _TEAM_LOCK:
+            mate["last_activity"] = first_line(message)
+        return True, response.get("data", {}).get("disposition") == "started", None
     except (OSError, ValueError):
         mate["alive"] = False
         return False, idle, "teammate %s is gone (its process exited)" % mate["name"]
-    with _TEAM_LOCK:
-        if idle:
-            mate["busy"] = True
-            mate["expected"] += 1
-        mate["last_activity"] = first_line(message)
-    return True, idle, None
+    finally:
+        with _TEAM_LOCK:
+            mate["acks"].pop(ident, None)
 
 
 def _mate_reader(mate):
@@ -1138,7 +1140,17 @@ def _mate_reader(mate):
         except ValueError:
             continue
         kind = event.get("type")
-        if kind == "session":
+        if kind == "response":
+            with _TEAM_LOCK:
+                ack = mate["acks"].get(event.get("id"))
+                if ack:
+                    ready, response = ack
+                    response.update(event)
+                    if event.get("success") and event.get("data", {}).get("disposition") == "started":
+                        mate["expected"] += 1
+                        mate["busy"] = True
+                    ready.set()
+        elif kind == "session":
             mate["thread"] = event.get("thread")
         elif kind == "tool_start":
             mate["last_activity"] = "%s: %s" % (event.get("name"), first_line(event.get("preview", "")))
@@ -1235,6 +1247,7 @@ def team_spawn(args, agents, depth, session_thread):
         "proc": None,
         "busy": False,
         "expected": 0,
+        "acks": {},
         "alive": True,
         "thread": None,
         "last_text": "",

@@ -162,5 +162,41 @@ class RegistryConcurrencyTests(RegistryFixture):
         self.assertEqual(set(self.members()), expected)
 
 
+
+class TeammateSteeringTests(unittest.TestCase):
+    def test_idle_prompt_and_live_steer_use_acknowledged_dispositions(self):
+        import queue
+        from types import SimpleNamespace
+
+        output = queue.Queue()
+        commands = []
+
+        class Wire:
+            def write(self, line):
+                command = json.loads(line)
+                commands.append(command["type"])
+                disposition = "started" if command["type"] == "prompt" else "queued"
+                output.put(json.dumps({"type": "response", "id": command["id"],
+                    "success": True, "data": {"disposition": disposition}}))
+
+            def flush(self):
+                pass
+
+        mate = {"proc": SimpleNamespace(stdin=Wire(), stdout=iter(output.get, None)),
+                "busy": False, "expected": 0, "acks": {}, "name": "probe", "alive": True}
+        reader = threading.Thread(target=SUB._mate_reader, args=(mate,), daemon=True)
+        reader.start()
+        try:
+            self.assertEqual(SUB._mate_send(mate, "first"), (True, True, None))
+            self.assertEqual(SUB._mate_send(mate, "supplement"), (True, False, None))
+            self.assertEqual(commands, ["prompt", "steer"])
+            self.assertEqual(mate["expected"], 1)
+            self.assertTrue(mate["busy"])
+        finally:
+            output.put(None)
+            reader.join(timeout=5)
+            self.assertFalse(reader.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()
