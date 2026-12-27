@@ -78,10 +78,9 @@ impl ToolOutput {
 /// Cap on previewed diff rows; the block folds beyond this.
 const DIFF_MAX_LINES: usize = 30;
 
-/// Print a diff block from `change_hunks` under a `$` action line: wrapped
-/// to the terminal: additions green, deletions red, hunk headers and
-/// context gray.
-pub(crate) fn print_diff_block(diff: &str) {
+/// Append a diff block under a `$` action line: wrapped to the terminal,
+/// additions default, deletions gray, hunk headers and context dim.
+fn push_diff_block(out: &mut String, diff: &str) {
     let width = crate::term::columns().max(20);
     let p = crate::theme::err();
     for line in diff.split('\n') {
@@ -93,7 +92,8 @@ pub(crate) fn print_diff_block(diff: &str) {
             Some('-') => format!("{}  {wrapped}{}", p.diff_del, p.reset),
             _ => format!("{}  {wrapped}{}", p.diff_ctx, p.reset),
         };
-        eprintln!("{styled}");
+        out.push_str(&styled);
+        out.push('\n');
     }
 }
 
@@ -342,13 +342,17 @@ pub(crate) fn print_action_line(verb: &str, preview: &str, diff: Option<&str>) {
     let wrapped = crate::core::render_md::wrap_plain(preview, width.saturating_sub(vis), 2);
     // same shape as the tool activity line: bold $, the command in green
     let p = crate::theme::err();
-    eprintln!(
-        "{}${} {verb} {}{}{}{}",
+    let mut out = format!(
+        "{}${} {verb} {}{}{}{}\n",
         p.bold, p.reset, p.bold, p.green, wrapped, p.reset
     );
     if let Some(diff) = diff {
-        print_diff_block(diff);
+        push_diff_block(&mut out, diff);
     }
+    // While the inline footer is active, route chrome through the live
+    // writer so it erases, advances and repaints the composer around the
+    // new content instead of leaving stale cursor tracking behind.
+    crate::term::live::write_stderr(&out);
 }
 
 /// Print one tool-output block to stderr: each line wrapped to the terminal
@@ -358,23 +362,27 @@ pub(crate) fn print_action_line(verb: &str, preview: &str, diff: Option<&str>) {
 pub(crate) fn print_output_block(text: &str) {
     let width = crate::term::columns().max(20);
     let p = crate::theme::err();
+    let mut out = String::new();
     for line in text.lines() {
         let wrapped = crate::core::render_md::wrap_block(line, width, 2);
-        eprintln!("{}{wrapped}{}", p.gray, p.reset);
+        out.push_str(&format!("{}{wrapped}{}\n", p.gray, p.reset));
     }
+    crate::term::live::write_stderr(&out);
 }
 
 /// Shared final-result chrome for live execution and stored history replay.
 pub(crate) fn print_result_block(summary: &str, is_error: bool) {
     if is_error {
         let p = crate::theme::err();
+        let mut out = String::new();
         for (i, line) in summary.lines().enumerate() {
             if i == 0 {
-                eprintln!("{}{}  ✗ {line}{}", p.dim, p.red, p.reset);
+                out.push_str(&format!("{}{}  ✗ {line}{}\n", p.dim, p.red, p.reset));
             } else {
-                eprintln!("{}  {line}{}", p.red, p.reset);
+                out.push_str(&format!("{}  {line}{}\n", p.red, p.reset));
             }
         }
+        crate::term::live::write_stderr(&out);
     } else {
         print_output_block(summary);
     }

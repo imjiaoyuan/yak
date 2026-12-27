@@ -2872,3 +2872,63 @@ fn synchronous_compaction_usage_reaches_the_session_total_once() {
     assert_eq!(compacted[0]["usage"]["input"], 111);
     assert_eq!(compacted[0]["usage"]["output"], 22);
 }
+
+#[test]
+fn live_composer_shows_compacting_during_a_real_fold_and_recovers_its_phase() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for conn in listener.incoming().flatten().take(2) {
+            let mut connection = conn;
+            read_request(&mut connection);
+            let chunk = serde_json::json!({
+                "choices":[{"index":0,"delta":{"content":"ok"}}]
+            });
+            let finish = serde_json::json!({
+                "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":2}
+            });
+            let body = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut session = tight_session(vec![Msg::user("old task"), Msg::user("x".repeat(4_000))]);
+    session.model.as_mut().unwrap().base_url = format!("http://{address}");
+    session.compact = CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    let input = crate::term::lineedit::LiveInput::default();
+    input.begin_task();
+    session
+        .run_task_live("go", vec![], &input)
+        .expect("the compacted task completes");
+    server.join().unwrap();
+    use crate::term::lineedit::TaskPhase;
+    let phases = input.task_phases();
+    let compact_at = phases
+        .iter()
+        .position(|phase| *phase == TaskPhase::Compacting)
+        .unwrap_or_else(|| panic!("the live composer never showed Compacting: {phases:?}"));
+    assert!(
+        phases[compact_at + 1..]
+            .iter()
+            .any(|phase| matches!(phase, TaskPhase::Running | TaskPhase::Waiting)),
+        "the task phase must leave Compacting after the fold: {phases:?}"
+    );
+    assert_ne!(
+        input.task_phase(),
+        TaskPhase::Compacting,
+        "the composer must not remain purple after compaction completes"
+    );
+    input.end_task(TaskPhase::Ready);
+    assert_eq!(input.take_idle_phase(), TaskPhase::Ready);
+}

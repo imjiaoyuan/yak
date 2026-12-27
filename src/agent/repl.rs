@@ -11,6 +11,7 @@ pub fn repl(
     mut settings: crate::agent::settings::AgentSettings,
 ) -> Result<i32, String> {
     let mut editor = crate::term::lineedit::LineEditor::new();
+    let live_input = crate::term::lineedit::LiveInput::default();
 
     // ctrl-c during a running task interrupts it instead of killing the REPL
     crate::term::install_sigint_handler();
@@ -52,7 +53,22 @@ pub fn repl(
             }
             out
         };
-        let line = match editor.read_line(&prompt, &help, &completer, &is_command) {
+        live_input.set_commands(&command_set, &skill_names);
+        let result = if let Some(text) = live_input.pop() {
+            eprintln!("{prompt}{text}");
+            crate::term::lineedit::LineResult::Line(text)
+        } else {
+            let (draft, cursor) = live_input.take_draft();
+            editor.restore_draft(draft, cursor);
+            editor.read_line(
+                &prompt,
+                &help,
+                live_input.take_idle_phase(),
+                &completer,
+                &is_command,
+            )
+        };
+        let line = match result {
             crate::term::lineedit::LineResult::Line(l) => l,
             crate::term::lineedit::LineResult::Eof => break,
             crate::term::lineedit::LineResult::Interrupt => {
@@ -99,7 +115,7 @@ pub fn repl(
         // that must reach the auto-attach path below, not a command fallback
         // that never attaches anything
         if text.starts_with('/') && !path_like(text) {
-            if repl_command(&mut session, &mut settings, text) {
+            if repl_command(&mut session, &mut settings, text, &live_input) {
                 break;
             }
             (skill_names, command_names, command_set) = completion_data(&session);
@@ -114,7 +130,13 @@ pub fn repl(
                 .as_ref()
                 .is_some_and(|m| m.kind == "anthropic"),
         );
-        run_task_logged(&mut session, text, &mut attachments, attached > 0);
+        run_task_logged(
+            &mut session,
+            text,
+            &mut attachments,
+            attached > 0,
+            &live_input,
+        );
     }
     restore_default_sigint();
     Ok(0)
@@ -144,7 +166,7 @@ fn completion_data(session: &Session) -> (Vec<String>, Vec<String>, Vec<String>)
 /// glued to the words typed right after it with no space between (like
 /// `…png make-it-this-big`), so the longest existing-file prefix of the
 /// token is what counts, not the whole token.
-fn attach_local_files(
+pub(super) fn attach_local_files(
     text: &str,
     queue: &mut Vec<crate::providers::Attachment>,
     supports_pdf: bool,
@@ -253,6 +275,7 @@ fn run_task_logged(
     text: &str,
     attachments: &mut Vec<crate::providers::Attachment>,
     announced: bool,
+    live_input: &crate::term::lineedit::LiveInput,
 ) {
     crate::core::http::clear_interrupt();
     if !announced && !attachments.is_empty() {
@@ -275,7 +298,19 @@ fn run_task_logged(
     // cloned in and dropped when the task ends, either way: a failed prompt
     // never lands in the history, so keeping its attachment queued would ride
     // every later, unrelated message (and re-bill the image each time)
-    match session.run_task(text, attachments.clone()) {
+    live_input.begin_task();
+    let result = session.run_task_live(text, attachments.clone(), live_input);
+    use crate::term::lineedit::TaskPhase;
+    let phase = match &result {
+        Ok((outcome, _)) if outcome.interrupted => TaskPhase::Interrupted,
+        Ok(_) => TaskPhase::Ready,
+        Err(_) => TaskPhase::Error,
+    };
+    let remaining = live_input.end_task(phase);
+    if remaining > 0 {
+        eprintln!("{remaining} unprocessed supplement(s) retained in the input draft");
+    }
+    match result {
         Ok((outcome, _reasoning)) => {
             attachments.clear();
             if outcome.interrupted {
@@ -324,7 +359,7 @@ fn repl_help(session: &Session) -> String {
     let mut h = String::from(
         "keys      enter submit · ctrl+j, alt+enter or \\ at end = newline · tab complete · ctrl+g editor",
     );
-    h.push_str("\n           ↑/↓ history (or move between lines) · ctrl+o this help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
+    h.push_str("\n           ↑/↓ history (or move between lines) · enter during a task adds a supplement · /next queues a separate task · ctrl+o help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
     h.push('\n');
     h.push_str(HELP_COMMANDS_LINE);
     h.push('\n');
@@ -460,7 +495,7 @@ const HELP_COMMANDS_LINE: &str =
 /// Whether the line opens with a path rather than a command name. The first
 /// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
 /// existing file — either way `/` is a root here, not a command sigil.
-fn path_like(text: &str) -> bool {
+pub(crate) fn path_like(text: &str) -> bool {
     let word = text.split_whitespace().next().unwrap_or("");
     word.get(1..).is_some_and(|rest| rest.contains('/')) || std::path::Path::new(word).is_file()
 }
@@ -560,6 +595,7 @@ fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> V
         "/clear         fresh session",
         "/reload        reload skills/extensions",
         "/exit          quit",
+        "during a task: Enter adds a supplement; /next <task> schedules a separate task",
         "paste an image with ctrl+v, or just type its path",
         "multi-line: ctrl+j / alt+enter / \\ at end newline · ctrl+g edits in $EDITOR",
     ]
@@ -1050,6 +1086,7 @@ fn repl_command(
     session: &mut Session,
     settings: &mut crate::agent::settings::AgentSettings,
     text: &str,
+    live_input: &crate::term::lineedit::LiveInput,
 ) -> bool {
     let (cmd, arg, _) = split_command(text);
     match cmd {
@@ -1213,7 +1250,7 @@ fn repl_command(
                                 });
                                 session.context_marker = None;
                             }
-                            run_task_logged(session, task, &mut Vec::new(), false);
+                            run_task_logged(session, task, &mut Vec::new(), false, live_input);
                             if session.system != base {
                                 session.system = base;
                                 session.context_marker = None;
@@ -1245,7 +1282,7 @@ fn repl_command(
             }
             // not a builtin and not an extension command: plain task text
             // (covers path-looking words like "/home/me/shot.jpg see?").
-            run_task_logged(session, text, &mut Vec::new(), false);
+            run_task_logged(session, text, &mut Vec::new(), false, live_input);
             return false;
         }
     }

@@ -204,6 +204,15 @@ impl Cursor {
         format!("\x1b[{n}A")
     }
 
+    /// Move down `n` rows (`ESC [ n B`) without scrolling; stops at the
+    /// bottom of the visible screen.
+    pub fn down(&self, n: usize) -> String {
+        if !self.rows_live || n == 0 {
+            return String::new();
+        }
+        format!("\x1b[{n}B")
+    }
+
     /// Erase from the cursor to the end of the screen (`ESC [ J`): the
     /// tail of a partially rewritten row block.
     pub fn clear_below(&self) -> &'static str {
@@ -352,6 +361,33 @@ pub fn err() -> &'static Palette {
     *ERR
 }
 
+/// The footer uses explicit semantic colors, with an ANSI-256 fallback for
+/// terminals that do not advertise truecolor. Windows VT supports RGB.
+pub(crate) fn status_color(rgb: (u8, u8, u8), ansi: u8) -> String {
+    status_paint(
+        rgb,
+        ansi,
+        !err().reset.is_empty(),
+        cfg!(windows) || truecolor_terminal(),
+    )
+}
+
+fn status_paint(rgb: (u8, u8, u8), ansi: u8, enabled: bool, truecolor: bool) -> String {
+    if !enabled {
+        return String::new();
+    }
+    status_sgr(rgb, ansi, truecolor)
+}
+
+fn status_sgr(rgb: (u8, u8, u8), ansi: u8, truecolor: bool) -> String {
+    if truecolor {
+        let (r, g, b) = rgb;
+        format!("\x1b[38;2;{r};{g};{b}m")
+    } else {
+        format!("\x1b[38;5;{ansi}m")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +428,31 @@ mod tests {
         assert!(p.heading.is_empty());
         assert!(p.bold.is_empty());
         assert!(p.reset.is_empty());
+    }
+
+    #[test]
+    fn status_colors_keep_all_seven_palettes_in_truecolor_and_256_fallbacks() {
+        let expected = [
+            ((156, 163, 175), 248),
+            ((96, 165, 250), 75),
+            ((34, 197, 94), 41),
+            ((234, 179, 8), 178),
+            ((192, 132, 252), 141),
+            ((249, 115, 22), 202),
+            ((239, 68, 68), 203),
+        ];
+        for (rgb, ansi) in expected {
+            let (r, g, b) = rgb;
+            assert_eq!(
+                status_sgr(rgb, ansi, true),
+                format!("\x1b[38;2;{r};{g};{b}m")
+            );
+            assert_eq!(status_sgr(rgb, ansi, false), format!("\x1b[38;5;{ansi}m"));
+            assert_eq!(
+                status_paint(rgb, ansi, false, true),
+                "",
+                "NO_COLOR and non-interactive terminals must suppress status color"
+            );
+        }
     }
 }

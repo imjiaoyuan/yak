@@ -26,6 +26,7 @@ import time
 
 PORT = 8199
 seen = {}
+live_release = threading.Event()
 
 
 def write_thread(user_dir, thread_id, cwd, prompt):
@@ -128,8 +129,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        chunk = {"choices": [{"index": 0, "delta": {"content": "ok from mock"}}]}
-        self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        if (seen.get("prompts") or [None])[-1] == "live composer probe":
+            chunk = {"choices": [{"index": 0, "delta": {"content": "live output above composer\n"}}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+            self.wfile.flush()
+            assert live_release.wait(15), "live composer smoke did not submit input"
+            chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        else:
+            chunk = {"choices": [{"index": 0, "delta": {"content": "ok from mock"}}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
         self.wfile.write(b"data: [DONE]\n\n")
 
     def log_message(self, *a):
@@ -420,6 +429,69 @@ def thinking_command_lane(binary, env):
             read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
             assert seen["last_effort"] is None, seen["last_effort"]
         finally:
+            send(fd, b"/exit\r")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    assert os.waitstatus_to_exitcode(status) == 0, status
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            OUT_DONE.wait(2)
+            os.close(fd)
+
+
+def live_composer_lane(binary, env):
+    """Enter during a streaming response appends ordered supplements to the
+    current task; the idle prompt appears only after they have been delivered."""
+    with tempfile.TemporaryDirectory(prefix="yak-live-composer-") as root:
+        user, work = os.path.join(root, "user"), os.path.join(root, "work")
+        os.makedirs(user)
+        os.makedirs(work)
+        with open(os.path.join(user, "config.json"), "w") as f:
+            json.dump({
+                "providers": {"mock": {
+                    "kind": "openai-compat",
+                    "base_url": f"http://127.0.0.1:{PORT}/v1",
+                    "api_key": "sk-x",
+                    "models": ["m-a"],
+                }},
+                "models": {"default": "mock/m-a"},
+            }, f)
+        env = dict(env, YAK_USER_PATH=user, TERM="xterm-256color")
+        seen.clear()
+        OUT.clear()
+        OUT_DONE.clear()
+        live_release.clear()
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(work)
+            os.execve(binary, [binary], env)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        threading.Thread(target=drain_reader, args=(fd,), daemon=True).start()
+        try:
+            read_until(fd, rb">")
+            OUT.clear()
+            send(fd, b"live composer probe\r")
+            read_until(fd, rb"live output above composer")
+            send(fd, b"live supplement one\r")
+            read_until(fd, rb"1 pending")
+            send(fd, b"live supplement two\r")
+            read_until(fd, rb"2 pending")
+            between = out_bytes()
+            assert b"Enter: supplement" not in between and b"arrows select" not in between
+            live_release.set()
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
+            assert seen["prompts"][-1] == "live supplement one\n\nlive supplement two", seen["prompts"]
+            after = out_bytes().split(b"live output above composer", 1)[1].split(b"ok from mock", 1)[0]
+            assert not re.search(rb"\x1b\[1m>\x1b\[0m ", after), (
+                "the task returned to idle before delivering supplements"
+            )
+        finally:
+            live_release.set()
             send(fd, b"/exit\r")
             deadline = time.time() + 5
             while time.time() < deadline:
@@ -945,6 +1017,7 @@ def main():
     hand_edited_provider_lane(binary, work, env)
     model_default_lane(binary, env)
     thinking_command_lane(binary, env)
+    live_composer_lane(binary, env)
     print("repl pty smoke passed")
     return 0
 

@@ -408,6 +408,24 @@ impl Session {
         prompt: &str,
         attachments: Vec<crate::providers::Attachment>,
     ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_terminal(prompt, attachments, None)
+    }
+
+    pub fn run_task_live(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        input: &crate::term::lineedit::LiveInput,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
+        self.run_task_terminal(prompt, attachments, Some(input))
+    }
+
+    fn run_task_terminal(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<crate::providers::Attachment>,
+        input: Option<&crate::term::lineedit::LiveInput>,
+    ) -> Result<(crate::agent::AgentOutcome, String), String> {
         if self.unattended_allow && !self.extensions.has_gate() {
             eprintln!(
                 "{}--approval allow with no gate plugin installed: every tool call runs \
@@ -429,7 +447,12 @@ impl Session {
         // trace and footer (indent 2); tool chrome stays local
         // shared behind a RefCell so the approval callback can pause the
         // spinner before printing its banner (otherwise they race mid-line)
-        let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
+        let view = std::cell::RefCell::new(crate::term::render::TaskView::new_with_input(
+            2,
+            &model_id,
+            true,
+            input.cloned(),
+        ));
         view.borrow_mut().terminal_md(2);
         let task_start = std::time::Instant::now();
         // an approval prompt already echoed the command; the matching
@@ -451,15 +474,17 @@ impl Session {
         let lane_rows = std::cell::RefCell::new(Vec::<(String, String)>::new());
         let lanes_painted = std::cell::Cell::new(0usize);
         let erase_lanes = |lanes_painted: &std::cell::Cell<usize>| {
+            if input.is_some() {
+                crate::term::live::set_lanes(Vec::new());
+                lanes_painted.set(0);
+                return;
+            }
             let painted = lanes_painted.get();
             if painted == 0 {
                 return;
             }
             let _guard = crate::core::sync::lock(crate::theme::row_lock());
             let c = crate::theme::cursor();
-            // home the column too: `up` alone keeps it (mid-row after a
-            // spinner frame), and a clear from column 20 would leave the
-            // first 20 cells of the block's top row on screen
             eprint!("{}{}{}", c.up(painted), c.clear_line, c.clear_below());
             use std::io::Write;
             let _ = std::io::stderr().flush();
@@ -467,6 +492,11 @@ impl Session {
         };
         let draw_lanes = |rows: &[(String, String)], lanes_painted: &std::cell::Cell<usize>| {
             if rows.is_empty() {
+                return;
+            }
+            if input.is_some() {
+                crate::term::live::set_lanes(rows.to_vec());
+                lanes_painted.set(rows.len());
                 return;
             }
             // one row-lock guard, one write, one flush per frame: an erase
@@ -567,12 +597,6 @@ impl Session {
                         let n = logged.get() + 1;
                         logged.set(n);
                         if n <= LOG_HEAD {
-                            // the streamed line prints under the row lock —
-                            // the spinner frame waits, then redraws on the
-                            // fresh row below on its next tick, so the
-                            // tool's clock runs for the whole call
-                            let _guard = crate::core::sync::lock(crate::theme::row_lock());
-                            eprint!("{}", crate::theme::cursor().clear_line);
                             crate::agent::tools::print_output_block(&line);
                         } else {
                             // beyond the head the count rides the spinner's
@@ -613,7 +637,8 @@ impl Session {
                     // and keep the clock, so a fold that takes minutes still
                     // reads as work in progress, not a dead terminal — the
                     // summarizer's output is folded silently
-                    view.borrow_mut().relabel("compacting context");
+                    view.borrow_mut()
+                        .relabel(crate::term::ticker::COMPACTING_PHASE);
                 }
                 AgentUpdate::Compacted { removed, usage } => {
                     view.borrow_mut().add_usage(usage);
@@ -632,10 +657,11 @@ impl Session {
                     // the user needs (and the only place it is said)
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
-                    eprintln!(
-                        "{}! compaction stalled: {reason} — the context stays over the window{}",
+                    let line = format!(
+                        "{}! compaction stalled: {reason} — the context stays over the window{}\n",
                         p.red, p.reset
                     );
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamRecovered { chars, error } => {
@@ -649,19 +675,20 @@ impl Session {
                     } else {
                         format!("thinking cut off ({chars} chars)")
                     };
-                    if crate::providers::is_truncation(&error) {
+                    let line = if crate::providers::is_truncation(&error) {
                         // the transport closed cleanly but the provider never
                         // said it was done: that is a warning about the answer
                         // on screen, not a failed link like a mid-stream drop
-                        eprintln!("{}! {error}; {what}, retrying{}", p.red, p.reset);
+                        format!("{}! {error}; {what}, retrying{}\n", p.red, p.reset)
                     } else {
-                        eprintln!(
-                            "{}{}stream dropped ({error}) — {what}{}",
+                        format!(
+                            "{}{}stream dropped ({error}) — {what}{}\n",
                             p.dim,
                             crate::theme::NOTICE,
                             p.reset
-                        );
-                    }
+                        )
+                    };
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::StreamContinued { chars, error } => {
@@ -669,19 +696,20 @@ impl Session {
                     let p = crate::theme::err();
                     // the cut landed after answer text began: that text is
                     // kept and the next round continues from it
-                    if crate::providers::is_truncation(&error) {
-                        eprintln!(
-                            "{}! {error}; partial answer kept ({chars} chars), continuing{}",
+                    let line = if crate::providers::is_truncation(&error) {
+                        format!(
+                            "{}! {error}; partial answer kept ({chars} chars), continuing{}\n",
                             p.red, p.reset
-                        );
+                        )
                     } else {
-                        eprintln!(
-                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}",
+                        format!(
+                            "{}{}stream dropped ({error}) — partial answer kept ({chars} chars), continuing{}\n",
                             p.dim,
                             crate::theme::NOTICE,
                             p.reset
-                        );
-                    }
+                        )
+                    };
+                    crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
                 }
                 AgentUpdate::ToolResultsPruned { count: _ } => {
@@ -698,20 +726,54 @@ impl Session {
                 }
             }
         };
-        // the terminal has no live input surface mid-run (the KeyWatcher
-        // swallows everything but the interrupt keys), so nothing can steer
-        let mut no_steering = |_| SteerResult::Empty;
-        // esc or ctrl-c during a running task requests a cooperative
-        // interrupt; the watcher is paused around approval prompts, which
-        // read the same stdin
-        let mut watcher = crate::term::lineedit::KeyWatcher::start();
-        let mut on_approval = |req: ApprovalRequest| {
-            // keystrokes have no meaning while the watcher runs, so stopping
-            // it just hands the terminal back to the approval prompt
-            watcher.stop();
-            // silence the spinner and close the thinking trace so the
-            // banner lands on a clean line
+        let supports_pdf = model.kind == "anthropic";
+        let mut steering = |point| {
+            let Some(input) = input else {
+                return SteerResult::Empty;
+            };
+            if point == SteerPoint::Probe {
+                return if input.has_steering() {
+                    SteerResult::Pending
+                } else {
+                    SteerResult::Empty
+                };
+            }
+            let messages = input.take_steering(point == SteerPoint::Finish);
+            if messages.is_empty() {
+                return SteerResult::Empty;
+            }
             view.borrow_mut().pause();
+            let p = crate::theme::err();
+            let mut batch = Vec::with_capacity(messages.len());
+            for text in messages {
+                {
+                    let wrapped = crate::core::render_md::wrap_block(
+                        &text,
+                        crate::term::columns().max(20).saturating_sub(2),
+                        2,
+                    );
+                    let block = format!("\n{}→ user supplement{}\n{wrapped}\n", p.bold, p.reset);
+                    crate::term::live::write_stderr(&block);
+                }
+                let mut attachments = Vec::new();
+                crate::agent::repl::attach_local_files(&text, &mut attachments, supports_pdf);
+                batch.push((text, attachments));
+            }
+            view.borrow_mut().resume_wait();
+            SteerResult::Messages(batch)
+        };
+        // Approval prompts retain exclusive ownership of stdin, while the
+        // composer's queued messages and unfinished draft remain intact.
+        let start_watcher = || match input {
+            Some(input) => crate::term::lineedit::KeyWatcher::start_with_input(Some(input.clone())),
+            None => crate::term::lineedit::KeyWatcher::start(),
+        };
+        let mut watcher = start_watcher();
+        let mut on_approval = |req: ApprovalRequest| {
+            // Pause the composer and hand stdin exclusively to the approval
+            // prompt. Its saved draft and queued supplements survive.
+            view.borrow_mut().pause();
+            watcher.stop();
             let answer = if unattended_allow {
                 ApprovalResponse::Allow
             } else {
@@ -720,7 +782,7 @@ impl Session {
             if !unattended_allow && !matches!(answer, ApprovalResponse::Deny) {
                 *approved_echo.borrow_mut() = Some((req.tool.to_string(), req.preview.to_string()));
             }
-            watcher = crate::term::lineedit::KeyWatcher::start();
+            watcher = start_watcher();
             answer
         };
         let result = self.run_task_core(
@@ -731,17 +793,15 @@ impl Session {
                 on_round_start: &mut || {},
                 on_round_end: &mut |_, _| {},
                 on_approval: &mut on_approval,
-                steer: &mut no_steering,
+                steer: &mut steering,
             },
             &mut |_| {},
             None,
         );
+        view.borrow_mut().abort();
         watcher.stop();
         // The input thread can observe one last key after core cleanup.
         crate::core::http::clear_interrupt();
-        // an interrupted task may never see TurnEnd: flush any partial
-        // markdown line here too (abort is idempotent)
-        view.borrow_mut().abort();
         match result {
             Ok(outcome) => {
                 // one footer per completed task: totals across rounds and
@@ -812,7 +872,8 @@ impl Session {
             }
             match u {
                 AgentUpdate::Compacting => {
-                    view.borrow_mut().relabel("compacting context");
+                    view.borrow_mut()
+                        .relabel(crate::term::ticker::COMPACTING_PHASE);
                 }
                 AgentUpdate::Compacted { .. } => {
                     view.borrow_mut().pause();
