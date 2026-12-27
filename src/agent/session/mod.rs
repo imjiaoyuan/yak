@@ -1195,14 +1195,9 @@ impl Session {
         // remaining auxiliary billing to that round; anything left after the
         // last round becomes an append-only usage-only turn.
         let pending_billing = std::cell::Cell::new(crate::core::http::Usage::default());
-        let task_id = event_meta
-            .and_then(|meta| meta.borrow().task_id.clone())
-            .unwrap_or_else(crate::core::db::ulid);
-        if let Some(meta) = event_meta {
-            meta.borrow_mut().task_id = Some(task_id.clone());
-        }
+        let task_id = event_meta.and_then(|meta| meta.borrow().task_id.clone());
         let identity = TaskIdentity {
-            task_id: Some(&task_id),
+            task_id: task_id.as_deref(),
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),

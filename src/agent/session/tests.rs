@@ -150,6 +150,12 @@ fn failed_round_usage_reaches_the_session_thread_and_json_once() {
     let (usage, turns, events) = failed_usage_fixture(false, true);
     assert_eq!((usage.input, usage.output), (40, 5));
     assert_eq!(rebuild_turns(&turns).unwrap().usage, usage);
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.options.iter().all(|(key, _)| key != "task_id")),
+        "non-RPC rounds must not persist a synthetic task_id: {turns:?}"
+    );
     assert_eq!(
         events
             .iter()

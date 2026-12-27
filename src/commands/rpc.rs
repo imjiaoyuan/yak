@@ -719,7 +719,9 @@ static STDIN_EOF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// approval ids and the session/history/model query commands. Version 3
 /// removed `export_html`: exporting is the `export` plugin's command, and a
 /// client renders `get_messages`/`get_tree` itself when it is not installed.
-const RPC_PROTOCOL: u32 = 3;
+/// Version 4 adds stable `task_id` metadata and the mid-task steering
+/// lifecycle (`steer_unprocessed`, current-task prompt/steer acks).
+const RPC_PROTOCOL: u32 = 4;
 
 /// Stable feature tags for clients that negotiate behavior before issuing a
 /// command. Additive names, never renumbered within a protocol version.
@@ -1997,12 +1999,7 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
             };
         }
         if point == SteerPoint::Finish && l.steer_queue.is_empty() && l.accepting {
-            drop(l);
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            l = crate::core::sync::lock(&live);
-            if l.steer_queue.is_empty() {
-                l.accepting = false;
-            }
+            l.accepting = false;
         }
         if l.steer_queue.is_empty() {
             SteerResult::Empty

@@ -2089,11 +2089,11 @@ def check_rpc(binary):
             raise AssertionError(f"rpc timeout waiting for {what}: {json.dumps(seen)[:1500]}")
 
         first = expect(lambda v: v.get("type") == "session", "the opening session event")
-        assert first.get("protocol") == 3 and first.get("seq") == 1 and first.get("created") > 0, first
+        assert first.get("protocol") == 4 and first.get("seq") == 1 and first.get("created") > 0, first
         assert "idempotent-messages" in first.get("features", []), first
         send({"id": "caps", "type": "get_capabilities"})
         caps = expect(lambda v: v.get("id") == "caps", "capabilities")["data"]
-        assert caps["protocol"] == 3 and "thread-writer-lock" in caps["features"], caps
+        assert caps["protocol"] == 4 and "thread-writer-lock" in caps["features"], caps
         send({"id": "cold", "type": "get_state"})
         cold = expect(lambda v: v.get("id") == "cold", "cold context state")["data"]
         assert cold["context"]["source"] == "estimated", cold
@@ -2351,9 +2351,8 @@ def check_rpc_midtask_steering(binary):
                 assert send("steer", "s3", "new direction: do not create stale.txt",
                             task_id=task)["success"]
                 request_started(3)
-                gates[2].set()
-                expect(lambda e: e.get("type") == "turn_end")
                 assert send("steer", "s4", "final supplement", task_id=task)["success"]
+                gates[2].set()
                 result = expect(lambda e: e.get("type") == "result")
                 assert result["task_id"] == task and result["text"] == "round 4", result
                 assert not os.path.exists(os.path.join(work, "stale.txt"))
