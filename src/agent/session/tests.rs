@@ -128,7 +128,7 @@ fn failed_usage_fixture(
         vec![],
         &mut |event| events.push(event.clone()),
         &mut |_| ApprovalResponse::Deny,
-        &mut || None,
+        &mut |_| crate::agent::SteerResult::Empty,
     );
     // a recoverable stream succeeds whether it was resent (nothing visible)
     // or continued from its partial answer
@@ -150,6 +150,12 @@ fn failed_round_usage_reaches_the_session_thread_and_json_once() {
     let (usage, turns, events) = failed_usage_fixture(false, true);
     assert_eq!((usage.input, usage.output), (40, 5));
     assert_eq!(rebuild_turns(&turns).unwrap().usage, usage);
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.options.iter().all(|(key, _)| key != "task_id")),
+        "non-RPC rounds must not persist a synthetic task_id: {turns:?}"
+    );
     assert_eq!(
         events
             .iter()
@@ -210,6 +216,7 @@ fn persist_test_round(session: &mut Session, messages: &[Msg]) {
         &mut session.branch_parent,
         &mut session.persist_error,
         &TaskIdentity {
+            task_id: None,
             model: session.model.as_ref().expect("test session has a model"),
             cwd: &session.cwd,
             system: session.system.as_deref(),
@@ -797,10 +804,11 @@ fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
     let err = session
         .run_task_streamed_pub(
             "go",
+            "helper-billing-max",
             Vec::new(),
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect_err("the helper plus main round crosses the token budget");
     assert!(err.contains("60-token budget"), "{err}");
@@ -893,10 +901,11 @@ fn failed_helper_partial_usage_is_billed_once() {
     session
         .run_task_streamed_pub(
             "go",
+            "helper-billing-failed",
             Vec::new(),
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("the helper failure is reported to the extension, not the task");
     assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
@@ -993,10 +1002,11 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
     session
         .run_task_streamed_pub(
             "first",
+            "helper-async-first",
             Vec::new(),
             &mut |event| first_events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("first task");
     assert_eq!(
@@ -1025,10 +1035,11 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
     let err = session
         .run_task_streamed_pub(
             "second",
+            "helper-async-second",
             Vec::new(),
             &mut |event| second_events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect_err("the idle helper already spends past the new task budget");
     assert!(err.contains("1-token budget"), "{err}");
@@ -1602,6 +1613,7 @@ fn a_branch_parent_is_consumed_once() {
         &mut parent,
         &mut persist_error,
         &TaskIdentity {
+            task_id: None,
             model: &model,
             cwd: &dir,
             system: None,
@@ -1628,6 +1640,73 @@ fn a_branch_parent_is_consumed_once() {
     assert_eq!(chain, vec![0, 1, 2]);
     let rebuilt = rebuild_chain(&turns, &chain).expect("the chain holds");
     assert_eq!(rebuilt.messages.len(), 3, "user, user, user replayed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_rounds_keep_the_rpc_task_identity() {
+    let dir = crate::core::testutil::scratch_dir("task-id-round");
+    let store = threads::Store::open_path(&dir).unwrap();
+    let first = StoredTurn {
+        v: crate::core::threads::THREAD_FORMAT_VERSION,
+        id: "t1".into(),
+        parent: None,
+        ts: "2026-08-23T01:00:00+00:00".into(),
+        mode: "agent".into(),
+        model: "prov/m".into(),
+        cwd: None,
+        system: None,
+        prompt: "one".into(),
+        response: String::new(),
+        reasoning: None,
+        usage: None,
+        duration_ms: None,
+        options: Vec::new(),
+        messages: vec![Msg::user("one")],
+    };
+    let id = store.append_turn(None, &first).unwrap();
+    let mut cid = Some(id.clone());
+    let mut parent = None;
+    let mut persist_error = None;
+    let model = crate::providers::ResolvedModel {
+        provider_name: "mock".into(),
+        kind: "openai-compat".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: None,
+        model_id: "m".into(),
+        backend: None,
+        context_window: None,
+        options: vec![],
+    };
+    persist_round(
+        Some(&store),
+        &mut cid,
+        &mut parent,
+        &mut persist_error,
+        &TaskIdentity {
+            task_id: Some("task-abc"),
+            model: &model,
+            cwd: &dir,
+            system: None,
+        },
+        None,
+        &[Msg::user("two")],
+        None,
+        "",
+        std::time::Instant::now(),
+    );
+    let turns = store.read_thread(&id).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert!(
+        turns[1]
+            .options
+            .iter()
+            .any(|(key, value)| key == "task_id" && value == "task-abc"),
+        "the RPC task identity must survive in the persisted round: {:?}",
+        turns[1].options
+    );
+    let rebuilt = rebuild_turns(&turns).expect("task metadata does not disturb replay");
+    assert_eq!(rebuilt.messages.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2778,7 +2857,7 @@ fn synchronous_compaction_usage_reaches_the_session_total_once() {
             vec![],
             &mut |event| events.push(event.clone()),
             &mut |_| ApprovalResponse::Deny,
-            &mut || None,
+            &mut |_| crate::agent::SteerResult::Empty,
         )
         .expect("the compacted task completes");
     server.join().unwrap();
