@@ -233,7 +233,7 @@ def hand_edited_provider_lane(binary, work, env):
             read_until(fd, rb">")
             OUT.clear()
             send(fd, b"verify old key\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_model"] == "old-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer old-key", seen["last_auth"]
 
@@ -254,10 +254,10 @@ def hand_edited_provider_lane(binary, work, env):
             read_until(fd, rb"thinking:")
             send(fd, b"\r")
             read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash",
-                             rb">(?:\x1b\[[0-9;]*m)* ")
+                             rb"\x1b\[1m>\x1b\[0m ")
             OUT.clear()
             send(fd, b"verify new key\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_model"] == "new-flash", seen["last_model"]
             assert seen["last_auth"] == "Bearer new-key", seen["last_auth"]
         finally:
@@ -321,7 +321,7 @@ def model_default_lane(binary, env):
                 send(fd, b"new-flash\r")
                 read_until(fd, rb"thinking:")
                 send(fd, b"\r")
-                read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash", rb">(?:\x1b\[[0-9;]*m)* ")
+                read_until_after(fd, rb"model \xe2\x86\x92 mock/new-flash", rb"\x1b\[1m>\x1b\[0m ")
                 with open(config_path) as f:
                     assert json.load(f)["models"]["default"] == "mock/new-flash"
                 with open(pins_path, "rb") as f:
@@ -329,7 +329,7 @@ def model_default_lane(binary, env):
                 assert b"pinned for" not in out_bytes(), "the core must not claim to pin the directory"
                 OUT.clear()
                 send(fd, b"remember this model\r")
-                read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+                read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
                 assert seen["last_model"] == "new-flash", "the current session must switch too"
                 if enabled:
                     expected_pin = {"model": "mock/new-flash", "thinking": None}
@@ -410,23 +410,23 @@ def thinking_command_lane(binary, env):
             OUT.clear()
             send(fd, b"/thinking high\r")
             read_until(fd, rb"thinking \xe2\x86\x92 high")
-            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 high", rb"\x1b\[1m>\x1b\[0m ")
             with open(config_path) as f:
                 assert json.load(f)["models"]["thinking"] == "high"
             OUT.clear()
             send(fd, b"verify high\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_effort"] == "high", seen["last_effort"]
 
             OUT.clear()
             send(fd, b"/thinking off\r")
             read_until(fd, rb"thinking \xe2\x86\x92 model default")
-            read_until_after(fd, rb"thinking \xe2\x86\x92 model default", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"thinking \xe2\x86\x92 model default", rb"\x1b\[1m>\x1b\[0m ")
             with open(config_path) as f:
                 assert "thinking" not in json.load(f)["models"]
             OUT.clear()
             send(fd, b"verify off\r")
-            read_until_after(fd, rb"ok from mock", rb">(?:\x1b\[[0-9;]*m)* ")
+            read_until_after(fd, rb"ok from mock", rb"\x1b\[1m>\x1b\[0m ")
             assert seen["last_effort"] is None, seen["last_effort"]
         finally:
             send(fd, b"/exit\r")
@@ -698,11 +698,10 @@ def main():
     hist = open(os.path.join(user, "history.jsonl")).read()
     assert "line one\\nline two\\nline three" in hist, f"history: {hist!r}"
 
-    # the answer area is append-only: printed once, never retracted
-    # the wait spinner may own an empty row (its `\r\x1b[2K` frame lives and
-    # dies before the first answer byte); from that byte on nothing may erase
-    # and no printed text may be written twice. the stream is batched, so wait
-    # for the last byte rather than reading a half-arrived answer
+    # the answer line is append-only: printed once, never retracted. The
+    # inline composer below it legitimately repaints its own rows with clear
+    # and cursor-up sequences, so only sequences before the answer's line
+    # break could erase the settled answer text itself.
     for _ in range(100):
         if b"ok from mock" in out_bytes():
             break
@@ -711,10 +710,14 @@ def main():
     i = screen.find(b"ok from mock")
     assert i != -1, f"no answer on screen: {screen[-400:]!r}"
     assert screen.count(b"ok from mock") == 1, "the answer was reprinted"
+    tail = screen[i + len(b"ok from mock") :]
+    first_break = tail.find(b"\n")
+    answer_line_tail = tail if first_break == -1 else tail[:first_break]
     for bad in (b"\x1b[2K", b"\x1b[1A", b"\x1b[J"):
-        assert bad not in screen[i:], (
-            f"the settled answer was redrawn ({bad!r}): {screen[i:][:400]!r}"
+        assert bad not in answer_line_tail, (
+            f"the settled answer was redrawn ({bad!r}): {answer_line_tail[:400]!r}"
         )
+    assert b"\x1b[2J" not in tail, "the screen was cleared after the answer"
 
     # history recall keeps the draft
     read_until(fd, rb">")
