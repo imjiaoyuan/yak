@@ -345,6 +345,19 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
             "call_id": "old-call", "tool": "read", "content": "recoverable state"
         }])
     );
+    let prefix = frame["params"]["dropped_prefix"].as_str().unwrap();
+    assert!(prefix.contains("user: old task"), "{prefix}");
+    assert!(
+        prefix.contains("tool result read: recoverable state"),
+        "{prefix}"
+    );
+    assert!(
+        !frame["params"]["dropped_prefix"]
+            .as_str()
+            .unwrap()
+            .contains("compact_now"),
+        "the prefix is the dropped window, not this test"
+    );
     assert!(
         matches!(&history[0], Msg::Summary { text } if text.contains("model summary") && text.contains("keep this state"))
     );

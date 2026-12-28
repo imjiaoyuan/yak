@@ -618,7 +618,7 @@ impl std::fmt::Write for BoundedEntry {
 
 /// Serialize a message prefix for the summarizer, truncating each entry and
 /// then applying a total budget while preserving the first and newest entries.
-fn serialize_prefix(prefix: &[Msg]) -> String {
+pub(crate) fn serialize_prefix(prefix: &[Msg]) -> String {
     use std::fmt::Write as _;
     let mut entries = Vec::with_capacity(prefix.len());
     for msg in prefix {

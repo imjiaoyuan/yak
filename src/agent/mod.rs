@@ -1529,6 +1529,7 @@ fn compact_now(
             "trigger_tokens": trigger,
             "keep_recent_tokens": keep,
             "dropped_tool_results": dropped_tool_results,
+            "dropped_prefix": crate::agent::compact::serialize_prefix(&history[..cut]),
         });
         if let Some(instructions) = ch.focus {
             params["instructions"] = json!(instructions);
