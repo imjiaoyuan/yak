@@ -442,7 +442,7 @@ Extension-initiated `model_request` usage is billed through the same `turn_end` 
 A resident with a sidecar `"providers": ["kind", ...]` declaration can own provider kinds. Its `initialize` reply advertises the same set as objects:
 
 ```json
-→ {"id": 1, "type": "initialize", "v": 1, "params": {"version": "0.7.1", "cwd": "/home/me/proj", "user_dir": "/home/me/.yak"}}
+→ {"id": 1, "type": "initialize", "v": 1, "params": {"version": "0.8.0", "cwd": "/home/me/proj", "user_dir": "/home/me/.yak"}}
 ← {"id": 1, "result": {"providers": [
      {"kind": "gemini", "wire": "native"},
      {"kind": "codex", "wire": "responses",
