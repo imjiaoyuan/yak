@@ -2,6 +2,66 @@ use super::manifest::{ExtManifest, discover_in, file_fingerprint_with, parse_too
 use super::*;
 
 #[test]
+fn static_catalog_policies_default_to_discovery_and_on_call() {
+    let parsed = ExtManifest::parse(
+        r#"{"lazy":{"tools":[{"name":"lookup"}]}}"#,
+        Path::new("fixture.yak.json"),
+    )
+    .unwrap();
+    let decl = parsed.lazy.unwrap();
+    assert!(decl.uses_discovery());
+    assert!(!decl.starts_eagerly());
+    assert!(decl.tools[0].keywords.is_empty());
+}
+
+#[test]
+fn static_catalog_rejects_invalid_policies_and_keywords() {
+    for patch in [
+        json!({"exposure": "unknown"}),
+        json!({"exposure": null}),
+        json!({"startup": "unknown"}),
+        json!({"startup": true}),
+        json!({"tools": [{"name": "lookup", "keywords": "alias"}]}),
+        json!({"tools": [{"name": "lookup", "keywords": ["  "]}]}),
+        json!({"tools": [{"name": "lookup", "keywords": [5]}]}),
+    ] {
+        let result = ExtManifest::parse(
+            &json!({"lazy": patch}).to_string(),
+            Path::new("fixture.yak.json"),
+        );
+        assert!(result.is_err(), "accepted {patch}");
+        assert!(result.unwrap_err().contains("fixture.yak.json"));
+    }
+}
+
+#[test]
+fn script_catalog_rejects_explicit_resident_policies() {
+    let dir = crate::core::testutil::scratch_dir("script-catalog-policies");
+    let plugin = dir.join("stats");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("main.py"),
+        "# --- yak-tool: stats\n# description: summarize\n# args: values (string) values\n",
+    )
+    .unwrap();
+    for patch in [
+        json!({"exposure": "discovery"}),
+        json!({"exposure": "direct"}),
+        json!({"startup": "on_call"}),
+        json!({"startup": "eager"}),
+    ] {
+        std::fs::write(
+            plugin.join("main.yak.json"),
+            json!({"lazy": patch}).to_string(),
+        )
+        .unwrap();
+        let error = discover_in(std::slice::from_ref(&dir), &[], 120).unwrap_err();
+        assert!(error.contains("resident-only"), "{error}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn resident_frames_are_bounded_and_oversized_lines_are_drained() {
     let input = format!("{}\n{{\"id\":1}}\n", "x".repeat(1024 * 1024 + 1));
     let mut reader = std::io::BufReader::new(input.as_bytes());
@@ -3616,6 +3676,178 @@ fn lazy_residents_stay_dormant_until_the_first_call_then_start_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn static_catalog_exposure_and_startup_are_independent() {
+    for exposure in ["discovery", "direct"] {
+        for startup in ["on_call", "eager"] {
+            let dir = crate::core::testutil::scratch_dir("ext-static-policies");
+            let mut decl = lazy_echo_decl("read");
+            decl["exposure"] = json!(exposure);
+            decl["startup"] = json!(startup);
+            decl["tools"][0]["keywords"] = json!(["identifier", "记录"]);
+            let (marker, sink) = write_lazy_resident(
+                &dir,
+                "helper",
+                &json!({"tools": [lazy_echo_meta("read", "string")]}),
+                &decl,
+            );
+            let mut host = lazy_host(&dir);
+            assert_eq!(marker.exists(), startup == "eager");
+            assert_eq!(host.exts[0].is_dormant(), startup == "on_call");
+            let tools = mounted_tools(&host);
+            let direct = exposure == "direct";
+            assert_eq!(tools.iter().any(|t| t.name() == "echo"), direct);
+            assert_eq!(
+                tools.iter().any(|t| t.name() == "extension_search"),
+                !direct
+            );
+            if direct {
+                assert!(host.lazy_tool_names().is_empty());
+                let tool = tool_named(&tools, "echo");
+                assert_eq!(tool.tier(), Tier::Read);
+                assert_eq!(
+                    tool.parameters(),
+                    lazy_echo_meta("read", "string")["parameters"]
+                );
+            } else {
+                let found = call_tool(
+                    tool_named(&tools, "extension_search"),
+                    json!({"query": "记录", "plugin": "helper", "tier": "read"}),
+                    &dir,
+                );
+                assert!(found.content.contains("helper/echo"), "{}", found.content);
+                assert_eq!(
+                    marker.exists(),
+                    startup == "eager",
+                    "search never activates a resident"
+                );
+            }
+            let invoke = || {
+                if direct {
+                    call_tool(tool_named(&tools, "echo"), json!({"text": "hi"}), &dir)
+                } else {
+                    call_tool(
+                        tool_named(&tools, "extension_call"),
+                        json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
+                        &dir,
+                    )
+                }
+            };
+            for _ in 0..2 {
+                let result = invoke();
+                assert!(!result.is_error(), "{}", result.content);
+                assert_eq!(result.content, "lazy result");
+            }
+            assert_eq!(line_count(&marker), 1);
+            assert_eq!(line_count(&sink), 2);
+            host.reload_found(discover_in(std::slice::from_ref(&dir), &[], 120).unwrap());
+            assert_eq!(
+                line_count(&marker),
+                1,
+                "unchanged reload preserves the resident"
+            );
+            drop(tools);
+            drop(host);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_static_tools_verify_the_handshake_before_execution() {
+    let dir = crate::core::testutil::scratch_dir("ext-static-direct-drift");
+    let mut decl = lazy_echo_decl("read");
+    decl["exposure"] = json!("direct");
+    let (marker, sink) = write_lazy_resident(
+        &dir,
+        "helper",
+        &json!({"tools": [lazy_echo_meta("exec", "string")]}),
+        &decl,
+    );
+    let host = lazy_host(&dir);
+    let tools = mounted_tools(&host);
+    let result = call_tool(tool_named(&tools, "echo"), json!({"text": "hi"}), &dir);
+    assert!(result.is_error());
+    assert!(result.content.contains("tier"), "{}", result.content);
+    assert!(marker.exists());
+    assert!(
+        !sink.exists(),
+        "a mismatched resident must not execute the tool"
+    );
+    drop(tools);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_applies_changed_static_exposure_and_startup_policies() {
+    let dir = crate::core::testutil::scratch_dir("ext-static-policy-reload");
+    let handshake = json!({"tools": [lazy_echo_meta("read", "string")]});
+    let (marker, _) = write_lazy_resident(&dir, "helper", &handshake, &lazy_echo_decl("read"));
+    let mut host = lazy_host(&dir);
+    assert!(!marker.exists());
+    let mut decl = lazy_echo_decl("read");
+    decl["startup"] = json!("eager");
+    decl["exposure"] = json!("direct");
+    std::fs::write(
+        dir.join("helper.yak.json"),
+        json!({"lazy": decl}).to_string(),
+    )
+    .unwrap();
+    host.reload_found(discover_in(std::slice::from_ref(&dir), &[], 120).unwrap());
+    assert_eq!(line_count(&marker), 1);
+    assert!(host.lazy_tool_names().is_empty());
+    assert!(
+        mounted_tools(&host)
+            .iter()
+            .any(|tool| tool.name() == "echo")
+    );
+    std::fs::write(
+        dir.join("helper.yak.json"),
+        json!({"lazy": lazy_echo_decl("read")}).to_string(),
+    )
+    .unwrap();
+    host.reload_found(discover_in(std::slice::from_ref(&dir), &[], 120).unwrap());
+    assert!(host.exts[0].is_dormant());
+    assert_eq!(
+        line_count(&marker),
+        1,
+        "returning to on_call must not start a new process"
+    );
+    assert!(
+        !mounted_tools(&host)
+            .iter()
+            .any(|tool| tool.name() == "echo")
+    );
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn eager_static_catalog_rejects_lifecycle_contributions_before_mounting() {
+    let dir = crate::core::testutil::scratch_dir("ext-static-eager-purity");
+    let mut decl = lazy_echo_decl("read");
+    decl["startup"] = json!("eager");
+    let (marker, _) = write_lazy_resident(
+        &dir,
+        "helper",
+        &json!({"tools": [lazy_echo_meta("read", "string")], "events": ["tool_call"], "gate": true}),
+        &decl,
+    );
+    let host = lazy_host(&dir);
+    assert!(marker.exists());
+    assert!(!host.exts[0].is_dormant());
+    assert!(host.plugin_names()[0].contains("failed"));
+    assert!(!host.subscribes("tool_call"));
+    assert!(!host.has_gate());
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Argument validation and unknown targets are refused before any spawn.
 #[cfg(unix)]
 #[test]
@@ -4227,6 +4459,17 @@ fn modifier_exclusions_remove_every_alias_of_a_lazy_target() {
 #[cfg(unix)]
 #[test]
 fn a_lazy_call_that_dies_without_a_reply_is_not_replayed() {
+    assert_static_call_is_not_replayed("discovery");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_direct_static_call_that_dies_without_a_reply_is_not_replayed() {
+    assert_static_call_is_not_replayed("direct");
+}
+
+#[cfg(unix)]
+fn assert_static_call_is_not_replayed(exposure: &str) {
     use std::os::unix::fs::PermissionsExt;
     let dir = crate::core::testutil::scratch_dir("ext-lazy-no-replay");
     let started = dir.join("started");
@@ -4258,18 +4501,24 @@ done
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut decl = lazy_echo_decl("read");
+    decl["exposure"] = json!(exposure);
     std::fs::write(
         dir.join("helper.yak.json"),
-        serde_json::to_string(&json!({"lazy": lazy_echo_decl("read")})).unwrap(),
+        serde_json::to_string(&json!({"lazy": decl})).unwrap(),
     )
     .unwrap();
     let host = lazy_host(&dir);
     let tools = mounted_tools(&host);
-    let out = call_tool(
-        tool_named(&tools, "extension_call"),
-        json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
-        &dir,
-    );
+    let out = if exposure == "direct" {
+        call_tool(tool_named(&tools, "echo"), json!({"text": "hi"}), &dir)
+    } else {
+        call_tool(
+            tool_named(&tools, "extension_call"),
+            json!({"plugin": "helper", "tool": "echo", "args": {"text": "hi"}}),
+            &dir,
+        )
+    };
     assert!(out.is_error(), "a dead call is an error");
     assert!(
         out.content.contains("not retried"),

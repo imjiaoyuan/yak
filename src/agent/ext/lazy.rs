@@ -162,6 +162,42 @@ fn query_rank(entry: &LazyEntry, query_lower: &str) -> u8 {
     }
 }
 
+/// Count matching terms before weighting their best field. Ties retain
+/// catalog order, including empty-query browsing.
+fn relevance(entry: &LazyEntry, terms: &[&str]) -> (usize, usize) {
+    let name = entry.tool.name.to_lowercase();
+    let plugin = entry.plugin.to_lowercase();
+    let keywords = entry
+        .tool
+        .keywords
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>();
+    let description =
+        format!("{} {}", entry.tool.description, entry.plugin_description).to_lowercase();
+    let identity = format!("{plugin}/{name} {plugin}__{name}");
+    let mut matched = 0;
+    let mut score = 0;
+    for term in terms {
+        let weight = if name.contains(term) {
+            8
+        } else if keywords.iter().any(|keyword| keyword.contains(term)) {
+            6
+        } else if plugin.contains(term) || identity.contains(term) {
+            4
+        } else if description.contains(term) {
+            1
+        } else {
+            0
+        };
+        if weight > 0 {
+            matched += 1;
+            score += weight;
+        }
+    }
+    (matched, score)
+}
+
 /// One whole search hit: identity, descriptions and the complete compact
 /// schema, never a partial JSON value.
 fn render_entry(entry: &LazyEntry) -> String {
@@ -212,6 +248,9 @@ pub(super) fn catalog(exts: &[Arc<Ext>], scripts: &[ExecToolSpec]) -> Vec<LazyEn
         let Some(decl) = &ext.lazy else {
             continue;
         };
+        if !decl.uses_discovery() {
+            continue;
+        }
         for tool in &decl.tools {
             out.push(LazyEntry {
                 plugin: ext.name.clone(),
@@ -235,6 +274,7 @@ pub(super) fn catalog(exts: &[Arc<Ext>], scripts: &[ExecToolSpec]) -> Vec<LazyEn
             tool: LazyTool {
                 name: spec.name.clone(),
                 description: spec.description.clone(),
+                keywords: Vec::new(),
                 schema: spec.schema.clone(),
                 tier: spec.tier,
                 // a script's timeout lives in its own sidecar and is applied
@@ -345,7 +385,7 @@ impl Tool for LazySearchTool {
         *crate::core::sync::lock(&self.allowed) = selection(&self.catalog, targets, restrict);
     }
     fn description(&self) -> &str {
-        "search statically declared lazy extension tools by name or purpose, without starting their plugins; returns each match's schema for extension_call by default, or compact name/description lines with detail \"summary\""
+        "search statically declared extension tools by name, keywords or purpose without starting plugins; returns complete schemas for extension_call by default, or compact lines with detail \"summary\". Use match \"any\" if an all-terms query misses; filter by plugin or target tier. Search an exact plugin/tool identity to expand a summary."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -353,7 +393,21 @@ impl Tool for LazySearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "case-insensitive words matched against plugin name, tool name and descriptions; empty matches the whole catalog"
+                    "description": "case-insensitive words matched against plugin/tool names, keywords and descriptions; empty browses the catalog"
+                },
+                "match": {
+                    "type": "string",
+                    "enum": ["all", "any"],
+                    "description": "all (default) requires every query term; any explicitly allows partial matches, ranked by relevance"
+                },
+                "plugin": {
+                    "type": "string",
+                    "description": "exact, case-sensitive plugin identity filter; omit to search all permitted plugins"
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["read", "write", "exec"],
+                    "description": "filter by the target tool's declared permission tier, not the dispatcher's exec tier"
                 },
                 "limit": {
                     "type": "integer",
@@ -402,34 +456,57 @@ impl Tool for LazySearchTool {
             Ok(summary) => summary,
             Err(e) => return ToolOutput::err(e),
         };
+        let any = match args.get("match") {
+            None => false,
+            Some(Value::String(mode)) if mode == "all" => false,
+            Some(Value::String(mode)) if mode == "any" => true,
+            _ => return ToolOutput::err("extension_search \"match\" must be \"all\" or \"any\""),
+        };
+        let plugin = match args.get("plugin") {
+            None => "",
+            Some(Value::String(plugin)) => plugin.as_str(),
+            _ => return ToolOutput::err("extension_search \"plugin\" must be a string"),
+        };
+        let tier = match args.get("tier") {
+            None => None,
+            Some(Value::String(value)) if value == "read" => Some(Tier::Read),
+            Some(Value::String(value)) if value == "write" => Some(Tier::Write),
+            Some(Value::String(value)) if value == "exec" => Some(Tier::Exec),
+            _ => {
+                return ToolOutput::err(
+                    "extension_search \"tier\" must be \"read\", \"write\" or \"exec\"",
+                );
+            }
+        };
         let query_lower = query.to_lowercase();
-        let terms: Vec<&str> = query_lower.split_whitespace().collect();
+        let mut terms: Vec<&str> = query_lower.split_whitespace().collect();
+        terms.sort_unstable();
+        terms.dedup();
         let mut matched: Vec<&LazyEntry> = self
             .catalog
             .iter()
             .filter(|entry| {
-                if !permits(&self.allowed, entry) {
+                if !permits(&self.allowed, entry)
+                    || (!plugin.is_empty() && entry.plugin != plugin)
+                    || tier.is_some_and(|tier| entry.tool.tier != tier)
+                {
                     return false;
                 }
-                if terms.is_empty() {
-                    return true;
-                }
-                let haystack = format!(
-                    "{} {} {} {} {}/{} {}__{}",
-                    entry.plugin,
-                    entry.tool.name,
-                    entry.tool.description,
-                    entry.plugin_description,
-                    entry.plugin,
-                    entry.tool.name,
-                    entry.plugin,
-                    entry.tool.name
-                )
-                .to_lowercase();
-                terms.iter().all(|term| haystack.contains(*term))
+                let (matched, _) = relevance(entry, &terms);
+                terms.is_empty()
+                    || if any {
+                        matched > 0
+                    } else {
+                        matched == terms.len()
+                    }
             })
             .collect();
-        matched.sort_by_cached_key(|entry| query_rank(entry, &query_lower));
+        matched.sort_by_cached_key(|entry| {
+            (
+                query_rank(entry, &query_lower),
+                std::cmp::Reverse(relevance(entry, &terms)),
+            )
+        });
         if matched.is_empty() {
             let mut plugins: Vec<&str> = self
                 .catalog
@@ -450,7 +527,7 @@ impl Tool for LazySearchTool {
                 )
             };
             return ToolOutput::ok(format!(
-                "no lazy extension tools match {query:?}\n{listed}\ntry a shorter or different query, or extension_search with an empty query and detail \"summary\" (pagination via limit/offset) to browse them"
+                "no lazy extension tools match {query:?}\n{listed}\ntry a shorter query or match \"any\" for partial matches; check plugin/tier filters, or use an empty query and detail \"summary\" (pagination via limit/offset) to browse them"
             ));
         }
         let total = matched.len();
@@ -690,6 +767,7 @@ mod tests {
             tool: LazyTool {
                 name: name.to_string(),
                 description: description.to_string(),
+                keywords: Vec::new(),
                 schema: schema.clone(),
                 tier: Tier::Read,
                 timeout: None,
@@ -947,6 +1025,82 @@ mod tests {
             out.content
         );
         assert!(out.content.len() < 700, "{}", out.content.len());
+    }
+
+    #[test]
+    fn lazy_search_any_is_explicit_and_prefers_more_matching_terms() {
+        let schema = json!({"type": "object"});
+        let tool = search(vec![
+            entry("helper", "", "alpha", "", schema.clone()),
+            entry("helper", "", "combined", "alpha beta", schema),
+        ]);
+        let strict = run(&tool, json!({"query": "alpha beta missing"}));
+        assert!(strict.content.contains("no lazy extension tools match"));
+        let partial = run(
+            &tool,
+            json!({"query": "alpha beta missing", "match": "any"}),
+        );
+        assert!(!partial.is_error(), "{}", partial.content);
+        assert!(
+            partial.content.find("helper/combined").unwrap()
+                < partial.content.find("helper/alpha").unwrap()
+        );
+    }
+
+    #[test]
+    fn lazy_search_keywords_match_unicode_and_rank_above_descriptions() {
+        let schema = json!({"type": "object"});
+        let described = entry("helper", "", "described", "记录", schema.clone());
+        let mut keyed = entry("helper", "", "keyed", "", schema);
+        keyed.tool.keywords = vec!["记录".to_string(), "IDENTIFIER".to_string()];
+        let tool = search(vec![described, keyed]);
+        let result = run(&tool, json!({"query": "记录"}));
+        assert!(
+            result.content.find("helper/keyed").unwrap()
+                < result.content.find("helper/described").unwrap()
+        );
+        let result = run(&tool, json!({"query": "identifier"}));
+        assert!(result.content.contains("helper/keyed"));
+        assert!(!result.content.contains("helper/described"));
+    }
+
+    #[test]
+    fn lazy_search_filters_plugin_and_target_tier_without_broadening_access() {
+        let schema = json!({"type": "object"});
+        let read = entry("one", "", "lookup", "", schema.clone());
+        let mut write = entry("one", "", "change", "", schema.clone());
+        write.tool.tier = Tier::Write;
+        let other = entry("two", "", "lookup", "", schema);
+        let tool = search(vec![read, write, other]);
+        let result = run(&tool, json!({"plugin": "one", "tier": "write"}));
+        assert!(result.content.contains("one/change"));
+        assert!(!result.content.contains("one/lookup"));
+        assert!(!result.content.contains("two/lookup"));
+        let result = run(&tool, json!({"plugin": "ONE"}));
+        assert!(result.content.contains("no lazy extension tools match"));
+        *crate::core::sync::lock(&tool.allowed) =
+            selection(&tool.catalog, &["one".to_string()], true);
+        let result = run(&tool, json!({"plugin": "two", "match": "any"}));
+        assert!(!result.content.contains("two/lookup"));
+        assert!(!result.content.contains("two lazy"));
+    }
+
+    #[test]
+    fn lazy_search_rejects_invalid_match_and_filters() {
+        let tool = search(large_catalog(2));
+        for args in [
+            json!({"match": "fuzzy"}),
+            json!({"match": null}),
+            json!({"match": true}),
+            json!({"plugin": 1}),
+            json!({"plugin": null}),
+            json!({"tier": "readonly"}),
+            json!({"tier": "admin"}),
+            json!({"tier": null}),
+        ] {
+            let result = run(&tool, args.clone());
+            assert!(result.is_error(), "{args}: {}", result.content);
+        }
     }
 
     #[test]

@@ -151,7 +151,7 @@ This requirement belongs to user configuration, not to a plugin's own manifest. 
 
 ### On-demand pure-tool plugins
 
-A resident can opt into deferred startup with a `lazy` object in its sidecar. It declares its complete tool catalog without running the plugin:
+A pure-tool resident can declare its complete static tool catalog with a `lazy` object in its sidecar. By default, this defers startup and exposes tools only through discovery. Tool exposure and process startup can also be selected independently:
 
 ```json
 {
@@ -160,6 +160,7 @@ A resident can opt into deferred startup with a `lazy` object in its sidecar. It
     "tools": [{
       "name": "lookup",
       "description": "Look up a record by its identifier",
+      "keywords": ["record", "identifier", "记录"],
       "tier": "read",
       "timeout_secs": 600,
       "parameters": {
@@ -172,18 +173,31 @@ A resident can opt into deferred startup with a `lazy` object in its sidecar. It
 }
 ```
 
-Discovery reads the declaration, not the runtime: no process starts and the individual schemas are not mounted. A declaration carries the same per-tool knobs a live handshake does (`tier` and `timeout_secs`), because the call it enables is not necessarily quick (a GUI wait, a remote build). If any lazy tools exist, the host mounts two shared tools instead:
+The resident-only `lazy.exposure` and `lazy.startup` fields select independent policies:
 
-- `extension_search` searches the static catalog by plugin/tool name and descriptions and returns whole argument schemas by default (`detail: "full"`). `detail: "summary"` returns compact identity/tier/description lines without schemas; search a selected `plugin/tool` (or `plugin__tool`) identity with full detail to obtain its schema. Exact tool/identity matches rank before exact plugin matches, then other matches. `limit` (1–25, default 8) and 0-based `offset` page results with a `[matches a–b of N; next_offset: k]` footer; each page stays within a 32 KiB budget, schemas are never cut mid-JSON, and one entry that cannot fit alone is a loud error naming the tool. Unknown-target and no-match diagnostics list at most eight sampled names plus the total and point to a query or `detail: "summary"` with `limit`/`offset`. Searching does not start plugins or add an extra round trip to the default full-detail path.
+| Field | Value | Behavior |
+|---|---|---|
+| `exposure` | `"discovery"` (default) | Keep individual schemas out of model requests; expose tools through the shared catalog. |
+| `exposure` | `"direct"` | Mount each statically declared tool directly, without requiring a catalog search. |
+| `startup` | `"on_call"` (default) | Start and validate the resident on its first call. |
+| `startup` | `"eager"` | Start and validate the resident during discovery. |
+
+For example, adding `"exposure": "direct", "startup": "on_call"` inside `lazy` exposes full tool schemas without starting the resident until a tool is used. `"exposure": "discovery", "startup": "eager"` prewarms a resident while keeping individual schemas out of requests. Existing declarations without these fields retain their behavior. A required resident is still started and checked before model traffic, regardless of its startup policy.
+
+Discovery reads the static declaration rather than probing for tools. A declaration carries the same per-tool knobs a live handshake does (`tier` and `timeout_secs`), because the call it enables is not necessarily quick (a GUI wait, a remote build). Optional per-tool `keywords` are a list of nonblank strings used for search; they need not appear in the runtime handshake. With discovery exposure, the host mounts two shared tools instead of individual tool schemas:
+
+- `extension_search` searches the static catalog by plugin/tool name, keywords and descriptions and returns whole argument schemas by default (`detail: "full"`). Matching is case-insensitive: `match: "all"` (default) requires every whitespace-separated query term, while `match: "any"` explicitly allows partial matches. `plugin` and `tier` filter by exact plugin identity and permission tier. Exact tool/identity matches rank before exact plugin matches; remaining results rank by relevance, favoring tool names and keywords over descriptions, with stable ordering for ties. `detail: "summary"` returns compact identity/tier/description lines without schemas; search a selected `plugin/tool` (or `plugin__tool`) identity with full detail to obtain its schema. `limit` (1–25, default 8) and 0-based `offset` page results with a `[matches a–b of N; next_offset: k]` footer; each page stays within a 32 KiB budget, schemas are never cut mid-JSON, and one entry that cannot fit alone is a loud error naming the tool. Unknown-target and no-match diagnostics list at most eight sampled names plus the total and suggest query changes or pagination. Searching does not start plugins, silently relax matching, or add an extra round trip to the default full-detail path.
 - `extension_call` accepts `plugin`, `tool` and an `args` object. It validates the selected arguments, starts only that plugin, performs the normal `initialize` handshake, then forwards the call and session context. Subsequent calls reuse the process. A dispatched lazy call is never automatically replayed after a lost reply: its effect may already have happened. A later, separate call may restart the failed process.
+
+Directly exposed tools follow normal per-tool approval policies; discovery calls retain the dispatcher and target approval checks described below. Both exposure modes validate the static contract before executing a tool and never automatically replay a dispatched call after an uncertain failure.
 
 The declaration is a contract, not a cached guess. A resident's initialization must agree with the declared tool names, parameter schemas, tiers and effective per-tool timeouts (positive `timeout_secs` values are compared after clamping to one hour; zero or absent means no override); a description difference is accepted. It may not contribute commands, event subscriptions, system sections, skills or an approval gate. Such surfaces must start eagerly; a mismatch is an explicit activation error. Keep declarations in sync with implementation; the shipped catalogs have a dependency-free parity check in `.github/lazy_manifest_test.py`.
 
-A manifest script tool can use `"lazy": {"description": "..."}` without `tools`: its script header remains the single source of its name, schema and tier. Its schema is discoverable through the shared catalog, while execution still starts a fresh process per call.
+A manifest script tool can use `"lazy": {"description": "..."}` without `tools`: its script header remains the single source of its name, schema and tier. Its schema is discoverable through the shared catalog, while execution still starts a fresh process per call. Resident-only `exposure` and `startup` settings are not accepted for script tools.
 
-The shared dispatcher is exec-tier. Its outer call and the resolved target both pass through normal approval gates, so a target's existing deny/prompt policy still applies; a declared read tier cannot downgrade the outer dispatcher. `--tools` also controls access: selecting a lazy target by tool name, plugin name or `plugin__tool` retains the shared entry points but restricts their catalog to selected targets. For example, `--tools webfetch` enables only that target through the dispatcher. Selecting only the generic entry points, without naming targets, grants catalog-wide access; mixing an entry point with target names stays restricted to those targets; `-extension_call` removes execution access even if a target was selected. `-webfetch` excludes that target in modifier mode. The resolved selection is retained across model switches and `/reload`, so rebuilding the registry cannot silently broaden access. Lazy tools are not individually exposed in the default model tool list. `extensions.disabled` prevents catalog discovery and execution altogether.
+The shared dispatcher is exec-tier. Its outer call and the resolved target both pass through normal approval gates, so a target's existing deny/prompt policy still applies; a declared read tier cannot downgrade the outer dispatcher. `--tools` also controls access: selecting a lazy target by tool name, plugin name or `plugin__tool` retains the shared entry points but restricts their catalog to selected targets. For example, `--tools webfetch` enables only that target through the dispatcher. Selecting only the generic entry points, without naming targets, grants catalog-wide access; mixing an entry point with target names stays restricted to those targets; `-extension_call` removes execution access even if a target was selected. `-webfetch` excludes that target in modifier mode. The resolved selection is retained across model switches and `/reload`, so rebuilding the registry cannot silently broaden access. Tools with discovery exposure are not individually exposed in the model tool list; tools with direct exposure use normal tool selection and are not part of the shared catalog. `extensions.disabled` prevents catalog discovery and execution altogether.
 
-An enabled plugin waiting for its first call is shown as `(dormant)`, not `(failed)`. Changed entries become dormant again on `/reload`; unchanged residents retain their state. Missing runtimes and startup failures surface on use, not as silent empty results. This moves unused-plugin startup and schema cost off the session's hot path; the shared discovery tools still have a small token cost.
+An enabled plugin waiting for its first call is shown as `(dormant)`, not `(failed)`. Changed on-call entries become dormant again on `/reload`; changed eager entries start again, and unchanged residents retain their state. Missing runtimes and startup failures surface on use for on-call residents, or at startup for eager residents, not as silent empty results. Deferring startup moves unused-plugin process cost off the session's hot path; discovery exposure also avoids individual schema cost, though the shared discovery tools still have a small token cost.
 
 ### Choosing Python, Node or R
 

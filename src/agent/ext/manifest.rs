@@ -72,23 +72,49 @@ pub struct ExtManifest {
     /// kinds the `initialize` reply advertises; a provider plugin cannot
     /// appear without its owner knowing which kinds it claims.
     pub providers: Vec<String>,
-    /// the opt-in static catalog: a pure-tool plugin not started until one
-    /// of these tools is called through `extension_call`. Presence is the
-    /// opt-in; the initialize handshake must match it exactly.
+    /// The opt-in static contract for a pure-tool plugin. By default it is
+    /// discovered through the shared catalog and started on its first call;
+    /// resident exposure and startup can be overridden independently.
     pub lazy: Option<LazyDecl>,
 }
 
 /// The `lazy` sidecar declaration: which tools this pure-tool plugin
-/// provides, described statically so discovery and `extension_search` never
-/// need to start it. For a resident every wire tool is listed; for a script
+/// provides, described statically so `extension_search` never needs to
+/// start it. For a resident every wire tool is listed; for a script
 /// tool the `--- yak-tool:` header already declares its one tool, so only
 /// `description` is allowed.
 #[derive(Clone, Debug, Default)]
 pub struct LazyDecl {
     /// one-line plugin blurb, shown by `extension_search`
     pub description: String,
+    /// Absent means discovery exposure; presence is rejected for scripts.
+    pub exposure: Option<ToolExposure>,
+    /// Absent means on-call startup; presence is rejected for scripts.
+    pub startup: Option<PluginStartup>,
     /// the statically declared tools, in declaration order
     pub tools: Vec<LazyTool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolExposure {
+    Discovery,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginStartup {
+    OnCall,
+    Eager,
+}
+
+impl LazyDecl {
+    pub fn uses_discovery(&self) -> bool {
+        self.exposure != Some(ToolExposure::Direct)
+    }
+
+    pub fn starts_eagerly(&self) -> bool {
+        self.startup == Some(PluginStartup::Eager)
+    }
 }
 
 /// One statically declared tool: the schema the model is shown and the
@@ -98,6 +124,8 @@ pub struct LazyDecl {
 pub struct LazyTool {
     pub name: String,
     pub description: String,
+    /// Static search metadata, not part of the runtime handshake contract.
+    pub keywords: Vec<String>,
     pub schema: Value,
     pub tier: Tier,
     /// per-tool timeout in seconds (`timeout_secs`); `None` follows the
@@ -317,6 +345,30 @@ fn parse_lazy(value: &Value, path: &Path) -> Result<LazyDecl, String> {
             })?
             .to_string();
     }
+    if let Some(v) = object.get("exposure") {
+        decl.exposure = Some(match v.as_str() {
+            Some("discovery") => ToolExposure::Discovery,
+            Some("direct") => ToolExposure::Direct,
+            _ => {
+                return Err(format!(
+                    "manifest {}: \"lazy.exposure\" must be \"discovery\" or \"direct\"",
+                    path.display()
+                ));
+            }
+        });
+    }
+    if let Some(v) = object.get("startup") {
+        decl.startup = Some(match v.as_str() {
+            Some("on_call") => PluginStartup::OnCall,
+            Some("eager") => PluginStartup::Eager,
+            _ => {
+                return Err(format!(
+                    "manifest {}: \"lazy.startup\" must be \"on_call\" or \"eager\"",
+                    path.display()
+                ));
+            }
+        });
+    }
     if let Some(v) = object.get("tools") {
         let tools = v
             .as_array()
@@ -393,9 +445,26 @@ fn parse_lazy_tool(value: &Value, path: &Path) -> Result<LazyTool, String> {
         None | Some(Value::Null) => None,
         Some(v) => v.as_u64().filter(|secs| *secs > 0),
     };
+    let mut keywords = Vec::new();
+    if let Some(value) = object.get("keywords") {
+        let values = value.as_array().ok_or_else(|| {
+            format!(
+                "manifest {}: lazy tool '{name}' \"keywords\" must be a list of nonblank strings",
+                path.display()
+            )
+        })?;
+        for value in values {
+            let keyword = value.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!(
+                "manifest {}: lazy tool '{name}' \"keywords\" must be a list of nonblank strings",
+                path.display()
+            ))?;
+            keywords.push(keyword.trim().to_string());
+        }
+    }
     Ok(LazyTool {
         name,
         description,
+        keywords,
         schema,
         tier,
         timeout,
@@ -804,10 +873,10 @@ pub(super) fn discover_in(
                 // a lazy list there would be a second, divergent source of
                 // truth for the same schema
                 if let Some(lazy) = spec.manifest.as_ref().and_then(|m| m.lazy.as_ref())
-                    && !lazy.tools.is_empty()
+                    && (!lazy.tools.is_empty() || lazy.exposure.is_some() || lazy.startup.is_some())
                 {
                     return Err(format!(
-                        "extension {name}: a script tool's --- yak-tool: header already declares its tool; \"lazy\" takes only \"description\""
+                        "extension {name}: a script tool's --- yak-tool: header already declares its tool; \"lazy\" takes only \"description\" (\"exposure\" and \"startup\" are resident-only)"
                     ));
                 }
                 spec.owner = name.clone();

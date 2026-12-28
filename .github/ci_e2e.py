@@ -132,6 +132,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
             seen["last_prompt"] = prompt_of(messages)
             seen["last_messages"] = messages
             seen.setdefault("prompts", []).append(prompt_of(messages))
+        if body.get("model") == "m-catalog":
+            state = seen["catalog_case"]
+            history = [m for m in messages if m.get("role") == "tool"]
+            if not history:
+                state["started_before_request"] = state["marker"].exists()
+                state["tool_names"] = seen["tools"][:]
+                state["tool_definitions"] = body.get("tools", [])
+            if state["exposure"] == "discovery" and not history:
+                name = "extension_search"
+                arguments = {"query": "identifier missing", "match": "any",
+                             "plugin": "catalog", "tier": "read"}
+            elif len(history) < (2 if state["exposure"] == "discovery" else 1):
+                if history:
+                    content = history[-1].get("content", "")
+                    assert "catalog/lookup" in content, content
+                    assert not state["marker"].exists() or state["startup"] == "eager"
+                name = "lookup" if state["exposure"] == "direct" else "extension_call"
+                arguments = ({"text": "hello"} if name == "lookup" else
+                             {"plugin": "catalog", "tool": "lookup", "args": {"text": "hello"}})
+            else:
+                assert "catalog result" in history[-1].get("content", ""), history
+                self.sse([
+                    {"choices": [{"index": 0, "delta": {"content": "catalog done"}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ])
+                return
+            self.sse([
+                {"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": f"catalog_{len(history)}", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(arguments)}}]}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ])
+            return
         if body.get("model") in ("m-pin", "m-other"):
             # model_pin lane: record the model and effort the request carries
             seen.setdefault("pin_bodies", []).append({
@@ -1267,6 +1300,75 @@ for line in sys.stdin:
     print("extension contracts passed (required readiness, lazy activation, protocol versions)")
 
 
+def check_catalog_policies(binary):
+    """Exposure and startup stay independent through actual model/tool rounds."""
+    script = '''import json, os, sys
+for stream in (sys.stdin, sys.stdout, sys.stderr):
+    stream.reconfigure(encoding="utf-8")
+with open(os.environ["CATALOG_MARKER"], "a", encoding="utf-8") as f:
+    f.write("started\\n")
+for line in sys.stdin:
+    req = json.loads(line)
+    kind = req.get("type")
+    if kind == "shutdown":
+        break
+    if kind == "initialize":
+        result = {"tools": [json.loads(os.environ["CATALOG_TOOL"])]}
+    elif kind == "call_tool":
+        result = "catalog result"
+    else:
+        result = None
+    print(json.dumps({"id": req.get("id"), "result": result}), flush=True)
+'''
+    tool = {"name": "lookup", "description": "Look up a record", "tier": "read",
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                           "required": ["text"]}}
+    for exposure in ("discovery", "direct"):
+        for startup in ("on_call", "eager"):
+            with tempfile.TemporaryDirectory(prefix="yak-catalog-ci-") as scratch:
+                root = Path(scratch)
+                user, work = root / "user", root / "work"
+                plugin = user / "extensions" / "catalog"
+                plugin.mkdir(parents=True)
+                work.mkdir()
+                marker = root / "started.log"
+                (plugin / "main.py").write_text(script, encoding="utf-8")
+                declaration = dict(tool, keywords=["identifier", "记录"])
+                (plugin / "main.yak.json").write_text(json.dumps({
+                    "command": [sys.executable, "-u"],
+                    "lazy": {"description": "Fixture catalog", "exposure": exposure,
+                             "startup": startup, "tools": [declaration]},
+                }), encoding="utf-8")
+                (user / "config.json").write_text(json.dumps({"providers": {"mock": {
+                    "kind": "openai-compat", "base_url": f"http://127.0.0.1:{PORT}/v1",
+                    "api_key": "sk-ci", "models": ["m-catalog"],
+                }}}), encoding="utf-8")
+                env = dict(os.environ, YAK_USER_PATH=str(user), CATALOG_MARKER=str(marker),
+                           CATALOG_TOOL=json.dumps(tool), NO_COLOR="1")
+                env.pop("YAK_MODEL", None)
+                state = {"marker": marker, "exposure": exposure, "startup": startup}
+                seen["catalog_case"] = state
+                out = run([binary, "--json", "--no-session", "-m", "mock/m-catalog",
+                           "--tools", "lookup", "--approval", "allow", "lookup hello"],
+                          env, cwd=str(work), stdin=subprocess.DEVNULL)
+                assert out.returncode == 0, (out.stdout, out.stderr)
+                events = [json.loads(line) for line in out.stdout.splitlines()]
+                result = [e for e in events if e.get("type") == "result"]
+                assert result and "catalog done" in result[-1]["text"], events
+                assert not any(e.get("is_error") for e in events), events
+                assert state["started_before_request"] == (startup == "eager"), state
+                names = set(state["tool_names"])
+                if exposure == "direct":
+                    assert names == {"lookup"}, names
+                    schema = state["tool_definitions"][0]["function"]["parameters"]
+                    assert schema == tool["parameters"], schema
+                else:
+                    assert names == {"extension_search", "extension_call"}, names
+                assert marker.read_text(encoding="utf-8").splitlines() == ["started"]
+    seen.pop("catalog_case", None)
+    print("catalog policies passed (four modes, discovery filters, static direct calls, tool selection)")
+
+
 def main():
     # absolute: some scenarios run with cwd=work, and a relative binary
     # path would resolve against the child's cwd on posix and vanish
@@ -1977,6 +2079,7 @@ def main():
         f"the project extension call never ran: log={log_now[-200:]!r} out={tp.stdout[-300:]!r}"
 
     check_extension_contracts(binary)
+    check_catalog_policies(binary)
     check_memory_initialization_errors(binary)
     check_unattended_approval(binary)
     check_rpc(binary)

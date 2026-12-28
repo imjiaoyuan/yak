@@ -1869,6 +1869,9 @@ impl Extensions {
         let mut pairs = Vec::new();
         for ext in &self.exts {
             let Some(decl) = &ext.lazy else { continue };
+            if !decl.uses_discovery() {
+                continue;
+            }
             for tool in &decl.tools {
                 pairs.push((ext.name.clone(), tool.name.clone()));
             }
@@ -2313,9 +2316,8 @@ impl Extensions {
     /// `<stem>__<tool>`, which its own `call_tool` never sees (the wire name
     /// stays what the extension advertised).
     ///
-    /// Lazy plugins contribute no schema here: their static catalog mounts
-    /// the two generic tools instead, so a dormant plugin costs two schemas
-    /// total rather than one per tool.
+    /// Discovery exposure mounts only the shared catalog tools. Direct
+    /// exposure mounts static schemas even while the resident is dormant.
     pub fn mount_tools(&self, out: &mut Vec<Box<dyn Tool>>) {
         let mut taken: std::collections::HashSet<String> =
             out.iter().map(|t| t.name().to_string()).collect();
@@ -2343,16 +2345,26 @@ impl Extensions {
             }));
         }
         for ext in &self.exts {
-            // a lazy plugin's tools are reached through `extension_call` for
-            // its whole lifetime, never re-mounted individually after it
-            // starts (that would inject its schemas mid-session)
-            if ext.lazy.is_some() {
-                continue;
-            }
-            let Ok(state) = &*crate::core::sync::lock(&ext.state) else {
-                continue;
+            let tools = if let Some(decl) = &ext.lazy {
+                if decl.uses_discovery() {
+                    continue;
+                }
+                decl.tools
+                    .iter()
+                    .map(|tool| ToolMeta {
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                        schema: tool.schema.clone(),
+                        tier: tool.tier,
+                        timeout: tool.timeout.map(Duration::from_secs),
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let state = crate::core::sync::lock(&ext.state);
+                let Ok(state) = &*state else { continue };
+                state.tools.clone()
             };
-            for meta in &state.tools {
+            for meta in &tools {
                 let description = if meta.description.is_empty() {
                     format!("Extension tool {} from {}", meta.name, ext.name)
                 } else {
@@ -2745,7 +2757,11 @@ impl Extensions {
                         ext.target.clone(),
                         tools,
                         0,
-                        "starts on the first extension_call".to_string(),
+                        if ext.lazy.as_ref().is_some_and(|decl| decl.uses_discovery()) {
+                            "starts on the first extension_call".to_string()
+                        } else {
+                            "starts on the first tool call (direct exposure)".to_string()
+                        },
                     );
                 }
                 match &*crate::core::sync::lock(&ext.state) {
@@ -2896,8 +2912,8 @@ fn failed(name: &str, reason: String, context: Arc<Mutex<Value>>) -> Arc<Ext> {
     })
 }
 
-/// Build the host-side `Ext` without starting it. Eager residents are spawned
-/// by [`connect_one`]; a lazy one stays dormant until `extension_call`.
+/// Build the host-side `Ext` without starting it. [`connect_one`] applies
+/// the startup policy; static tools remain available before activation.
 fn build_ext(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
     let path = &entry.path;
     // keep the static lazy contract on the same one-hour timeout ceiling the
@@ -2954,8 +2970,14 @@ fn build_ext(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell
 
 fn connect_one(entry: &ResidentFile, context: Arc<Mutex<Value>>, model: &ModelCell) -> Arc<Ext> {
     let ext = build_ext(entry, context, model);
-    if ext.lazy.is_none() {
-        ext.spawn_and_handshake(&entry.path);
+    match &ext.lazy {
+        None => ext.spawn_and_handshake(&entry.path),
+        Some(decl) if decl.starts_eagerly() => {
+            // Activation validates purity and the static schema before any
+            // lifecycle surfaces can be used by the rest of the session.
+            let _ = ext.ensure_lazy_started();
+        }
+        Some(_) => {}
     }
     ext
 }
