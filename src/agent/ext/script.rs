@@ -25,6 +25,14 @@ impl Tool for ScriptTool {
     fn tier(&self) -> Tier {
         self.spec.tier
     }
+    fn extension_identity(&self) -> Option<(&str, &str)> {
+        let owner = if self.spec.owner.is_empty() {
+            &self.spec.name
+        } else {
+            &self.spec.owner
+        };
+        Some((owner, &self.spec.name))
+    }
     fn description(&self) -> &str {
         &self.description
     }

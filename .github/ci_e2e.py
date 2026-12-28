@@ -132,6 +132,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             seen["last_prompt"] = prompt_of(messages)
             seen["last_messages"] = messages
             seen.setdefault("prompts", []).append(prompt_of(messages))
+        if body.get("model") == "m-diagnostics":
+            history = [m for m in messages if m.get("role") == "tool"]
+            step = len(history)
+            if step == 0:
+                name, arguments = "plugin_status", {"plugin": "helper", "detail": "tools"}
+            elif step == 1:
+                report = json.loads(history[-1]["content"])
+                plugin = report["plugins"][0]
+                assert plugin["state"] == "dormant", report
+                assert plugin["tools"][0]["selection"]["callable"] is True, report
+                assert plugin["tools"][1]["selection"]["callable"] is False, report
+                assert not seen["diagnostic_marker"].exists()
+                name, arguments = "extension_call", {"plugin": "helper", "tool": "lookup", "args": {}}
+            elif step == 2:
+                assert "helper result" in history[-1]["content"], history
+                name, arguments = "plugin_status", {"plugin": "helper"}
+            elif step == 3:
+                report = json.loads(history[-1]["content"])
+                assert report["plugins"][0]["state"] == "ready", report
+                assert "PRIVATE_DIAGNOSTIC_SENTINEL" not in history[-1]["content"], report
+                name, arguments = "plugin_status", {"plugin": "disabled"}
+            else:
+                report = json.loads(history[-1]["content"])
+                assert report["state"] == "configured_disabled", report
+                self.sse([
+                    {"choices": [{"index": 0, "delta": {"content": "diagnostics done"}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ])
+                return
+            self.sse([
+                {"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": f"diagnostic_{step}", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(arguments)}}]}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ])
+            return
         if body.get("model") == "m-catalog":
             state = seen["catalog_case"]
             history = [m for m in messages if m.get("role") == "tool"]
@@ -1369,6 +1405,62 @@ for line in sys.stdin:
     print("catalog policies passed (four modes, discovery filters, static direct calls, tool selection)")
 
 
+def check_plugin_diagnostics(binary):
+    with tempfile.TemporaryDirectory(prefix="yak-diagnostic-ci-") as scratch:
+        root = Path(scratch)
+        user, work = root / "user", root / "work"
+        extensions = user / "extensions"
+        helper = extensions / "helper"
+        helper.mkdir(parents=True)
+        work.mkdir()
+        source = Path(__file__).resolve().parents[1] / "extensions" / "plugin_status.py"
+        diagnostics = extensions / "diagnostics"
+        diagnostics.mkdir()
+        shutil.copyfile(source, diagnostics / "main.py")
+        (diagnostics / "main.yak.json").write_text(json.dumps({"command": [sys.executable, "-u"]}), encoding="utf-8")
+        tools = [{"name": name, "description": "Fixture tool", "tier": "read",
+                  "parameters": {"type": "object", "properties": {}}}
+                 for name in ("lookup", "hidden")]
+        marker = root / "started.log"
+        (helper / "main.py").write_text('''import json, os, sys
+for stream in (sys.stdin, sys.stdout, sys.stderr):
+    stream.reconfigure(encoding="utf-8")
+with open(os.environ["DIAGNOSTIC_MARKER"], "a", encoding="utf-8") as f:
+    f.write("started\\n")
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") == "shutdown":
+        break
+    result = {"tools": json.loads(os.environ["DIAGNOSTIC_TOOLS"])} if req.get("type") == "initialize" else "helper result"
+    print(json.dumps({"id": req.get("id"), "result": result}), flush=True)
+''', encoding="utf-8")
+        (helper / "main.yak.json").write_text(json.dumps({
+            "command": [sys.executable, "-u"],
+            "lazy": {"description": "Diagnostic fixture", "tools": tools},
+        }), encoding="utf-8")
+        (user / "config.json").write_text(json.dumps({
+            "providers": {"mock": {"kind": "openai-compat",
+                "base_url": f"http://127.0.0.1:{PORT}/v1",
+                "api_key": "PRIVATE_DIAGNOSTIC_SENTINEL", "models": ["m-diagnostics"]}},
+            "extensions": {"disabled": ["disabled"]},
+        }), encoding="utf-8")
+        env = dict(os.environ, YAK_USER_PATH=str(user), DIAGNOSTIC_MARKER=str(marker),
+                   DIAGNOSTIC_TOOLS=json.dumps(tools), PRIVATE_DIAGNOSTIC_SENTINEL="private", NO_COLOR="1")
+        env.pop("YAK_MODEL", None)
+        seen["diagnostic_marker"] = marker
+        out = run([binary, "--json", "--no-session", "-m", "mock/m-diagnostics",
+                   "--tools", "plugin_status,lookup", "--approval", "allow", "inspect helper"],
+                  env, cwd=str(work), stdin=subprocess.DEVNULL)
+        assert out.returncode == 0, (out.stdout, out.stderr)
+        events = [json.loads(line) for line in out.stdout.splitlines()]
+        result = [event for event in events if event.get("type") == "result"]
+        assert result and "diagnostics done" in result[-1]["text"], events
+        assert not any(event.get("is_error") for event in events), events
+        assert marker.read_text(encoding="utf-8").splitlines() == ["started"]
+        seen.pop("diagnostic_marker", None)
+    print("plugin diagnostics passed (dormant/ready refresh, selected targets, disabled config, no activation by inspection)")
+
+
 def main():
     # absolute: some scenarios run with cwd=work, and a relative binary
     # path would resolve against the child's cwd on posix and vanish
@@ -2080,6 +2172,7 @@ def main():
 
     check_extension_contracts(binary)
     check_catalog_policies(binary)
+    check_plugin_diagnostics(binary)
     check_memory_initialization_errors(binary)
     check_unattended_approval(binary)
     check_rpc(binary)

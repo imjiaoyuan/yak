@@ -1207,7 +1207,10 @@ impl Ext {
         let mut line = proto::frame_line(frame);
         if let Some(context) = context {
             let projected = match context_fields {
-                None => Some(serde_json::to_string(context).expect("session context serializes")),
+                None => Some(
+                    serde_json::to_string(&inventory::LegacyContext(context))
+                        .expect("session context serializes"),
+                ),
                 Some([]) => None,
                 Some(fields) => {
                     let mut selected = serde_json::Map::new();
@@ -2570,6 +2573,7 @@ impl Extensions {
     /// along even when the call asks. No subscriber at all runs the call —
     /// the pass-everything default.
     pub fn gate_tool_call(&self, params: &Value) -> Result<GateVerdict, String> {
+        self.refresh_inventory_context();
         // the session's declared hard dependencies come before any tool: a
         // `/reload` that broke or removed one must not be worked around by
         // calling tools of the plugins that still run. This is a deny in the
@@ -3320,6 +3324,9 @@ impl Tool for ExtTool {
     fn name(&self) -> &str {
         &self.exposed
     }
+    fn extension_identity(&self) -> Option<(&str, &str)> {
+        Some((&self.ext.name, &self.tool_name))
+    }
     fn tier(&self) -> Tier {
         self.tier
     }
@@ -3375,6 +3382,7 @@ impl ExtTool {
 }
 
 mod events;
+mod inventory;
 mod lazy;
 mod manifest;
 mod proto;
@@ -3388,6 +3396,8 @@ pub use roots::discover_dirs;
 
 #[cfg(test)]
 mod event_tests;
+#[cfg(test)]
+mod inventory_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]

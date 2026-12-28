@@ -285,7 +285,7 @@ impl Session {
     /// The task-boundary session snapshot supplied to resident extensions.
     pub fn context_json(&self) -> serde_json::Value {
         let context = self.context_stats();
-        serde_json::json!({
+        let mut snapshot = serde_json::json!({
             "thread": self.conversation_id.as_deref(),
             "turn": self.last_turn.as_deref(),
             "persist_error": self.persist_error.as_deref(),
@@ -326,7 +326,21 @@ impl Session {
                     "error": (!reason.is_empty()).then_some(reason),
                 })
             }).collect::<Vec<_>>(),
-        })
+        });
+        if self.extensions.wants_inventory_context() {
+            let (targets, restricted) = self
+                .tool_filter
+                .as_ref()
+                .map(|filter| (filter.lazy_targets.as_slice(), filter.restrict))
+                .unwrap_or((&[], false));
+            snapshot["extension_inventory"] = self.extensions.inventory_context(
+                &self.tools,
+                targets,
+                restricted,
+                crate::core::config::disabled_extensions(),
+            );
+        }
+        snapshot
     }
 
     /// Publish [`Session::context_json`] to the extension host. One shared

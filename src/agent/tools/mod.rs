@@ -101,6 +101,11 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn tier(&self) -> Tier;
     fn description(&self) -> &str;
+    /// Declared extension owner and wire tool name, independent of registry
+    /// collision renaming. Builtins and shared dispatchers have no target.
+    fn extension_identity(&self) -> Option<(&str, &str)> {
+        None
+    }
     /// JSON schema for the arguments object
     fn parameters(&self) -> Value;
     /// one-line human summary shown in the approval prompt
