@@ -5,6 +5,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import faulthandler
 import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1] / "extensions" / "plugin_status.py"
@@ -113,6 +114,9 @@ class PluginStatusTests(unittest.TestCase):
         self.assertIn("plugin-0", replies[2]["result"])
         self.assertIn("unknown tool", replies[3]["error"])
         self.assertIn("unavailable", replies[4]["error"])
+
+
+faulthandler.dump_traceback_later(240, exit=True)
 
 
 if __name__ == "__main__":

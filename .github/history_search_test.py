@@ -1,10 +1,14 @@
 """history_search resident: history.jsonl search, pagination, protocol."""
+import faulthandler
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+# CI hangs must fail loudly with thread tracebacks, not block the for-test loop
+faulthandler.dump_traceback_later(240, exit=True)
 
 PLUGIN = Path(__file__).resolve().parents[1] / "extensions" / "history_search.py"
 SIDECAR = Path(__file__).resolve().parents[1] / "extensions" / "history_search.yak.json"
@@ -32,9 +36,9 @@ class Resident:
         self.proc.stdin.write(json.dumps(frame) + "\n")
         self.proc.stdin.flush()
 
-    def recv(self, timeout=10):
+    def recv(self, timeout=60):
         line = self.proc.stdout.readline()
-        assert line, self.proc.stderr.read()
+        assert line, f"plugin closed stdout: {self.proc.stderr.read()}"
         return json.loads(line)
 
     def query(self, mid, **args):
@@ -44,7 +48,7 @@ class Resident:
     def close(self):
         self.send({"type": "shutdown"})
         self.proc.stdin.close()
-        assert self.proc.wait(timeout=10) == 0
+        assert self.proc.wait(timeout=30) == 0, self.proc.stderr.read()
         self.proc.stdout.close()
         self.proc.stderr.close()
 

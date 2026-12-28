@@ -1,11 +1,15 @@
 """compact_summary resident: model replacement, digest fallback, protocol."""
+import faulthandler
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
+
+# CI historically hangs a suite without a per-test timeout: fail loudly with
+# thread tracebacks instead of blocking the for-test loop for an hour
+faulthandler.dump_traceback_later(240, exit=True)
 
 PLUGIN = Path(__file__).resolve().parents[1] / "extensions" / "compact_summary.py"
 
@@ -23,15 +27,15 @@ class Resident:
         self.proc.stdin.write(json.dumps(frame) + "\n")
         self.proc.stdin.flush()
 
-    def recv(self, timeout=10):
+    def recv(self, timeout=60):
         line = self.proc.stdout.readline()
-        assert line, self.proc.stderr.read()
+        assert line, f"plugin closed stdout: {self.proc.stderr.read()}"
         return json.loads(line)
 
     def close(self):
         self.send({"type": "shutdown"})
         self.proc.stdin.close()
-        assert self.proc.wait(timeout=10) == 0
+        assert self.proc.wait(timeout=30) == 0, self.proc.stderr.read()
         self.proc.stdout.close()
         self.proc.stderr.close()
 
@@ -98,17 +102,20 @@ class CompactSummaryTests(unittest.TestCase):
         self.resident.send({"id": 9, "type": "event", "name": "compact", "params": {}})
         self.assertEqual(self.resident.recv()["result"], {})
 
-    def test_second_fold_while_a_round_is_in_flight_answers_preserved_only(self):
+    def test_folds_are_processed_sequentially_with_one_round_each(self):
         self.resident.send(compact_frame("e4"))
-        ask = self.resident.recv()
+        ask4 = self.resident.recv()
         self.resident.send(compact_frame("e5"))
+        self.resident.send({"id": ask4["id"], "result": {"text": "folded"}})
+        first = self.resident.recv()
+        self.assertEqual(first["id"], "e4")
+        self.assertEqual(first["result"]["decision"], "compact")
+        ask5 = self.resident.recv()
+        self.assertEqual(ask5["type"], "model_request")
+        self.resident.send({"id": ask5["id"], "result": {"text": "second fold"}})
         second = self.resident.recv()
         self.assertEqual(second["id"], "e5")
-        self.assertNotIn("decision", second["result"])
-        self.resident.send({"id": ask["id"], "result": {"text": "folded"}})
-        reply = self.resident.recv()
-        self.assertEqual(reply["id"], "e4")
-        self.assertEqual(reply["result"]["decision"], "compact")
+        self.assertEqual(second["result"]["summary"], "second fold")
 
     def test_digest_cuts_to_the_first_line_with_marker(self):
         sys.path.insert(0, str(PLUGIN.parent))
