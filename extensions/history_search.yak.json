@@ -1,0 +1,34 @@
+{
+  "lazy": {
+    "description": "Search past REPL inputs in the user's line-editing history without starting a conversation.",
+    "tools": [
+      {
+        "name": "history_search",
+        "description": "Search the user's past REPL inputs (the persisted line-editing history, not conversation transcripts). Case-insensitive words, all required, matched against input text and timestamps; empty query lists the newest entries. Newest first, paginated. Read-only.",
+        "keywords": ["history", "历史", "输入", "repl", "command"],
+        "tier": "read",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "whitespace-separated words, all required (e.g. a command fragment or a YYYY-MM-DD stamp); empty lists the newest entries"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "description": "page size, default 20"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "zero-based page offset over matches"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}
