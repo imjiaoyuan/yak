@@ -39,6 +39,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: RPC client behavior
+        run: node --test .github/rpc_client_test.mjs
       - name: Extension content layouts
         run: python .github/extension_layout_test.py
       - name: Extension behavior
@@ -54,6 +56,8 @@ jobs:
         run: python .github/ci_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: RPC command and interaction smoke
         run: python .github/rpc_surfaces_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+      - name: RPC client host smoke
+        run: node .github/rpc_client_e2e.mjs target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Bioinformatics host smoke
         run: python .github/bioinformatics_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Independent-window collaboration smoke

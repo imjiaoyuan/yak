@@ -53,29 +53,28 @@ impl Session {
             let Some(owner) = self.extensions.command_owner(&name) else {
                 continue;
             };
-            commands.push(json!({
-                "name": name,
-                "owner": owner.name,
-            }));
+            commands.push(owner.command_metadata(&name));
         }
         json!({ "commands": commands })
     }
 
     /// Every skill mounted by a ready extension, in registry order.
     pub fn available_skills(&self) -> Value {
-        let skills: Vec<Value> = self
-            .extensions
-            .skills()
-            .into_iter()
-            .map(|skill| {
-                json!({
-                    "name": skill.name,
-                    "description": skill.description,
-                    "model_invocation": skill.model_invocation,
-                })
-            })
-            .collect();
-        json!({ "skills": skills })
+        json!({ "skills": self.extensions.skill_descriptors() })
+    }
+
+    pub fn available_plugins(&self) -> Value {
+        let (targets, restricted) = self
+            .tool_filter
+            .as_ref()
+            .map(|filter| (filter.lazy_targets.as_slice(), filter.restrict))
+            .unwrap_or((&[], false));
+        self.extensions.inventory_context(
+            &self.tools,
+            targets,
+            restricted,
+            crate::core::config::disabled_extensions(),
+        )
     }
 
     /// Run one extension command with the current session context and parse
@@ -290,13 +289,15 @@ done
     fn available_commands_lists_names_and_owning_extension() {
         let host = host_with_initialize("surfaces", r#"{"commands":["alpha","beta"]}"#);
         let session = test_session(host);
-        assert_eq!(
-            session.available_commands(),
-            json!({"commands":[
-                {"name":"alpha","owner":"surfaces"},
-                {"name":"beta","owner":"surfaces"}
-            ]})
-        );
+        let rows = session.available_commands();
+        assert_eq!(rows["commands"].as_array().unwrap().len(), 2);
+        for (index, name) in ["alpha", "beta"].iter().enumerate() {
+            let row = &rows["commands"][index];
+            assert_eq!(row["name"], *name);
+            assert_eq!(row["owner"], "surfaces");
+            assert_eq!(row["requires_idle"], true);
+            assert!(row["plugin_path"].is_string());
+        }
     }
 
     #[cfg(unix)]
@@ -310,8 +311,8 @@ done
         assert_eq!(
             session.available_skills(),
             json!({"skills":[
-                {"name":"review","description":"review code","model_invocation":true},
-                {"name":"hidden","description":"secret","model_invocation":false}
+                {"name":"review","owner":"skills-host","description":"review code","model_invocation":true},
+                {"name":"hidden","owner":"skills-host","description":"secret","model_invocation":false}
             ]})
         );
     }

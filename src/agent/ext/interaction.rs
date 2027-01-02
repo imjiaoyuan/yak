@@ -70,7 +70,7 @@ struct InteractionSlot(Arc<InteractionBroker>);
 
 impl Drop for InteractionSlot {
     fn drop(&mut self) {
-        self.0.workers.fetch_sub(1, Ordering::Relaxed);
+        self.0.workers.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -186,6 +186,8 @@ impl InteractionBroker {
         } else {
             Reply::Value(value.expect("checked"))
         };
+        // Send while holding the same admission lock so timeout/abort cannot
+        // observe the request as gone before its delivered reply is queued.
         pending
             .tx
             .send(reply)
@@ -203,6 +205,25 @@ impl InteractionBroker {
         for pending in cancelled {
             let _ = pending.tx.send(Reply::Cancelled);
         }
+    }
+
+    /// Settle admitted workers before a normal RPC exit so close events are
+    /// emitted before the process goes away. Teardown remains bounded.
+    pub fn shutdown(&self) -> Result<(), String> {
+        self.close();
+        self.settle_workers(Duration::from_secs(2))
+    }
+
+    /// Wait for workers to emit their close events after cancellation.
+    pub fn settle_workers(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while self.workers.load(Ordering::Acquire) != 0 {
+            if Instant::now() >= deadline {
+                return Err("interaction workers did not settle before deadline".to_string());
+            }
+            std::thread::sleep(POLL_SLICE);
+        }
+        Ok(())
     }
 
     /// Cancel every pending interaction while keeping the broker usable.
@@ -306,34 +327,65 @@ impl InteractionBroker {
             return Err("interaction event emitter panicked".to_string());
         }
         let deadline = Instant::now() + timeout;
-        loop {
+        let (outcome, status) = loop {
+            if let Ok(reply) = rx.try_recv() {
+                match reply {
+                    Reply::Value(value) => break (Ok(value), "answered"),
+                    Reply::Cancelled => {
+                        break (Err("interaction cancelled".to_string()), "cancelled");
+                    }
+                }
+            }
             if let Some(reason) = abort() {
-                self.remove_pending(&id);
-                return Err(reason);
+                if self.remove_pending(&id).is_some() {
+                    break (Err(reason), "abandoned");
+                }
+                match rx.try_recv() {
+                    Ok(Reply::Value(value)) => break (Ok(value), "answered"),
+                    Ok(Reply::Cancelled) => {
+                        break (Err("interaction cancelled".to_string()), "cancelled");
+                    }
+                    Err(_) => break (Err(reason), "abandoned"),
+                }
             }
             let now = Instant::now();
             if now >= deadline {
                 if self.remove_pending(&id).is_none() {
                     match rx.try_recv() {
-                        Ok(Reply::Value(value)) => return Ok(value),
-                        Ok(Reply::Cancelled) => return Err("interaction cancelled".to_string()),
+                        Ok(Reply::Value(value)) => break (Ok(value), "answered"),
+                        Ok(Reply::Cancelled) => {
+                            break (Err("interaction cancelled".to_string()), "cancelled");
+                        }
                         Err(_) => {}
                     }
                 }
                 let secs = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
-                return Err(format!("interaction '{method}' timed out after {secs}s"));
+                break (
+                    Err(format!("interaction '{method}' timed out after {secs}s")),
+                    "timeout",
+                );
             }
             let wait = (deadline - now).min(POLL_SLICE);
             match rx.recv_timeout(wait) {
-                Ok(Reply::Value(value)) => return Ok(value),
-                Ok(Reply::Cancelled) => return Err("interaction cancelled".to_string()),
+                Ok(Reply::Value(value)) => break (Ok(value), "answered"),
+                Ok(Reply::Cancelled) => {
+                    break (Err("interaction cancelled".to_string()), "cancelled");
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.remove_pending(&id);
-                    return Err("interaction cancelled".to_string());
+                    break (Err("interaction cancelled".to_string()), "abandoned");
                 }
             }
+        };
+        let closed = json!({
+            "type": "interaction_closed", "request": id,
+            "owner": owner, "method": method, "status": status,
+        });
+        if std::panic::catch_unwind(AssertUnwindSafe(|| (self.emitter)(closed))).is_err() {
+            return Err("interaction close event emitter panicked".to_string());
         }
+        outcome
     }
 }
 
@@ -819,6 +871,16 @@ mod tests {
         };
         assert_eq!(broker.respond(&request, None, true), Ok(true));
         assert_eq!(handle.join().unwrap().unwrap_err(), "interaction cancelled");
+        let lock = crate::core::sync::lock(&events);
+        let close = lock
+            .iter()
+            .find(|event| {
+                event["type"] == "interaction_closed" && event["request"] == request.as_str()
+            })
+            .unwrap();
+        assert_eq!(close["status"], "cancelled");
+        drop(lock);
+        broker.settle_workers(Duration::from_secs(1)).unwrap();
 
         let worker = Arc::clone(&broker);
         let handle = std::thread::spawn(move || {
@@ -831,7 +893,12 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if crate::core::sync::lock(&events).len() == 2 {
+            if crate::core::sync::lock(&events)
+                .iter()
+                .filter(|event| event["type"] == "interaction_request")
+                .count()
+                == 2
+            {
                 break;
             }
             assert!(
@@ -866,7 +933,11 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("timed out after 1s"), "{error}");
         assert_eq!(broker.pending(), json!([]));
-        assert_eq!(crate::core::sync::lock(&events).len(), 1);
+        let events = crate::core::sync::lock(&events);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["type"], "interaction_closed");
+        assert_eq!(events[1]["status"], "timeout");
+        drop(events);
 
         let error = broker
             .request(
@@ -944,7 +1015,10 @@ done
         assert_eq!(frame["id"], "ui-1", "plugin id must be preserved: {frame}");
         assert_eq!(frame["result"], true, "{frame}");
         let events = crate::core::sync::lock(&emitted);
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["type"], "interaction_closed");
+        assert_eq!(events[1]["request"], events[0]["request"]);
+        assert_eq!(events[1]["status"], "answered");
         assert_eq!(events[0]["type"], "interaction_request");
         assert_eq!(events[0]["method"], "confirm");
         drop(ext);

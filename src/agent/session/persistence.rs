@@ -387,19 +387,8 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
         }
         // A signed final assistant is retained whole; older/plain responses
         // live only in `response`. Do not duplicate an already kept answer.
-        let legacy_thinking_only = turn.reasoning.as_ref().is_some_and(|text| !text.is_empty())
-            && !turn
-                .messages
-                .iter()
-                .any(|msg| matches!(msg, Msg::Assistant { .. }));
-        if !turn.has_stored_response() && (!turn.response.is_empty() || legacy_thinking_only) {
-            msgs.push(Msg::Assistant {
-                text: turn.response.clone(),
-                tool_calls: Vec::new(),
-                reasoning: turn.reasoning.clone(),
-                reasoning_meta: None,
-                effort: None,
-            });
+        if let Some(response) = turn.unstored_response() {
+            msgs.push(response);
         }
     }
     // Only the kept window is worth reading off disk: an older image rides as

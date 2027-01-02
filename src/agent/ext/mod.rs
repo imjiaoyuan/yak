@@ -103,6 +103,8 @@ pub struct SkillMeta {
     pub description: String,
     /// false = excluded from the system-prompt list; only /skill:name works
     pub model_invocation: bool,
+    /// Optional plugin-declared provenance; never used as file authority.
+    pub metadata: Value,
 }
 
 /// Transport family a provider plugin asks the host to speak for it.
@@ -126,6 +128,7 @@ pub struct ExtState {
     /// advertised tools, commands and event subscriptions
     tools: Vec<ToolMeta>,
     commands: Vec<String>,
+    command_metadata: std::collections::HashMap<String, Value>,
     events: Vec<String>,
     /// a section appended to the agent system prompt (the `<available_skills>`
     /// block when this is the skills plugin); None when the extension
@@ -1278,6 +1281,22 @@ impl Ext {
             .as_ref()
             .ok()
             .and_then(|s| s.system_section.clone())
+    }
+
+    pub fn command_metadata(&self, name: &str) -> Value {
+        let state = crate::core::sync::lock(&self.state);
+        let mut row = state
+            .as_ref()
+            .ok()
+            .and_then(|state| state.command_metadata.get(name))
+            .cloned()
+            .unwrap_or_else(|| json!({"name": name}));
+        row["owner"] = json!(self.name);
+        row["requires_idle"] = json!(true);
+        if let Some(path) = &self.path {
+            row["plugin_path"] = json!(path);
+        }
+        row
     }
 
     /// This connection's own advertised skills (empty on any failure).
@@ -2743,6 +2762,22 @@ impl Extensions {
         self.exts.iter().flat_map(|ext| ext.skills()).collect()
     }
 
+    pub fn skill_descriptors(&self) -> Vec<Value> {
+        self.exts
+            .iter()
+            .flat_map(|ext| {
+                ext.skills().into_iter().map(|skill| {
+                    let mut row = skill.metadata;
+                    row["name"] = json!(skill.name);
+                    row["description"] = json!(skill.description);
+                    row["model_invocation"] = json!(skill.model_invocation);
+                    row["owner"] = json!(ext.name);
+                    row
+                })
+            })
+            .collect()
+    }
+
     /// Every slash command any ready extension registered, for completion.
     pub fn command_names(&self) -> Vec<String> {
         self.exts
@@ -3041,16 +3076,7 @@ impl Ext {
             proto::validate_initialize_protocol(result)?;
             let context_fields = parse_context_fields(result)?;
             let tools = parse_tools(result);
-            let commands = result
-                .get("commands")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let (commands, command_metadata) = parse_commands(result)?;
             let events = result
                 .get("events")
                 .and_then(Value::as_array)
@@ -3077,6 +3103,7 @@ impl Ext {
             *crate::core::sync::lock(&self.state) = Ok(ExtState {
                 tools,
                 commands,
+                command_metadata,
                 events,
                 system_section,
                 skills,
@@ -3252,6 +3279,56 @@ fn parse_context_fields(result: &Value) -> Result<Option<Vec<String>>, String> {
     Ok(Some(fields))
 }
 
+type CommandDeclarations = (Vec<String>, std::collections::HashMap<String, Value>);
+
+fn parse_commands(result: &Value) -> Result<CommandDeclarations, String> {
+    let Some(declarations) = result.get("commands") else {
+        return Ok((Vec::new(), std::collections::HashMap::new()));
+    };
+    let declarations = declarations
+        .as_array()
+        .ok_or("initialize commands must be an array")?;
+    let mut names = Vec::new();
+    let mut metadata = std::collections::HashMap::new();
+    for declaration in declarations {
+        let name = declaration
+            .as_str()
+            .or_else(|| declaration.get("name").and_then(Value::as_str))
+            .ok_or("a command needs a name string")?;
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("invalid command name '{name}'"));
+        }
+        if metadata.contains_key(name) {
+            return Err(format!("duplicate command '{name}'"));
+        }
+        let mut row = json!({"name": name});
+        if declaration.is_object() {
+            for key in ["description", "usage"] {
+                if let Some(value) = declaration.get(key) {
+                    if !value.is_string() {
+                        return Err(format!("command '{name}' {key} must be a string"));
+                    }
+                    row[key] = value.clone();
+                }
+            }
+            if let Some(schema) = declaration.get("args_schema") {
+                if !schema.is_object() || schema["type"] != "string" {
+                    return Err(format!(
+                        "command '{name}' args_schema must describe the raw argument string"
+                    ));
+                }
+                row["args_schema"] = schema.clone();
+            }
+        }
+        names.push(name.to_string());
+        metadata.insert(name.to_string(), row);
+    }
+    Ok((names, metadata))
+}
+
 /// The `skills` array of an initialize reply: `{name, description,
 /// model_invocation?}` objects, an absent `model_invocation` reading true
 /// (the skill is listed to the model). Entries without a name are dropped.
@@ -3263,7 +3340,14 @@ fn parse_skills(result: &Value) -> Vec<SkillMeta> {
             a.iter()
                 .filter_map(|s| {
                     let name = s.get("name")?.as_str()?;
+                    let mut metadata = serde_json::Map::new();
+                    for key in ["path", "scope", "source"] {
+                        if let Some(value) = s.get(key).filter(|value| value.is_string()) {
+                            metadata.insert(key.to_string(), value.clone());
+                        }
+                    }
                     Some(SkillMeta {
+                        metadata: Value::Object(metadata),
                         name: name.to_string(),
                         description: s
                             .get("description")

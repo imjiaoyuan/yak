@@ -177,12 +177,27 @@ fn respond(id: Option<&str>, command: &str, data: serde_json::Value) {
 }
 
 fn respond_err(id: Option<&str>, command: &str, message: &str) {
+    respond_err_code(
+        id,
+        command,
+        if command == "parse" {
+            "invalid_argument"
+        } else {
+            "operation_failed"
+        },
+        message,
+    );
+}
+
+fn respond_err_code(id: Option<&str>, command: &str, code: &str, message: &str) {
     emit(&serde_json::json!({
         "id": id,
         "type": "response",
         "command": command,
         "success": false,
         "error": message,
+        "error_code": code,
+        "retryable": code == "busy",
     }));
 }
 
@@ -226,6 +241,9 @@ struct Rpc {
     idle_snapshot: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
     resources_revision: u64,
     operation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    queries: std::sync::mpsc::SyncSender<queries::Work>,
+    interaction_context:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
 }
 
 /// The RPC process's event stamper and per-thread journal. Events seen before
@@ -378,6 +396,24 @@ impl Rpc {
                 "resources": resources,
             }),
         );
+        *crate::core::sync::lock(&self.idle_snapshot) = self.state();
+    }
+
+    fn session_changed(&mut self, reason: &str) {
+        emit_event(
+            &self.events,
+            &serde_json::json!({
+                "type": "session", "protocol": RPC_PROTOCOL,
+                "thread": self.session.conversation_id,
+                "cwd": self.session.cwd.display().to_string(),
+            }),
+        );
+        self.resources_changed(
+            reason,
+            &[
+                "session", "models", "tools", "commands", "skills", "plugins",
+            ],
+        );
     }
 
     /// `get_state`'s data: everything a supervisor pins its UI to.
@@ -496,10 +532,16 @@ enum Command {
     GetCapabilities {
         id: Option<String>,
     },
+    GetSchema {
+        id: Option<String>,
+    },
     GetCommands {
         id: Option<String>,
     },
     GetSkills {
+        id: Option<String>,
+    },
+    GetPlugins {
         id: Option<String>,
     },
     RunExtension {
@@ -724,8 +766,10 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "interrupt" => Ok(Command::Interrupt { id }),
         "get_state" => Ok(Command::GetState { id }),
         "get_capabilities" => Ok(Command::GetCapabilities { id }),
+        "get_schema" => Ok(Command::GetSchema { id }),
         "get_commands" => Ok(Command::GetCommands { id }),
         "get_skills" => Ok(Command::GetSkills { id }),
+        "get_plugins" => Ok(Command::GetPlugins { id }),
         "run_command" => {
             let name =
                 optional_string(&v, "name")?.ok_or("run_command needs a nonempty \"name\"")?;
@@ -886,6 +930,12 @@ const RPC_FEATURES: &[&str] = &[
     "extension-commands",
     "resource-reload",
     "plugin-interactions",
+    "live-queries",
+    "structured-errors",
+    "interaction-lifecycle",
+    "resource-metadata",
+    "plugin-inventory",
+    "protocol-schema",
 ];
 
 const RPC_COMMANDS: &[&str] = &[
@@ -899,8 +949,10 @@ const RPC_COMMANDS: &[&str] = &[
     "interrupt",
     "get_state",
     "get_capabilities",
+    "get_schema",
     "get_commands",
     "get_skills",
+    "get_plugins",
     "run_command",
     "reload",
     "set_model",
@@ -925,6 +977,7 @@ const RPC_EVENTS: &[&str] = &[
     "session",
     "resources_changed",
     "interaction_request",
+    "interaction_closed",
     "text",
     "reasoning",
     "tool_start",
@@ -945,12 +998,26 @@ const RPC_EVENTS: &[&str] = &[
     "error",
 ];
 
+const RPC_ERROR_CODES: &[&str] = &[
+    "invalid_argument",
+    "unsupported",
+    "busy",
+    "not_found",
+    "failed_precondition",
+    "operation_failed",
+];
+
+fn schema_json() -> serde_json::Value {
+    serde_json::from_str(include_str!("rpc/schema.json")).expect("bundled RPC schema is valid JSON")
+}
+
 fn capabilities_json() -> serde_json::Value {
     serde_json::json!({
         "protocol": RPC_PROTOCOL,
         "features": RPC_FEATURES,
         "commands": RPC_COMMANDS,
         "events": RPC_EVENTS,
+        "error_codes": RPC_ERROR_CODES,
     })
 }
 
@@ -1012,6 +1079,8 @@ fn accept_message(
     Ok((data, true))
 }
 
+mod queries;
+
 type ActiveRun =
     std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<LiveRun>>>>>;
 
@@ -1021,6 +1090,7 @@ fn spawn_stdin_reader(
     idle_snapshot: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
     operation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     events: std::sync::Arc<std::sync::Mutex<RpcEvents>>,
+    query_tx: std::sync::mpsc::SyncSender<queries::Work>,
 ) -> CmdRx {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1052,13 +1122,37 @@ fn spawn_stdin_reader(
                             id,
                             interaction_methods,
                         }) => {
+                            if interaction_methods.iter().any(|method| {
+                                !["confirm", "select", "input"].contains(&method.as_str())
+                            }) {
+                                respond_err_code(
+                                    id.as_deref(),
+                                    "initialize",
+                                    "unsupported",
+                                    &format!(
+                                        "unsupported interaction methods in {interaction_methods:?}; supported methods are confirm, select, input"
+                                    ),
+                                );
+                                continue;
+                            }
+                            let pending =
+                                !interactions.pending().as_array().is_none_or(Vec::is_empty);
                             match interactions.configure(&interaction_methods) {
                                 Ok(()) => respond(
                                     id.as_deref(),
                                     "initialize",
                                     serde_json::json!({"protocol": RPC_PROTOCOL, "interaction_methods": interaction_methods}),
                                 ),
-                                Err(error) => respond_err(id.as_deref(), "initialize", &error),
+                                Err(error) => respond_err_code(
+                                    id.as_deref(),
+                                    "initialize",
+                                    if pending {
+                                        "busy"
+                                    } else {
+                                        "failed_precondition"
+                                    },
+                                    &error,
+                                ),
                             }
                             continue;
                         }
@@ -1074,9 +1168,12 @@ fn spawn_stdin_reader(
                                     "interaction_response",
                                     serde_json::json!({"disposition": if delivered { "delivered" } else { "dropped" }}),
                                 ),
-                                Err(error) => {
-                                    respond_err(id.as_deref(), "interaction_response", &error)
-                                }
+                                Err(error) => respond_err_code(
+                                    id.as_deref(),
+                                    "interaction_response",
+                                    "invalid_argument",
+                                    &error,
+                                ),
                             }
                             continue;
                         }
@@ -1084,8 +1181,27 @@ fn spawn_stdin_reader(
                             respond(id.as_deref(), "get_capabilities", capabilities_json());
                             continue;
                         }
+                        Ok(Command::GetSchema { id }) => {
+                            respond(id.as_deref(), "get_schema", schema_json());
+                            continue;
+                        }
                         other => other,
                     };
+                    if let Ok(command) = &item
+                        && queries::is_query(command)
+                    {
+                        let state = {
+                            let active = crate::core::sync::lock(&active);
+                            match active.as_ref() {
+                                Some(live) => crate::core::sync::lock(live).state.clone(),
+                                None => crate::core::sync::lock(&idle_snapshot).clone(),
+                            }
+                        };
+                        if let Ok(command) = item {
+                            queries::submit(&query_tx, command, &state);
+                        }
+                        continue;
+                    }
                     let active = crate::core::sync::lock(&active);
                     if let Some(live) = active.as_ref() {
                         // Accept and acknowledge steering even while the main
@@ -1169,13 +1285,43 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
     let active: ActiveRun = std::sync::Arc::new(std::sync::Mutex::new(None));
     let interaction_active = active.clone();
     let interaction_events = events.clone();
+    let interaction_context =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            serde_json::Value,
+        >::new()));
+    let broker_context = interaction_context.clone();
+    let interaction_state_context = broker_context.clone();
     let interactions = crate::agent::ext::InteractionBroker::new(move |mut event| {
+        let request = event["request"]
+            .as_str()
+            .expect("broker request id")
+            .to_string();
+        if event["type"] == "interaction_request" {
+            {
+                let active = crate::core::sync::lock(&interaction_active);
+                if let Some(live) = active.as_ref() {
+                    let live = crate::core::sync::lock(live);
+                    event["task_id"] = serde_json::json!(live.task_id);
+                    event["thread"] = live.state["thread"].clone();
+                } else {
+                    event["thread"] = serde_json::json!(
+                        crate::core::sync::lock(&interaction_events).active_thread
+                    );
+                }
+            }
+            crate::core::sync::lock(&interaction_state_context).insert(
+                request,
+                serde_json::json!({
+                    "thread": event["thread"], "task_id": event["task_id"],
+                }),
+            );
+        } else if let Some(context) =
+            crate::core::sync::lock(&interaction_state_context).remove(&request)
         {
-            let active = crate::core::sync::lock(&interaction_active);
-            if let Some(live) = active.as_ref() {
-                let live = crate::core::sync::lock(live);
-                event["task_id"] = serde_json::json!(live.task_id);
-                event["thread"] = live.state["thread"].clone();
+            event["thread"] = context["thread"].clone();
+            if !context["task_id"].is_null() {
+                event["task_id"] = context["task_id"].clone();
             }
         }
         emit_event(&interaction_events, &event);
@@ -1193,6 +1339,8 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
         idle_snapshot: std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),
         resources_revision: 0,
         operation: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        queries: queries::spawn(),
+        interaction_context: broker_context,
     };
     *crate::core::sync::lock(&rpc.idle_snapshot) = rpc.state();
     let rx = spawn_stdin_reader(
@@ -1201,6 +1349,7 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
         rpc.idle_snapshot.clone(),
         rpc.operation.clone(),
         rpc.events.clone(),
+        rpc.queries.clone(),
     );
     // the session event up front: the thread a client may address, and the
     // protocol stamp it pins its parser to (bumped when a record changes)
@@ -1235,13 +1384,25 @@ fn rpc(args: &ParsedArgs) -> Result<i32, String> {
             let deferred = std::mem::take(&mut rpc.deferred);
             for item in deferred {
                 if !handle_idle_item(&mut rpc, Ok(item), &mut exit_code) {
+                    let result = finish_rpc(&rpc);
+                    crate::term::restore_sigint_handler();
+                    result?;
                     return Ok(exit_code);
                 }
             }
         }
     }
+    let result = finish_rpc(&rpc);
     crate::term::restore_sigint_handler();
+    result?;
     Ok(exit_code)
+}
+
+fn finish_rpc(rpc: &Rpc) -> Result<(), String> {
+    let queries = queries::flush(&rpc.queries);
+    let interactions = rpc.interactions.shutdown();
+    queries?;
+    interactions
 }
 
 /// Handle one command while idle (or one deferred from a run). Returns
@@ -1431,6 +1592,10 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             respond(id.as_deref(), "get_capabilities", capabilities_json());
             true
         }
+        Command::GetSchema { id } => {
+            respond(id.as_deref(), "get_schema", schema_json());
+            true
+        }
         Command::GetCommands { id } => {
             respond(
                 id.as_deref(),
@@ -1443,13 +1608,50 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             respond(id.as_deref(), "get_skills", rpc.session.available_skills());
             true
         }
+        Command::GetPlugins { id } => {
+            respond(
+                id.as_deref(),
+                "get_plugins",
+                rpc.session.available_plugins(),
+            );
+            true
+        }
         Command::RunExtension { id, name, args } => {
+            if name.starts_with('/') || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                respond_err_code(
+                    id.as_deref(),
+                    "run_command",
+                    "invalid_argument",
+                    "command names must omit '/' and contain no whitespace or control characters",
+                );
+                return true;
+            }
+            if rpc.session.extensions.command_owner(&name).is_none() {
+                respond_err_code(
+                    id.as_deref(),
+                    "run_command",
+                    "not_found",
+                    &format!("unknown extension command '{name}'"),
+                );
+                return true;
+            }
+            if let Err(error) = rpc.session.extensions.ensure_required() {
+                respond_err_code(id.as_deref(), "run_command", "failed_precondition", &error);
+                return true;
+            }
             crate::core::http::clear_interrupt();
             let result = rpc
                 .session
                 .run_extension_command(&name, &args)
                 .and_then(|outcome| apply_command_outcome(rpc, outcome));
             rpc.interactions.cancel_all();
+            if let Err(error) = rpc
+                .interactions
+                .settle_workers(std::time::Duration::from_secs(2))
+            {
+                eprintln!("Warning: {error}");
+            }
+            rpc.resources_changed("command_completed", &["plugins", "models"]);
             match result {
                 Ok(data) => respond(id.as_deref(), "run_command", data),
                 Err(error) => respond_err(id.as_deref(), "run_command", &error),
@@ -1490,14 +1692,6 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             }
             true
         }
-        Command::ListModels { id } => {
-            let current = rpc.session.model.as_ref().map(|m| m.qualified_id());
-            match list_models(&current) {
-                Ok(data) => respond(id.as_deref(), "list_models", data),
-                Err(e) => respond_err(id.as_deref(), "list_models", &e),
-            }
-            true
-        }
         Command::Compact { id, focus } => {
             // the manual fold runs synchronously here; its events (the
             // `compacting` notice) stream as they happen
@@ -1509,6 +1703,7 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
         }
         Command::NewSession { id } => {
             rpc.session.clear();
+            rpc.session_changed("new_session");
             respond(
                 id.as_deref(),
                 "new_session",
@@ -1518,11 +1713,14 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
         }
         Command::SwitchSession { id, thread } => {
             match switch_session(&mut rpc.session, &thread) {
-                Ok(()) => respond(
-                    id.as_deref(),
-                    "switch_session",
-                    serde_json::json!({"thread": rpc.session.conversation_id}),
-                ),
+                Ok(()) => {
+                    rpc.session_changed("switch_session");
+                    respond(
+                        id.as_deref(),
+                        "switch_session",
+                        serde_json::json!({"thread": rpc.session.conversation_id}),
+                    );
+                }
                 Err(e) => respond_err(id.as_deref(), "switch_session", &e),
             }
             true
@@ -1551,6 +1749,8 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                     rpc.session.conversation_id = Some(forked.clone());
                     rpc.session.thread_lock = lock;
                     rpc.session.branch_parent = None;
+                    rpc.session.refresh_extension_context();
+                    rpc.session_changed("fork");
                     respond(id.as_deref(), "fork", serde_json::json!({"thread": forked}));
                 }
                 None => respond_err(
@@ -1570,11 +1770,14 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                         if cleared { None } else { name.as_deref() },
                     );
                     match result {
-                        Ok(()) => respond(
-                            id.as_deref(),
-                            "name",
-                            serde_json::json!({"name": if cleared { None } else { name }}),
-                        ),
+                        Ok(()) => {
+                            rpc.resources_changed("name", &["sessions"]);
+                            respond(
+                                id.as_deref(),
+                                "name",
+                                serde_json::json!({"name": if cleared { None } else { name }}),
+                            );
+                        }
                         Err(e) => respond_err(id.as_deref(), "name", &e),
                     }
                 }
@@ -1582,188 +1785,15 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             }
             true
         }
-        Command::GetTree { id } => {
-            match rpc.session.conversation_id.as_deref() {
-                Some(cid) => match tree_json(cid) {
-                    Ok(tree) => respond(id.as_deref(), "get_tree", tree),
-                    Err(e) => respond_err(id.as_deref(), "get_tree", &e),
-                },
-                None => respond_err(id.as_deref(), "get_tree", "no session yet"),
-            }
-            true
-        }
-        Command::ListSessions {
-            id,
-            limit,
-            ascending,
-            cwd,
-            search,
-        } => match list_sessions(limit, ascending, cwd.as_deref(), search.as_deref()) {
-            Ok(data) => {
-                respond(id.as_deref(), "list_sessions", data);
-                true
-            }
-            Err(e) => {
-                respond_err(id.as_deref(), "list_sessions", &e);
-                true
-            }
-        },
-        Command::GetSession { id, thread } => {
-            let current = rpc.session.conversation_id.clone();
-            let cwd = rpc.session.cwd.clone();
-            let store = match rpc.session.store.as_ref() {
-                Some(store) => store.clone(),
-                None => match crate::core::threads::Store::open() {
-                    Ok(store) => store,
-                    Err(e) => {
-                        respond_err(id.as_deref(), "get_session", &e);
-                        return true;
-                    }
-                },
-            };
-            match get_session_data(&store, &cwd, current.as_deref(), thread.as_deref()) {
-                Ok(data) => respond(id.as_deref(), "get_session", data),
-                Err(e) => respond_err(id.as_deref(), "get_session", &e),
-            }
-            true
-        }
-        Command::GetMessages {
-            id,
-            thread,
-            limit,
-            before,
-        } => {
-            let current = rpc.session.conversation_id.clone();
-            let cwd = rpc.session.cwd.clone();
-            let store = match rpc.session.store.as_ref() {
-                Some(store) => store.clone(),
-                None => match crate::core::threads::Store::open() {
-                    Ok(store) => store,
-                    Err(e) => {
-                        respond_err(id.as_deref(), "get_messages", &e);
-                        return true;
-                    }
-                },
-            };
-            match get_messages_data(
-                &store,
-                &cwd,
-                current.as_deref(),
-                thread.as_deref(),
-                limit,
-                before.as_deref(),
-            ) {
-                Ok(data) => respond(id.as_deref(), "get_messages", data),
-                Err(e) => respond_err(id.as_deref(), "get_messages", &e),
-            }
-            true
-        }
-        Command::GetEvents {
-            id,
-            thread,
-            after,
-            limit,
-        } => {
-            let current = rpc.session.conversation_id.clone();
-            let cwd = rpc.session.cwd.clone();
-            let store = match rpc.session.store.as_ref() {
-                Some(store) => store.clone(),
-                None => match crate::core::threads::Store::open() {
-                    Ok(store) => store,
-                    Err(e) => {
-                        respond_err(id.as_deref(), "get_events", &e);
-                        return true;
-                    }
-                },
-            };
-            let target = match target_thread(&store, &cwd, current.as_deref(), thread.as_deref()) {
-                Ok(target) => target,
-                Err(e) => {
-                    respond_err(id.as_deref(), "get_events", &e);
-                    return true;
-                }
-            };
-            let result = match target {
-                Some(thread_id) => Journal::open()
-                    .and_then(|journal| get_events_data(&journal, &thread_id, after, limit)),
-                None => Ok(serde_json::json!({
-                    "thread": null,
-                    "events": [],
-                    "next": after,
-                    "has_more": false,
-                })),
-            };
-            match result {
-                Ok(data) => respond(id.as_deref(), "get_events", data),
-                Err(e) => respond_err(id.as_deref(), "get_events", &e),
-            }
-            true
-        }
-        Command::GetAttachment {
-            id,
-            thread,
-            message,
-            index,
-        } => {
-            let current = rpc.session.conversation_id.clone();
-            let cwd = rpc.session.cwd.clone();
-            let store = match rpc.session.store.as_ref() {
-                Some(store) => store.clone(),
-                None => match crate::core::threads::Store::open() {
-                    Ok(store) => store,
-                    Err(e) => {
-                        respond_err(id.as_deref(), "get_attachment", &e);
-                        return true;
-                    }
-                },
-            };
-            match get_attachment_data(
-                &store,
-                &cwd,
-                current.as_deref(),
-                thread.as_deref(),
-                &message,
-                index,
-            ) {
-                Ok(data) => respond(id.as_deref(), "get_attachment", data),
-                Err(e) => respond_err(id.as_deref(), "get_attachment", &e),
-            }
-            true
-        }
-        Command::GetLastAssistantText { id } => {
-            match rpc.session.conversation_id.as_deref() {
-                Some(cid) => match rpc.session.store.as_ref() {
-                    Some(store) => match store.read_thread(cid) {
-                        // turns are oldest-first; the last non-empty response
-                        // is the active chain's final answer (abandoned
-                        // branches sit earlier in the file)
-                        Ok(turns) => {
-                            let text = turns
-                                .iter()
-                                .rev()
-                                .find(|t| !t.response.is_empty())
-                                .map(|t| t.response.clone());
-                            respond(
-                                id.as_deref(),
-                                "get_last_assistant_text",
-                                serde_json::json!({ "text": text }),
-                            );
-                        }
-                        Err(e) => respond_err(id.as_deref(), "get_last_assistant_text", &e),
-                    },
-                    // --no-session: no transcript to read back
-                    None => respond(
-                        id.as_deref(),
-                        "get_last_assistant_text",
-                        serde_json::json!({ "text": null }),
-                    ),
-                },
-                None => respond(
-                    id.as_deref(),
-                    "get_last_assistant_text",
-                    serde_json::json!({ "text": null }),
-                ),
-            }
+        query @ (Command::GetTree { .. }
+        | Command::ListModels { .. }
+        | Command::ListSessions { .. }
+        | Command::GetSession { .. }
+        | Command::GetMessages { .. }
+        | Command::GetEvents { .. }
+        | Command::GetAttachment { .. }
+        | Command::GetLastAssistantText { .. }) => {
+            queries::submit(&rpc.queries, query, &rpc.state());
             true
         }
         // no ask is live; ack the stray answer so the client knows it landed
@@ -1887,7 +1917,7 @@ fn get_session_data(
     raw: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let id = target_thread(store, cwd, current, raw)?.ok_or("no session yet")?;
-    let turns = store.read_thread(&id)?;
+    let turns = store.read_thread_snapshot(&id)?;
     if turns.is_empty() {
         return Ok(serde_json::json!({
             "id": id,
@@ -1912,7 +1942,7 @@ fn get_session_data(
         if let Some(u) = turn.usage {
             usage.add(u.into());
         }
-        message_count += turn.messages.len();
+        message_count += turn.messages.len() + usize::from(turn.has_unstored_response());
         if !turn.prompt.is_empty() {
             preview_prompt = Some(turn.prompt.clone());
         }
@@ -2042,7 +2072,7 @@ fn get_messages_data(
             "total": 0,
         }));
     };
-    let turns = store.read_thread(&id)?;
+    let turns = store.read_thread_snapshot(&id)?;
     let chain = if turns.is_empty() {
         Vec::new()
     } else {
@@ -2053,6 +2083,9 @@ fn get_messages_data(
         let turn = &turns[idx];
         for (i, msg) in turn.messages.iter().enumerate() {
             all.push(message_json(turn, i, msg));
+        }
+        if let Some(response) = turn.unstored_response() {
+            all.push(message_json(turn, turn.messages.len(), &response));
         }
     }
     let total = all.len();
@@ -2097,8 +2130,7 @@ fn get_events_data(
     if limit == 0 {
         return Err("get_events `limit` must be a positive integer".into());
     }
-    let (events, has_more) = journal.read(thread, after, limit)?;
-    let next = after.saturating_add(events.len());
+    let (events, next, has_more) = journal.read_page(thread, after, limit)?;
     Ok(serde_json::json!({
         "thread": thread,
         "events": events,
@@ -2116,7 +2148,7 @@ fn get_attachment_data(
     index: usize,
 ) -> Result<serde_json::Value, String> {
     let id = target_thread(store, cwd, current, raw)?.ok_or("no session yet")?;
-    let turns = store.read_thread(&id)?;
+    let turns = store.read_thread_snapshot(&id)?;
     let chain = if turns.is_empty() {
         Vec::new()
     } else {
@@ -2249,7 +2281,7 @@ fn list_models(current: &Option<String>) -> Result<serde_json::Value, String> {
 /// plus which indices form the active branch.
 fn tree_json(cid: &str) -> Result<serde_json::Value, String> {
     let store = crate::core::threads::Store::open()?;
-    let turns = store.read_thread(cid)?;
+    let turns = store.read_thread_snapshot(cid)?;
     if turns.is_empty() {
         return Ok(serde_json::json!({"turns": [], "active": []}));
     }
@@ -2296,6 +2328,7 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         interactions: rpc.interactions.clone(),
         commands: rpc.session.available_commands(),
         skills: rpc.session.available_skills(),
+        plugins: rpc.session.available_plugins(),
     }));
     {
         // The reader publishes either to the idle channel or to this run
@@ -2314,8 +2347,19 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
     // monotonic event seq/timestamp and journaled by thread
     let wire_events = events.clone();
     let mut terminal_event = None;
+    let interaction_context = rpc.interaction_context.clone();
     let mut wire = |event: &serde_json::Value| {
         crate::core::sync::lock(&live).observe(event);
+        if let Some(thread) = event["thread"].as_str() {
+            let mut contexts = crate::core::sync::lock(&interaction_context);
+            for context in contexts.values_mut() {
+                if context["task_id"].as_str() == Some(task_id.as_str())
+                    && context["thread"].is_null()
+                {
+                    context["thread"] = serde_json::json!(thread);
+                }
+            }
+        }
         if matches!(event["type"].as_str(), Some("result" | "error")) {
             terminal_event = Some(event.clone());
         } else {
@@ -2359,6 +2403,7 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
             let wire_id = format!("ap{}", crate::core::db::ulid());
             let mut event = approval_json(&wire_id, &req);
             event["task_id"] = serde_json::json!(l.task_id);
+            event["thread"] = l.state["thread"].clone();
             emit_event(&ask_events, &event);
             let (tx, answer_rx) = std::sync::mpsc::channel();
             l.pending_approval = Some(PendingApproval {
@@ -2454,6 +2499,13 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
     }
     rpc.deferred.extend(deferred);
     rpc.interactions.cancel_all();
+    if let Err(error) = rpc
+        .interactions
+        .settle_workers(std::time::Duration::from_secs(2))
+    {
+        eprintln!("Warning: {error}");
+    }
+    rpc.resources_changed("task_settled", &["plugins", "tools"]);
     *crate::core::sync::lock(&rpc.idle_snapshot) = rpc.state();
     // Only publish completion after retiring the active run. A prompt sent
     // in response to result can now be accepted as a new idle task.
@@ -2492,6 +2544,7 @@ struct LiveRun {
     interactions: std::sync::Arc<crate::agent::ext::InteractionBroker>,
     commands: serde_json::Value,
     skills: serde_json::Value,
+    plugins: serde_json::Value,
 }
 
 impl LiveRun {
@@ -2550,14 +2603,17 @@ fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
             respond(id.as_deref(), "get_commands", l.commands.clone())
         }
         Ok(Command::GetSkills { id }) => respond(id.as_deref(), "get_skills", l.skills.clone()),
-        Ok(Command::RunExtension { id, .. }) => respond_err(
+        Ok(Command::GetPlugins { id }) => respond(id.as_deref(), "get_plugins", l.plugins.clone()),
+        Ok(Command::RunExtension { id, .. }) => respond_err_code(
             id.as_deref(),
             "run_command",
+            "busy",
             "a task is active; wait for its result before running an extension command",
         ),
-        Ok(Command::Reload { id }) => respond_err(
+        Ok(Command::Reload { id }) => respond_err_code(
             id.as_deref(),
             "reload",
+            "busy",
             "a task is active; wait for its result before reloading",
         ),
         Ok(Command::Steer {
@@ -2777,6 +2833,37 @@ mod tests {
     }
 
     #[test]
+    fn bundled_schema_matches_advertised_commands_events_and_errors() {
+        let schema = schema_json();
+        assert_eq!(schema["x-yak-protocol"], RPC_PROTOCOL);
+        let names = |values: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            values
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut commands = names(&schema["$defs"]["request"]["properties"]["type"]["enum"]);
+        commands.remove("quit");
+        assert_eq!(
+            commands,
+            RPC_COMMANDS.iter().map(|name| name.to_string()).collect()
+        );
+        assert_eq!(
+            names(&schema["$defs"]["event"]["properties"]["type"]["enum"]),
+            RPC_EVENTS.iter().map(|name| name.to_string()).collect()
+        );
+        assert_eq!(
+            names(&schema["$defs"]["errorCode"]["enum"]),
+            RPC_ERROR_CODES
+                .iter()
+                .map(|name| name.to_string())
+                .collect()
+        );
+    }
+
+    #[test]
     fn extension_command_arguments_and_interaction_frames_are_strict() {
         assert!(
             matches!(command(r#"{"type":"run_command","name":"skill:example","args":"one two"}"#),
@@ -2809,6 +2896,7 @@ mod tests {
             interactions: crate::agent::ext::InteractionBroker::new(|_| {}),
             commands: serde_json::json!({"commands": []}),
             skills: serde_json::json!({"skills": []}),
+            plugins: serde_json::json!({"plugins": []}),
         };
         live.observe(&serde_json::json!({"type": "turn_end", "thread": "thread-1", "turn": "round-1", "usage": {"input": 4, "output": 3}}));
         let state = live.state();
@@ -3057,6 +3145,40 @@ mod tests {
             options: Vec::new(),
             messages,
         }
+    }
+
+    #[test]
+    fn message_queries_restore_plain_responses_without_mutating_transcripts() {
+        let dir = crate::core::testutil::scratch_path("rpc-plain-response");
+        let store = crate::core::threads::Store::open_path(&dir).unwrap();
+        let turn = test_turn(
+            "t1",
+            "2026-01-01T00:00:00+00:00",
+            "/p",
+            "mock/m",
+            "hello",
+            "answer",
+            None,
+            vec![crate::providers::Msg::user("hello")],
+        );
+        let id = store.append_turn(None, &turn).unwrap();
+        let data = get_messages_data(
+            &store,
+            std::path::Path::new("/p"),
+            Some(&id),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["messages"][1]["id"], "t1:1");
+        assert_eq!(data["messages"][1]["role"], "assistant");
+        assert_eq!(data["messages"][1]["text"], "answer");
+        assert_eq!(store.read_thread(&id).unwrap()[0].messages.len(), 1);
+        let info = get_session_data(&store, std::path::Path::new("/p"), Some(&id), None).unwrap();
+        assert_eq!(info["messages"], 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

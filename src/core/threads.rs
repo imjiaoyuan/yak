@@ -163,6 +163,25 @@ impl StoredTurn {
     pub fn has_stored_response(&self) -> bool {
         matches!(self.messages.last(), Some(Msg::Assistant {text, tool_calls, ..}) if tool_calls.is_empty() && text == &self.response)
     }
+
+    pub fn has_unstored_response(&self) -> bool {
+        let thinking_only = self.reasoning.as_ref().is_some_and(|text| !text.is_empty())
+            && !self
+                .messages
+                .iter()
+                .any(|msg| matches!(msg, Msg::Assistant { .. }));
+        !self.has_stored_response() && (!self.response.is_empty() || thinking_only)
+    }
+
+    pub fn unstored_response(&self) -> Option<Msg> {
+        self.has_unstored_response().then(|| Msg::Assistant {
+            text: self.response.clone(),
+            tool_calls: Vec::new(),
+            reasoning: self.reasoning.clone(),
+            reasoning_meta: None,
+            effort: None,
+        })
+    }
 }
 
 /// One row of the browser list.
@@ -381,11 +400,29 @@ impl Store {
     /// dropped, with a warning. A format version newer than this binary
     /// writes is refused with the upgrade path named.
     pub fn read_thread(&self, id: &str) -> Result<Vec<StoredTurn>, String> {
+        self.read_thread_mode(id, false)
+    }
+
+    /// Read only the sealed prefix visible at open time, without torn-tail
+    /// repair semantics. Suitable for queries concurrent with a live writer.
+    pub fn read_thread_snapshot(&self, id: &str) -> Result<Vec<StoredTurn>, String> {
+        self.read_thread_mode(id, true)
+    }
+
+    fn read_thread_mode(&self, id: &str, snapshot: bool) -> Result<Vec<StoredTurn>, String> {
+        use std::io::Read;
         let path = self.thread_path(id);
         let file = fs::File::open(&path).map_err(|e| format!("cannot read thread {id}: {e}"))?;
         // stream one line at a time: resume should not need two copies of a
         // long transcript (the whole file plus a vector of its line slices)
-        let mut reader = BufReader::new(file);
+        let ceiling = if snapshot {
+            file.metadata()
+                .map_err(|e| format!("cannot stat thread {id}: {e}"))?
+                .len()
+        } else {
+            u64::MAX
+        };
+        let mut reader = BufReader::new(file.take(ceiling));
         let mut turns = Vec::new();
         let mut raw = Vec::new();
         let mut numbered = 0usize;
@@ -398,6 +435,9 @@ impl Store {
                 break;
             }
             numbered += 1;
+            if snapshot && raw.last() != Some(&b'\n') {
+                break;
+            }
             let Ok(line) = std::str::from_utf8(&raw) else {
                 return Err(format!(
                     "cannot read thread {id}: line {numbered} is not valid UTF-8"
@@ -411,7 +451,7 @@ impl Store {
                 Err(e) => {
                     // a torn final line is the one bounded repair; the
                     // previous chain survives whole
-                    if reader.fill_buf().map(|b| b.is_empty()).unwrap_or(true) {
+                    if !snapshot && reader.fill_buf().map(|b| b.is_empty()).unwrap_or(true) {
                         eprintln!(
                             "Warning: thread {id}: repaired unsealed tail — dropped the incomplete \
                              last line ({e})"
@@ -1188,6 +1228,43 @@ mod tests {
         let err = store.read_thread(&id).unwrap_err();
         assert!(err.contains("newer") && err.contains("upgrade"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_snapshot_ignores_unsealed_tail_without_changing_bytes() {
+        let dir = scratch("live-snapshot");
+        let store = Store::open_path(&dir).unwrap();
+        let id = store
+            .append_turn(None, &turn("1", "a", "b", "agent"))
+            .unwrap();
+        let path = store.thread_path(&id);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"id\":\"in-flight\",\"prompt\":\"\xe4");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(store.read_thread_snapshot(&id).unwrap().len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_snapshot_refuses_a_sealed_corrupt_tail() {
+        let dir = scratch("live-corrupt");
+        let store = Store::open_path(&dir).unwrap();
+        let id = store
+            .append_turn(None, &turn("1", "a", "b", "agent"))
+            .unwrap();
+        let path = store.thread_path(&id);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"not-json\n");
+        fs::write(&path, &bytes).unwrap();
+        assert!(
+            store
+                .read_thread_snapshot(&id)
+                .unwrap_err()
+                .contains("corrupt turn")
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A crash mid-append tears the final line: the bounded repair drops it

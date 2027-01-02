@@ -90,12 +90,14 @@ The benchmark reports minimum and median planning time; file reads, approval, di
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is authoritative for the current job list. A lint job runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; the main matrix runs on Ubuntu, macOS and Windows with Python 3.12 and Node 22, installing `extensions/bioinformatics/requirements.txt` for the bioinformatics suites: Rust tests, Python extension tests, a release build, then host/provider/interactive smoke tests.
 
-The Python scripts below are CI-local harnesses, not shipped runtime code. Pass the newly built binary as their argument (`target/debug/yak` locally; `target/release/yak`, with `.exe` on Windows, in CI). The provider plugin has stdio behavior suites of its own: `.github/chatgpt_plugin_test.py`, `.github/gemini_plugin_test.py` and `.github/provider_login_test.py`, each driving `extensions/providers` with local mocks.
+The scripts below are CI-local harnesses, not shipped runtime code. RPC client suites use the matrix's existing Node 22 setup; the library under `extensions/rpc_client/` has no npm runtime dependencies. Runtime/declaration name parity is tested, but static TypeScript checking requires a TypeScript compiler and Node typings in the consuming application. Pass the newly built binary as their argument (`target/debug/yak` locally; `target/release/yak`, with `.exe` on Windows, in CI). The provider plugin has stdio behavior suites of its own: `.github/chatgpt_plugin_test.py`, `.github/gemini_plugin_test.py` and `.github/provider_login_test.py`, each driving `extensions/providers` with local mocks.
 
 | Harness under `.github/` | Coverage |
 |---|---|
 | `ci_e2e.py` | full CLI paths, extensions, RPC and local provider mocks |
-| `rpc_surfaces_e2e.py` | RPC command/skill discovery, command text/task/actions, task-local system restoration, reload invalidation, plugin interactions and cancellation, immediate state queries and pending approvals |
+| `rpc_surfaces_e2e.py` | RPC command/skill/plugin discovery and metadata, schema, command text/task/actions, task-local system restoration, resource invalidation, interaction request/close lifecycle, typed errors and live history/state queries |
+| `rpc_client_test.mjs` | dependency-free client framing/correlation, cancellation/deadlines, connection failures, typed errors, event listeners and declaration/schema name parity (`node --test`) |
+| `rpc_client_e2e.mjs` | typed client and Node adapter against an isolated real RPC child, with no model requests: negotiation, concurrent reads, schema, errors, shutdown and spawn failure |
 | `ci_repl.py` | PTY interaction: multiline keys, kitty CSI-u folding, `!` completion, ctrl+g editor round-trip, and `/tree` branching with real file writes and `workspace_checkpoint.py` restore |
 | `provider_e2e.py` | API-key Responses plus plugin-backed Gemini against local mocks |
 | `wf_e2e.py` | `extensions/workflow/main.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle (a real pty REPL, Unix only) |

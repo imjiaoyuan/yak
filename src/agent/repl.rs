@@ -1532,6 +1532,7 @@ mod tests {
             name: "review".into(),
             description: "review code".into(),
             model_invocation: true,
+            metadata: serde_json::json!({}),
         }];
         let commands = vec![
             "login".to_string(),

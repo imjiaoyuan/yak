@@ -2,6 +2,39 @@ use super::manifest::{ExtManifest, discover_in, file_fingerprint_with, parse_too
 use super::*;
 
 #[test]
+fn command_descriptors_preserve_legacy_names_and_validate_metadata() {
+    let (names, metadata) = parse_commands(&json!({"commands": ["legacy", {
+        "name": "inspect", "description": "Inspect a resource", "usage": "inspect NAME",
+        "args_schema": {"type": "string", "enum": ["one", "two"]}
+    }]}))
+    .unwrap();
+    assert_eq!(names, ["legacy", "inspect"]);
+    assert_eq!(metadata["inspect"]["description"], "Inspect a resource");
+    assert_eq!(
+        metadata["inspect"]["args_schema"]["enum"],
+        json!(["one", "two"])
+    );
+    for declarations in [
+        json!(["same", "same"]),
+        json!([{"name": "bad name"}]),
+        json!([{"name": "bad", "description": false}]),
+        json!([{"name": "bad", "args_schema": {"type": "object"}}]),
+    ] {
+        assert!(parse_commands(&json!({"commands": declarations})).is_err());
+    }
+}
+
+#[test]
+fn skill_provenance_is_advisory_and_does_not_override_owner() {
+    let skills = parse_skills(&json!({"skills": [{
+        "name": "review", "description": "Review", "path": "/example/SKILL.md",
+        "scope": "project", "source": "local", "owner": "forged"
+    }]}));
+    assert_eq!(skills[0].metadata["path"], "/example/SKILL.md");
+    assert!(skills[0].metadata.get("owner").is_none());
+}
+
+#[test]
 fn static_catalog_policies_default_to_discovery_and_on_call() {
     let parsed = ExtManifest::parse(
         r#"{"lazy":{"tools":[{"name":"lookup"}]}}"#,

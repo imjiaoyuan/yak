@@ -1,0 +1,10 @@
+{
+  "name": "@yak/rpc-client",
+  "private": true,
+  "type": "module",
+  "description": "Dependency-free typed JSONL client for yak RPC",
+  "exports": {
+    ".": {"types": "./client.d.mts", "import": "./client.mjs"},
+    "./node": {"types": "./node.d.mts", "import": "./node.mjs"}
+  }
+}

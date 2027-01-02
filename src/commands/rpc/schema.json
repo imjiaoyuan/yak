@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "yak RPC records",
+  "description": "Protocol 4 JSONL commands, responses and events. Additive fields are allowed. Capabilities negotiate optional operations. A successful command response acknowledges acceptance, not task completion.",
+  "x-yak-protocol": 4,
+  "oneOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/response"}, {"$ref": "#/$defs/event"}],
+  "$defs": {
+    "errorCode": {"enum": ["invalid_argument", "unsupported", "busy", "not_found", "failed_precondition", "operation_failed"]},
+    "request": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "id": {"type": "string"},
+        "type": {"enum": ["initialize", "interaction_response", "prompt", "steer", "follow_up", "clear_queue", "abort", "interrupt", "get_state", "get_capabilities", "get_schema", "get_commands", "get_skills", "get_plugins", "run_command", "reload", "set_model", "list_models", "compact", "new_session", "switch_session", "fork", "name", "list_sessions", "get_session", "get_messages", "get_events", "get_attachment", "get_tree", "get_last_assistant_text", "approval_response", "exit", "quit"]}
+      },
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "initialize"}}}, "then": {"properties": {"interaction_methods": {"type": "array", "items": {"enum": ["confirm", "select", "input"]}}}}},
+        {"if": {"properties": {"type": {"enum": ["prompt", "steer", "follow_up"]}}}, "then": {"anyOf": [{"required": ["message"]}, {"required": ["text"]}], "properties": {"message": {"type": "string", "minLength": 1}, "text": {"type": "string", "minLength": 1}, "task_id": {"type": "string", "minLength": 1}, "message_id": {"type": "string", "minLength": 1}, "attachments": {"type": "array", "items": {"$ref": "#/$defs/attachmentReference"}}}}},
+        {"if": {"properties": {"type": {"const": "run_command"}}}, "then": {"required": ["name"], "properties": {"name": {"type": "string", "minLength": 1, "pattern": "^(?!/)[^\\s\\u0000-\\u001f\\u007f-\\u009f]+$"}, "args": {"type": "string"}}}},
+        {"if": {"properties": {"type": {"const": "set_model"}}}, "then": {"required": ["model"], "properties": {"model": {"type": "string"}}}},
+        {"if": {"properties": {"type": {"const": "switch_session"}}}, "then": {"anyOf": [{"required": ["thread"]}, {"required": ["session"]}], "properties": {"thread": {"type": "string"}, "session": {"type": "string"}}}},
+        {"if": {"properties": {"type": {"const": "name"}}}, "then": {"properties": {"name": {"type": ["string", "null"]}}}},
+        {"if": {"properties": {"type": {"const": "compact"}}}, "then": {"properties": {"focus": {"type": "string"}, "instructions": {"type": "string"}}}},
+        {"if": {"properties": {"type": {"const": "list_sessions"}}}, "then": {"properties": {"limit": {"type": "integer", "minimum": 1}, "order": {"enum": ["asc", "desc"]}, "cwd": {"type": "string"}, "directory": {"type": "string"}, "search": {"type": "string"}}}},
+        {"if": {"properties": {"type": {"enum": ["get_session", "get_messages", "get_events", "get_attachment"]}}}, "then": {"properties": {"thread": {"type": "string", "minLength": 1}, "session": {"type": "string", "minLength": 1}}}},
+        {"if": {"properties": {"type": {"const": "get_messages"}}}, "then": {"properties": {"limit": {"type": "integer", "minimum": 1}, "before": {"type": "string", "minLength": 1}}}},
+        {"if": {"properties": {"type": {"const": "get_events"}}}, "then": {"properties": {"after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1}}}},
+        {"if": {"properties": {"type": {"const": "get_attachment"}}}, "then": {"required": ["message"], "properties": {"message": {"type": "string", "minLength": 1}, "index": {"type": "integer", "minimum": 0}}}},
+        {"if": {"properties": {"type": {"const": "approval_response"}}}, "then": {"required": ["request"], "properties": {"request": {"type": "string"}, "answer": {"enum": ["allow", "allow_session", "always", "deny"]}}}},
+        {"if": {"properties": {"type": {"const": "interaction_response"}}}, "then": {"required": ["request"], "properties": {"request": {"type": "string", "minLength": 1}, "cancelled": {"type": "boolean"}}, "oneOf": [{"required": ["value"], "properties": {"cancelled": {"const": false}}}, {"required": ["cancelled"], "properties": {"cancelled": {"const": true}}, "not": {"required": ["value"]}}]}}
+      ]
+    },
+    "attachmentReference": {"oneOf": [{"type": "string"}, {"type": "object", "anyOf": [{"required": ["path"]}, {"required": ["url"]}, {"required": ["uri"]}], "properties": {"path": {"type": "string"}, "url": {"type": "string"}, "uri": {"type": "string"}}}]},
+    "response": {
+      "type": "object", "required": ["type", "command", "success", "id"],
+      "properties": {"type": {"const": "response"}, "id": {"type": ["string", "null"]}, "command": {"type": "string"}, "success": {"type": "boolean"}},
+      "oneOf": [
+        {"required": ["data"], "properties": {"success": {"const": true}}},
+        {"required": ["error", "error_code", "retryable"], "properties": {"success": {"const": false}, "error": {"type": "string"}, "error_code": {"$ref": "#/$defs/errorCode"}, "retryable": {"type": "boolean"}}}
+      ]
+    },
+    "event": {
+      "type": "object", "required": ["type", "seq", "created", "process_id"],
+      "properties": {
+        "type": {"enum": ["session", "resources_changed", "interaction_request", "interaction_closed", "text", "reasoning", "tool_start", "tool_log", "lane", "tool_receiving", "tool_end", "turn_end", "compacted", "compacting", "compact_stalled", "stream_recovered", "stream_continued", "tool_results_pruned", "approval_request", "steer_unprocessed", "result", "error"]},
+        "seq": {"type": "integer", "minimum": 1}, "created": {"type": "integer"}, "process_id": {"type": "string"}, "thread": {"type": ["string", "null"]}, "task_id": {"type": "string"}, "turn": {"type": ["string", "null"]}
+      },
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "resources_changed"}}}, "then": {"required": ["revision", "reason", "resources"], "properties": {"revision": {"type": "integer", "minimum": 1}, "reason": {"type": "string"}, "resources": {"type": "array", "items": {"type": "string"}}}}},
+        {"if": {"properties": {"type": {"const": "interaction_request"}}}, "then": {"required": ["request", "owner", "method", "params"], "properties": {"request": {"type": "string"}, "owner": {"type": "string"}, "method": {"enum": ["confirm", "select", "input"]}, "params": {"type": "object"}}}},
+        {"if": {"properties": {"type": {"const": "interaction_closed"}}}, "then": {"required": ["request", "owner", "method", "status"], "properties": {"request": {"type": "string"}, "owner": {"type": "string"}, "method": {"enum": ["confirm", "select", "input"]}, "status": {"enum": ["answered", "cancelled", "timeout", "abandoned"]}}}}
+      ]
+    },
+    "commandDescriptor": {"type": "object", "required": ["name", "owner", "requires_idle"], "properties": {"name": {"type": "string"}, "owner": {"type": "string"}, "requires_idle": {"const": true}, "plugin_path": {"type": "string"}, "description": {"type": "string"}, "usage": {"type": "string"}, "args_schema": {"type": "object", "properties": {"type": {"const": "string"}}}}},
+    "skillDescriptor": {"type": "object", "required": ["name", "owner", "description", "model_invocation"], "properties": {"name": {"type": "string"}, "owner": {"type": "string"}, "description": {"type": "string"}, "model_invocation": {"type": "boolean"}, "path": {"type": "string"}, "scope": {"type": "string"}, "source": {"type": "string"}}}
+  }
+}

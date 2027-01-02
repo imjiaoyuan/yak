@@ -69,7 +69,7 @@ def interaction(method, params):
 
 def initialize_result():
     commands = [
-        "rpc_probe",
+        {"name": "rpc_probe", "description": "Return supplied text", "usage": "rpc_probe TEXT", "args_schema": {"type": "string"}},
         "rpc_task",
         "skill:rpc-skill",
         "rpc_thinking",
@@ -86,6 +86,9 @@ def initialize_result():
             "name": "rpc-skill",
             "description": "fixture skill",
             "model_invocation": True,
+            "path": "/fixture/SKILL.md",
+            "scope": "project",
+            "source": "fixture",
         },
         {
             "name": "hidden-skill",
@@ -596,11 +599,12 @@ def check(binary):
 
                 capabilities = success_data(rpc.request(
                     {"id": "caps", "type": "get_capabilities"}))
-                for command in ("get_commands", "get_skills", "run_command", "reload"):
+                for command in ("get_commands", "get_skills", "get_plugins", "get_schema", "run_command", "reload"):
                     assert command in capabilities.get("commands", []), capabilities
                 for event_name in (
                     "resources_changed",
                     "interaction_request",
+                    "interaction_closed",
                 ):
                     assert event_name in capabilities.get("events", []), capabilities
 
@@ -618,7 +622,16 @@ def check(binary):
                 ):
                     row = look_up(rows, name)
                     assert row.get("owner") == "rpc_fixture", row
-                assert look_up(rows, "rpc_probe")["owner"] == "rpc_fixture"
+                probe = look_up(rows, "rpc_probe")
+                assert probe["owner"] == "rpc_fixture"
+                assert probe["description"] == "Return supplied text", probe
+                assert probe["args_schema"] == {"type": "string"}, probe
+                assert probe["requires_idle"] is True, probe
+                inventory = success_data(rpc.request({"id": "plugins", "type": "get_plugins"}))
+                assert look_up(inventory["plugins"], "rpc_fixture")["state"] == "ready", inventory
+                schema = success_data(rpc.request({"id": "schema", "type": "get_schema"}))
+                assert schema["x-yak-protocol"] == capabilities["protocol"], schema
+                assert set(schema["$defs"]["request"]["properties"]["type"]["enum"]) - {"quit"} == set(capabilities["commands"])
 
                 skills = success_data(rpc.request(
                     {"id": "skills", "type": "get_skills"}))
@@ -627,6 +640,8 @@ def check(binary):
                 skill = look_up(skill_rows, "rpc-skill")
                 assert skill.get("description") == "fixture skill", skill
                 assert skill.get("model_invocation") is True, skill
+                assert skill["owner"] == "rpc_fixture" and skill["path"] == "/fixture/SKILL.md", skill
+                assert skill["scope"] == "project" and skill["source"] == "fixture", skill
                 hidden = look_up(skill_rows, "hidden-skill")
                 assert hidden.get("description") == "hidden fixture skill", hidden
                 assert hidden.get("model_invocation") is False, hidden
@@ -772,6 +787,10 @@ def check(binary):
                 answer_interaction(rpc, request_id, value=True)
                 confirm_reply = rpc.wait_response("ask-confirm", timeout=15, start=start)
                 assert text_of(success_data(confirm_reply)) == "confirm:true", confirm_reply
+                closed = rpc.wait(lambda row: row.get("type") == "interaction_closed" and row.get("request") == request_id,
+                                  "confirmed interaction closed", start=start)
+                assert closed["status"] == "answered" and closed["owner"] == "rpc_fixture", closed
+                assert "value" not in closed and "params" not in closed, closed
 
                 start, request_id = run_interaction_command(
                     rpc, "ask-select", "", "select")
@@ -781,6 +800,9 @@ def check(binary):
                     and row.get("request") == request_id
                 )
                 assert event.get("params", {}).get("options") == ["alpha", "beta"], event
+                invalid_answer = rpc.request({"id": "bad-choice", "type": "interaction_response", "request": request_id, "value": "not-offered"})
+                assert invalid_answer["success"] is False and invalid_answer["error_code"] == "invalid_argument", invalid_answer
+                assert not any(row.get("type") == "interaction_closed" and row.get("request") == request_id for row in rpc.records[start:])
                 answer_interaction(rpc, request_id, value="beta")
                 select_reply = rpc.wait_response("ask-select", timeout=15, start=start)
                 assert text_of(success_data(select_reply)) == 'select:"beta"', select_reply
@@ -797,6 +819,9 @@ def check(binary):
                 cancelled_reply = rpc.wait_response("ask-cancelled", timeout=15, start=start)
                 assert cancelled_reply.get("success") is False, cancelled_reply
                 assert "cancel" in str(cancelled_reply.get("error", "")).lower(), cancelled_reply
+                closed = rpc.wait(lambda row: row.get("type") == "interaction_closed" and row.get("request") == request_id,
+                                  "cancelled interaction closed", start=start)
+                assert closed["status"] == "cancelled", closed
 
                 # Malformed plugin interaction params fail loudly before emit.
                 invalid_start = rpc.mark()
@@ -832,6 +857,14 @@ def check(binary):
                         "id": "state-held",
                         "type": "get_state",
                     }, timeout=5, start=state_start)
+                    # All disk-backed queries complete while model generation remains held.
+                    for query_type in ("get_messages", "get_events", "get_session", "get_tree", "get_last_assistant_text", "list_sessions", "list_models", "get_plugins"):
+                        response = rpc.request({"id": "live-" + query_type, "type": query_type}, timeout=5)
+                        success_data(response)
+                        assert not mock.state["hold_release"].is_set()
+                    for query_type, payload in (("reload", {}), ("run_command", {"name": "rpc_probe"})):
+                        response = rpc.request({"id": "busy-" + query_type, "type": query_type, **payload}, timeout=5)
+                        assert response["success"] is False and response["error_code"] == "busy" and response["retryable"] is True, response
                 finally:
                     mock.state["hold_release"].set()
                 elapsed = time.monotonic() - t0
@@ -876,6 +909,10 @@ def check(binary):
                 pending_state = success_data(pending_state_reply)
                 assert pending_state.get("running") is True, pending_state
                 assert pending_state.get("task_id") == ask.get("task_id"), (pending_state, ask)
+                assert pending_state.get("thread") == ask.get("thread"), (pending_state, ask)
+                live_history = success_data(rpc.request({"id": "pending-history", "type": "get_messages"}, timeout=5))
+                assert live_history["thread"] == pending_state["thread"], (live_history, pending_state)
+                assert any(message.get("role") == "user" for message in live_history["messages"]), live_history
                 pending = pending_state.get("pending_approval")
                 assert isinstance(pending, dict), pending_state
                 assert pending.get("id") == ask.get("id"), (pending, ask)
@@ -940,6 +977,15 @@ def check(binary):
                 success_data(resumed.request({"id": "resume-prompt", "type": "prompt", "message": "plain after task"}))
                 resumed.wait(lambda r: r.get("type") == "result", "resumed task result", start=resume_start)
                 assert "TASK_LOCAL_SYSTEM_MARKER" not in system_text(mock.request(resume_before))
+                for operation, payload in (("name", {"name": "renamed"}), ("fork", {}),
+                                           ("switch_session", {"thread": thread_id}), ("new_session", {})):
+                    start = resumed.mark()
+                    success_data(resumed.request({"id": "notice-" + operation, "type": operation, **payload}))
+                    changed = resumed.wait(lambda row: row.get("type") == "resources_changed" and row.get("reason") == operation,
+                                           operation + " invalidation", start=start)
+                    assert changed["revision"] > 0, changed
+                empty = success_data(resumed.request({"id": "after-new", "type": "get_events"}))
+                assert empty["thread"] is None and empty["events"] == [], empty
             finally:
                 resumed.close()
 
@@ -998,10 +1044,12 @@ def check(binary):
                 assert text_of(success_data(still_alive)) == "probe:still"
 
                 # EOF is a disconnect, not detach: pending plugin UI fails closed.
-                eof_start, _ = run_interaction_command(unsupported, "ask-eof", "", "input")
+                eof_start, eof_request = run_interaction_command(unsupported, "ask-eof", "", "input")
                 unsupported.proc.stdin.close()
                 eof_reply = unsupported.wait_response("ask-eof", timeout=5, start=eof_start)
                 assert eof_reply["success"] is False, eof_reply
+                unsupported.wait(lambda row: row.get("type") == "interaction_closed" and row.get("request") == eof_request,
+                                 "EOF interaction closed", timeout=5, start=eof_start)
                 assert unsupported.proc.wait(timeout=5) == 0
             finally:
                 unsupported.close()

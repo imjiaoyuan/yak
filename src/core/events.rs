@@ -78,12 +78,26 @@ impl Journal {
     /// Read up to `limit` records starting at line offset `after`; returns
     /// `(records, has_more)`. A missing journal is an empty replay; a corrupt
     /// line fails loudly instead of silently skipping history.
+    #[cfg(test)]
     pub fn read(
         &self,
         thread: &str,
         after: usize,
         limit: usize,
     ) -> Result<(Vec<serde_json::Value>, bool), String> {
+        self.read_page(thread, after, limit)
+            .map(|(records, _, more)| (records, more))
+    }
+
+    /// Snapshot the sealed prefix without blocking a live writer. The cursor
+    /// counts physical lines, including blank lines, not just returned events.
+    pub fn read_page(
+        &self,
+        thread: &str,
+        after: usize,
+        limit: usize,
+    ) -> Result<(Vec<serde_json::Value>, usize, bool), String> {
+        use std::io::Read;
         if limit == 0 {
             return Err("event journal `limit` must be positive".to_string());
         }
@@ -91,34 +105,51 @@ impl Journal {
         let file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), after, false));
             }
             Err(e) => {
                 return Err(format!("cannot read event journal {}: {e}", path.display()));
             }
         };
+        let ceiling = file
+            .metadata()
+            .map_err(|e| format!("cannot stat event journal {}: {e}", path.display()))?
+            .len();
+        let mut reader = BufReader::new(file.take(ceiling));
         let mut records = Vec::new();
-        let mut has_more = false;
-        for (line_no, line) in BufReader::new(file).lines().enumerate() {
-            let line =
-                line.map_err(|e| format!("cannot read event journal {}: {e}", path.display()))?;
-            if line_no < after || line.trim().is_empty() {
+        let mut next = after;
+        let mut line_no = 0;
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let read = reader
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("cannot read event journal {}: {e}", path.display()))?;
+            if read == 0 || raw.last() != Some(&b'\n') {
+                break;
+            }
+            let cursor = line_no;
+            line_no += 1;
+            if cursor < after {
+                continue;
+            }
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                next = line_no;
                 continue;
             }
             if records.len() == limit {
-                has_more = true;
-                break;
+                return Ok((records, next, true));
             }
-            let record: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
+            let record: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
                 format!(
-                    "event journal {}: corrupt record on line {} ({e})",
-                    path.display(),
-                    line_no + 1
+                    "event journal {}: corrupt record on line {line_no} ({e})",
+                    path.display()
                 )
             })?;
             records.push(record);
+            next = line_no;
         }
-        Ok((records, has_more))
+        Ok((records, next, false))
     }
 }
 
@@ -129,6 +160,26 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         crate::core::testutil::scratch_path(&format!("events-{tag}"))
+    }
+
+    #[test]
+    fn replay_cursor_counts_blank_lines_and_ignores_unsealed_bytes() {
+        let dir = scratch("live-page");
+        fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::open_path(&dir).unwrap();
+        let path = dir.join("th1.jsonl");
+        let bytes = b"{\"type\":\"a\"}\n\n{\"type\":\"b\"}\n{\"partial\":\"\xe4";
+        fs::write(&path, bytes).unwrap();
+        let (first, next, more) = journal.read_page("th1", 0, 1).unwrap();
+        assert_eq!(first[0]["type"], "a");
+        assert_eq!(next, 2);
+        assert!(more);
+        let (second, next, more) = journal.read_page("th1", next, 1).unwrap();
+        assert_eq!(second[0]["type"], "b");
+        assert_eq!(next, 3);
+        assert!(!more);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
