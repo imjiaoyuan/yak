@@ -1504,6 +1504,8 @@ pub(crate) struct ModelCellState {
     model: Option<crate::providers::ResolvedModel>,
     usage: crate::core::http::Usage,
     active_requests: usize,
+    /// Optional host interaction broker shared by every resident connection.
+    interaction_broker: Option<Arc<InteractionBroker>>,
 }
 
 /// The shared model cell behind `model_request`: the session writes the
@@ -1517,6 +1519,7 @@ pub(crate) fn empty_model_cell() -> ModelCell {
         model: None,
         usage: crate::core::http::Usage::default(),
         active_requests: 0,
+        interaction_broker: None,
     }))
 }
 
@@ -2009,6 +2012,17 @@ impl Extensions {
     /// a model has nothing to run them on.
     pub fn set_model(&self, model: Option<crate::providers::ResolvedModel>) {
         crate::core::sync::lock(&self.model).model = model;
+    }
+
+    /// Install the transport broker that handles plugin-initiated user
+    /// interactions. Existing residents and every later reload/spawn share
+    /// the same cell, so one call reaches all of them.
+    #[allow(dead_code)] // wired by the RPC transport outside this module
+    pub fn set_interaction_broker(&self, broker: Arc<InteractionBroker>) {
+        crate::core::sync::lock(&self.model).interaction_broker = Some(Arc::clone(&broker));
+        for ext in &self.exts {
+            crate::core::sync::lock(&ext.model).interaction_broker = Some(Arc::clone(&broker));
+        }
     }
 
     /// Drain usage reported by extension-initiated `model_request` rounds
@@ -3382,6 +3396,8 @@ impl ExtTool {
 }
 
 mod events;
+#[allow(dead_code)] // the RPC transport consumes the broker API
+mod interaction;
 mod inventory;
 mod lazy;
 mod manifest;
@@ -3390,6 +3406,7 @@ mod provider;
 mod roots;
 mod script;
 
+pub use interaction::InteractionBroker;
 use manifest::{Discovered, LazyDecl, apply_env_filter, explicit_launch, file_fingerprint_with};
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
 pub use roots::discover_dirs;
