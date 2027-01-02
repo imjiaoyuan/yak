@@ -674,8 +674,11 @@ pub(super) fn handle_interaction_request_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::agent::ext::manifest::ExtManifest;
+    #[cfg(unix)]
     use crate::agent::ext::tests::{connect_stub_manifest, write_stub_extension};
+    #[cfg(unix)]
     use crate::agent::ext::{ModelCell, empty_model_cell, test_host_context};
 
     #[test]
