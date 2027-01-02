@@ -285,6 +285,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         model,
         tools: Vec::new(),
         tool_filter: None,
+        task_system_base: None,
         system,
         cwd,
         stream: !args.flag(&["no-stream"]),

@@ -52,6 +52,8 @@ jobs:
       - run: cargo build --release
       - name: End-to-end smoke
         run: python .github/ci_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+      - name: RPC command and interaction smoke
+        run: python .github/rpc_surfaces_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Bioinformatics host smoke
         run: python .github/bioinformatics_e2e.py target/release/yak${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Independent-window collaboration smoke

@@ -110,6 +110,10 @@ pub struct Session {
     /// silently widen access
     pub tool_filter: Option<ToolFilter>,
     pub system: Option<String>,
+    /// Base prompt while an extension task temporarily appends system text.
+    /// Persistence keeps this base in the thread head and records the extra
+    /// instructions on the task's turns, never on later resumed tasks.
+    pub task_system_base: Option<Option<String>>,
     pub cwd: PathBuf,
     /// ceiling on one serialized request body; a gateway in front of the
     /// model may refuse far less than the provider documents
@@ -807,11 +811,14 @@ impl Session {
         let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
         view.borrow_mut().terminal_md(2);
         let started = std::time::Instant::now();
+        let persistent_system = self.persistent_system().map(str::to_owned);
+        let task_system = self.task_system_text().map(str::to_owned);
         let identity = TaskIdentity {
             task_id: None,
             model,
             cwd: &self.cwd,
-            system: self.system.as_deref(),
+            system: persistent_system.as_deref(),
+            task_system: task_system.as_deref(),
         };
         let manual_billing = std::cell::Cell::new(crate::core::http::Usage::default());
         let mut on_update = |u: AgentUpdate| {
@@ -1149,11 +1156,14 @@ impl Session {
         // last round becomes an append-only usage-only turn.
         let pending_billing = std::cell::Cell::new(crate::core::http::Usage::default());
         let task_id = event_meta.and_then(|meta| meta.borrow().task_id.clone());
+        let persistent_system = self.persistent_system().map(str::to_owned);
+        let task_system = self.task_system_text().map(str::to_owned);
         let identity = TaskIdentity {
             task_id: task_id.as_deref(),
             model,
             cwd: &self.cwd,
-            system: self.system.as_deref(),
+            system: persistent_system.as_deref(),
+            task_system: task_system.as_deref(),
         };
         on_session(self.conversation_id.as_deref());
         self.refresh_extension_context();

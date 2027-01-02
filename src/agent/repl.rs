@@ -1155,6 +1155,7 @@ fn repl_command(
                     Ok(CommandOutcome::Task { prompt, system }) => {
                         let base = session.system.clone();
                         if let Some(system) = system {
+                            session.task_system_base = Some(base.clone());
                             session.system = Some(match &base {
                                 Some(b) => format!("{b}\n\n{system}"),
                                 None => system,
@@ -1162,6 +1163,7 @@ fn repl_command(
                             session.context_marker = None;
                         }
                         run_task_logged(session, &prompt, &mut Vec::new(), false);
+                        session.task_system_base = None;
                         if session.system != base {
                             session.system = base;
                             session.context_marker = None;

@@ -326,6 +326,7 @@ pub(super) fn lossy_lines<'a>(
 #[allow(clippy::too_many_arguments)] // one per channel the loop serves
 pub(super) fn reader_loop(
     stdout: impl std::io::Read,
+    owner: &str,
     pending: &PendingMap,
     dead: &Arc<AtomicBool>,
     oversized: &AtomicBool,
@@ -439,7 +440,7 @@ pub(super) fn reader_loop(
                 let method = value.get("method").unwrap_or(&empty);
                 let params = value.get("params").unwrap_or(&empty);
                 super::interaction::handle_interaction_request(
-                    model, id, method, params, writer, dead,
+                    model, owner, id, method, params, writer, dead,
                 );
             } else if kind == "provider_event" {
                 let Some(id) = value.get("id").and_then(Value::as_u64) else {

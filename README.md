@@ -121,7 +121,7 @@ The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.
 - [Providers and models](docs/usage.md#providers-and-models): provider config, provider plugins, aliases
 - [Tuning the agent](docs/usage.md#tuning-the-agent): tool policies, request caps, cache TTL, compaction
 - [The --json interface](docs/usage.md#the---json-interface): drive `yak` from an editor, CI lane or another agent
-- [The --rpc control mode](docs/usage.md#the---rpc-control-mode): a long-lived session steered over JSONL: prompts, steers and approvals from another process
+- [The --rpc control mode](docs/usage.md#the---rpc-control-mode): a long-lived session steered over JSONL: prompts, steers, approvals, plugin commands and skills, reload notifications and structured plugin interactions
 - [Plugins](docs/usage.md#plugins): script tools (Python, Node, R, shell, Rust: `.rs` sources compile on first call by default), explicit runtime selection, resident extensions, subagents, MCP
 
 The plugin wire protocol has its own full reference: [`docs/extensions.md`](docs/extensions.md).

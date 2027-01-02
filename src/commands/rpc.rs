@@ -159,8 +159,9 @@ fn emit(value: &serde_json::Value) {
 /// Emit one event record: stamp it, persist it to the per-thread journal
 /// when a thread identity is known (buffering a fresh session's first-round
 /// events until its thread id arrives), then write it to stdout.
-fn emit_event(events: &std::rc::Rc<std::cell::RefCell<RpcEvents>>, event: &serde_json::Value) {
-    let stamped = events.borrow_mut().emit(event);
+fn emit_event(events: &std::sync::Arc<std::sync::Mutex<RpcEvents>>, event: &serde_json::Value) {
+    let mut events = crate::core::sync::lock(events);
+    let stamped = events.emit(event);
     emit(&stamped);
 }
 
@@ -217,16 +218,21 @@ struct Rpc {
     deferred: Vec<Command>,
     /// monotonic event sequence and per-thread journal, shared with run
     /// callbacks so every event wire line is stamped and persisted once
-    events: std::rc::Rc<std::cell::RefCell<RpcEvents>>,
+    events: std::sync::Arc<std::sync::Mutex<RpcEvents>>,
     /// accepted prompt/steer/follow_up message ids for retry idempotency,
     /// shared with the mid-run command drain
     seen_messages: std::sync::Arc<std::sync::Mutex<SeenMap>>,
+    interactions: std::sync::Arc<crate::agent::ext::InteractionBroker>,
+    idle_snapshot: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    resources_revision: u64,
+    operation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// The RPC process's event stamper and per-thread journal. Events seen before
 /// a fresh thread's id exists are buffered and flushed into that thread's
 /// journal as soon as its first `session` event names it.
 struct RpcEvents {
+    process_id: String,
     seq: std::cell::Cell<u64>,
     journal: Option<Journal>,
     /// one cached append handle for the active thread's journal
@@ -250,6 +256,7 @@ impl RpcEvents {
             None
         };
         RpcEvents {
+            process_id: crate::core::db::ulid(),
             seq: std::cell::Cell::new(0),
             journal,
             writer: None,
@@ -264,6 +271,7 @@ impl RpcEvents {
         let next = self.seq.get().saturating_add(1);
         self.seq.set(next);
         stamped["seq"] = serde_json::json!(next);
+        stamped["process_id"] = serde_json::json!(self.process_id);
         stamped["created"] = serde_json::json!(crate::core::db::now_ms());
         self.record(&stamped);
         stamped
@@ -354,13 +362,40 @@ type SeenMap = std::collections::HashMap<String, SeenMessage>;
 struct QueuedMessage {
     text: String,
     attachments: Vec<Attachment>,
+    system: Option<String>,
 }
 
 impl Rpc {
+    fn resources_changed(&mut self, reason: &str, resources: &[&str]) {
+        self.resources_revision = self.resources_revision.saturating_add(1);
+        emit_event(
+            &self.events,
+            &serde_json::json!({
+                "type": "resources_changed",
+                "thread": self.session.conversation_id,
+                "revision": self.resources_revision,
+                "reason": reason,
+                "resources": resources,
+            }),
+        );
+    }
+
     /// `get_state`'s data: everything a supervisor pins its UI to.
     fn state(&self) -> serde_json::Value {
         let context = self.session.context_stats();
+        let events = crate::core::sync::lock(&self.events);
         serde_json::json!({
+            "running": false,
+            "busy": false,
+            "operation": null,
+            "task_id": null,
+            "pending_approval": null,
+            "pending_interactions": self.interactions.pending(),
+            "resources_revision": self.resources_revision,
+            "process_id": events.process_id,
+            "event_seq": events.seq.get(),
+            "journal_available": events.journal.is_some(),
+            "snapshot": "idle",
             "model": self.session.model.as_ref().map(|m| m.qualified_id()),
             "thinking": self.session.thinking,
             "cwd": self.session.cwd.display().to_string(),
@@ -381,9 +416,52 @@ impl Rpc {
     }
 }
 
+fn apply_command_outcome(
+    rpc: &mut Rpc,
+    outcome: crate::agent::session::CommandOutcome,
+) -> Result<serde_json::Value, String> {
+    use crate::agent::session::CommandOutcome;
+    match outcome {
+        CommandOutcome::Text(text) => Ok(serde_json::json!({"kind": "text", "text": text})),
+        CommandOutcome::Task { prompt, system } => {
+            rpc.queue.push(QueuedMessage {
+                text: prompt,
+                attachments: Vec::new(),
+                system,
+            });
+            Ok(serde_json::json!({"kind": "task", "disposition": "queued"}))
+        }
+        CommandOutcome::Compact { focus } => {
+            rpc.session.compact_manual(focus.as_deref())?;
+            Ok(serde_json::json!({"kind": "action", "action": "compact", "done": true}))
+        }
+        CommandOutcome::Thinking { level } => {
+            let level = level.ok_or("this command requires a thinking picker; supply an explicit level in its arguments")?;
+            crate::core::config::try_set_default_thinking(level.as_deref())
+                .map_err(|error| format!("cannot save thinking level: {error}"))?;
+            rpc.session.thinking = level;
+            rpc.session.refresh_extension_context();
+            rpc.resources_changed("thinking", &["models"]);
+            Ok(
+                serde_json::json!({"kind": "action", "action": "thinking", "thinking": rpc.session.thinking}),
+            )
+        }
+    }
+}
+
 /// One command off the wire, parsed: what a client asked for.
 #[derive(Debug)]
 enum Command {
+    Initialize {
+        id: Option<String>,
+        interaction_methods: Vec<String>,
+    },
+    InteractionResponse {
+        id: Option<String>,
+        request: String,
+        value: Option<serde_json::Value>,
+        cancelled: bool,
+    },
     Prompt {
         id: Option<String>,
         message_id: Option<String>,
@@ -416,6 +494,20 @@ enum Command {
         id: Option<String>,
     },
     GetCapabilities {
+        id: Option<String>,
+    },
+    GetCommands {
+        id: Option<String>,
+    },
+    GetSkills {
+        id: Option<String>,
+    },
+    RunExtension {
+        id: Option<String>,
+        name: String,
+        args: String,
+    },
+    Reload {
         id: Option<String>,
     },
     SetModel {
@@ -575,6 +667,39 @@ fn parse_command(line: &str) -> Result<Command, String> {
         Ok(out)
     };
     match kind.as_str() {
+        "initialize" => {
+            let methods = match v.get("interaction_methods") {
+                None => Vec::new(),
+                Some(serde_json::Value::Array(methods)) => methods
+                    .iter()
+                    .map(|method| {
+                        method.as_str().map(str::to_string).ok_or_else(|| {
+                            "initialize `interaction_methods` must contain strings".to_string()
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("initialize `interaction_methods` must be an array".into()),
+            };
+            Ok(Command::Initialize {
+                id,
+                interaction_methods: methods,
+            })
+        }
+        "interaction_response" => {
+            let request = optional_string(&v, "request")?
+                .ok_or("interaction_response needs a \"request\" id")?;
+            let cancelled = match v.get("cancelled") {
+                None => false,
+                Some(serde_json::Value::Bool(value)) => *value,
+                Some(_) => return Err("interaction_response `cancelled` must be boolean".into()),
+            };
+            Ok(Command::InteractionResponse {
+                id,
+                request,
+                value: v.get("value").cloned(),
+                cancelled,
+            })
+        }
         "prompt" => Ok(Command::Prompt {
             id,
             message_id: optional_string(&v, "message_id")?,
@@ -599,6 +724,19 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "interrupt" => Ok(Command::Interrupt { id }),
         "get_state" => Ok(Command::GetState { id }),
         "get_capabilities" => Ok(Command::GetCapabilities { id }),
+        "get_commands" => Ok(Command::GetCommands { id }),
+        "get_skills" => Ok(Command::GetSkills { id }),
+        "run_command" => {
+            let name =
+                optional_string(&v, "name")?.ok_or("run_command needs a nonempty \"name\"")?;
+            let args = match v.get("args") {
+                None => String::new(),
+                Some(serde_json::Value::String(args)) => args.clone(),
+                Some(_) => return Err("run_command `args` must be a string".into()),
+            };
+            Ok(Command::RunExtension { id, name, args })
+        }
+        "reload" => Ok(Command::Reload { id }),
         "set_model" => {
             let model = v
                 .get("model")
@@ -700,6 +838,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
 /// callback parks here until an answer arrives (or the run is aborted).
 struct PendingApproval {
     wire_id: String,
+    event: serde_json::Value,
     reply: std::sync::mpsc::Sender<crate::agent::ApprovalResponse>,
 }
 
@@ -740,9 +879,18 @@ const RPC_FEATURES: &[&str] = &[
     "data-url-attachments",
     "event-journal",
     "attachment-content",
+    "live-state",
+    "event-process-id",
+    "command-discovery",
+    "skill-discovery",
+    "extension-commands",
+    "resource-reload",
+    "plugin-interactions",
 ];
 
 const RPC_COMMANDS: &[&str] = &[
+    "initialize",
+    "interaction_response",
     "prompt",
     "steer",
     "follow_up",
@@ -751,6 +899,10 @@ const RPC_COMMANDS: &[&str] = &[
     "interrupt",
     "get_state",
     "get_capabilities",
+    "get_commands",
+    "get_skills",
+    "run_command",
+    "reload",
     "set_model",
     "list_models",
     "compact",
@@ -771,6 +923,8 @@ const RPC_COMMANDS: &[&str] = &[
 
 const RPC_EVENTS: &[&str] = &[
     "session",
+    "resources_changed",
+    "interaction_request",
     "text",
     "reasoning",
     "tool_start",
@@ -861,7 +1015,13 @@ fn accept_message(
 type ActiveRun =
     std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<LiveRun>>>>>;
 
-fn spawn_stdin_reader(active: ActiveRun) -> CmdRx {
+fn spawn_stdin_reader(
+    active: ActiveRun,
+    interactions: std::sync::Arc<crate::agent::ext::InteractionBroker>,
+    idle_snapshot: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    operation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    events: std::sync::Arc<std::sync::Mutex<RpcEvents>>,
+) -> CmdRx {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -887,11 +1047,85 @@ fn spawn_stdin_reader(active: ActiveRun) -> CmdRx {
                             Err((id, msg))
                         }
                     };
+                    let item = match item {
+                        Ok(Command::Initialize {
+                            id,
+                            interaction_methods,
+                        }) => {
+                            match interactions.configure(&interaction_methods) {
+                                Ok(()) => respond(
+                                    id.as_deref(),
+                                    "initialize",
+                                    serde_json::json!({"protocol": RPC_PROTOCOL, "interaction_methods": interaction_methods}),
+                                ),
+                                Err(error) => respond_err(id.as_deref(), "initialize", &error),
+                            }
+                            continue;
+                        }
+                        Ok(Command::InteractionResponse {
+                            id,
+                            request,
+                            value,
+                            cancelled,
+                        }) => {
+                            match interactions.respond(&request, value, cancelled) {
+                                Ok(delivered) => respond(
+                                    id.as_deref(),
+                                    "interaction_response",
+                                    serde_json::json!({"disposition": if delivered { "delivered" } else { "dropped" }}),
+                                ),
+                                Err(error) => {
+                                    respond_err(id.as_deref(), "interaction_response", &error)
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(Command::GetCapabilities { id }) => {
+                            respond(id.as_deref(), "get_capabilities", capabilities_json());
+                            continue;
+                        }
+                        other => other,
+                    };
                     let active = crate::core::sync::lock(&active);
                     if let Some(live) = active.as_ref() {
                         // Accept and acknowledge steering even while the main
                         // thread is blocked on an HTTP response or tool.
                         handle_run_item(&mut crate::core::sync::lock(live), item);
+                    } else if let Some(operation) = crate::core::sync::lock(&operation).clone() {
+                        match item {
+                            Ok(Command::GetState { id }) => {
+                                let mut state = crate::core::sync::lock(&idle_snapshot).clone();
+                                state["pending_interactions"] = interactions.pending();
+                                state["busy"] = serde_json::json!(true);
+                                state["operation"] = serde_json::json!(operation);
+                                {
+                                    let events = crate::core::sync::lock(&events);
+                                    state["event_seq"] = serde_json::json!(events.seq.get());
+                                    state["journal_available"] =
+                                        serde_json::json!(events.journal.is_some());
+                                }
+                                respond(id.as_deref(), "get_state", state);
+                            }
+                            Ok(cmd @ (Command::Interrupt { .. } | Command::Abort { .. })) => {
+                                let (id, name) = match cmd {
+                                    Command::Interrupt { id } => (id, "interrupt"),
+                                    Command::Abort { id } => (id, "abort"),
+                                    _ => unreachable!(),
+                                };
+                                crate::core::http::request_interrupt();
+                                interactions.cancel_all();
+                                respond(
+                                    id.as_deref(),
+                                    name,
+                                    serde_json::json!({"running": false, "busy": true, "operation": operation}),
+                                );
+                            }
+                            other => {
+                                if tx.send(other).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     } else if tx.send(item).is_err() {
                         break;
                     }
@@ -902,6 +1136,7 @@ fn spawn_stdin_reader(active: ActiveRun) -> CmdRx {
         // stdin closed (EOF or a read error): an approval waiting on the
         // wire must not park its run forever
         STDIN_EOF.store(true, std::sync::atomic::Ordering::SeqCst);
+        interactions.close();
         // dropping tx closes the channel: the main loop reads the
         // disconnect as client EOF and winds down
     });
@@ -930,15 +1165,43 @@ fn resolve_approval(pending: &mut Option<PendingApproval>, request: &str, answer
 fn rpc(args: &ParsedArgs) -> Result<i32, String> {
     let session = super::session::open(args, super::session::Mode::Rpc)?.session;
     let buffer_events = session.store.is_some();
+    let events = std::sync::Arc::new(std::sync::Mutex::new(RpcEvents::new(buffer_events)));
+    let active: ActiveRun = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let interaction_active = active.clone();
+    let interaction_events = events.clone();
+    let interactions = crate::agent::ext::InteractionBroker::new(move |mut event| {
+        {
+            let active = crate::core::sync::lock(&interaction_active);
+            if let Some(live) = active.as_ref() {
+                let live = crate::core::sync::lock(live);
+                event["task_id"] = serde_json::json!(live.task_id);
+                event["thread"] = live.state["thread"].clone();
+            }
+        }
+        emit_event(&interaction_events, &event);
+    });
+    session
+        .extensions
+        .set_interaction_broker(interactions.clone());
     let mut rpc = Rpc {
         session,
         queue: Vec::new(),
         deferred: Vec::new(),
-        events: std::rc::Rc::new(std::cell::RefCell::new(RpcEvents::new(buffer_events))),
+        events,
         seen_messages: std::sync::Arc::new(std::sync::Mutex::new(SeenMap::new())),
+        interactions,
+        idle_snapshot: std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),
+        resources_revision: 0,
+        operation: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
-    let active: ActiveRun = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let rx = spawn_stdin_reader(active.clone());
+    *crate::core::sync::lock(&rpc.idle_snapshot) = rpc.state();
+    let rx = spawn_stdin_reader(
+        active.clone(),
+        rpc.interactions.clone(),
+        rpc.idle_snapshot.clone(),
+        rpc.operation.clone(),
+        rpc.events.clone(),
+    );
     // the session event up front: the thread a client may address, and the
     // protocol stamp it pins its parser to (bumped when a record changes)
     emit_event(
@@ -991,13 +1254,27 @@ fn handle_idle_item(rpc: &mut Rpc, item: CmdItem, exit_code: &mut i32) -> bool {
             return true;
         }
     };
-    dispatch_idle(rpc, cmd, exit_code)
+    *crate::core::sync::lock(&rpc.idle_snapshot) = rpc.state();
+    let operation = match &cmd {
+        Command::RunExtension { .. } => Some("run_command"),
+        Command::Reload { .. } => Some("reload"),
+        Command::Compact { .. } => Some("compact"),
+        _ => None,
+    };
+    *crate::core::sync::lock(&rpc.operation) = operation.map(str::to_string);
+    let keep_running = dispatch_idle(rpc, cmd, exit_code);
+    *crate::core::sync::lock(&rpc.operation) = None;
+    *crate::core::sync::lock(&rpc.idle_snapshot) = rpc.state();
+    keep_running
 }
 
 /// The idle command table itself, split from [`handle_idle_item`] so the
 /// early-return parse arm above reads as what it is.
 fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
     match cmd {
+        Command::Initialize { .. } | Command::InteractionResponse { .. } => {
+            unreachable!("handled by RPC reader")
+        }
         Command::Prompt {
             id,
             message_id,
@@ -1027,7 +1304,11 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                 Ok((data, fresh)) => {
                     respond(id.as_deref(), "prompt", data);
                     if fresh {
-                        rpc.queue.push(QueuedMessage { text, attachments });
+                        rpc.queue.push(QueuedMessage {
+                            text,
+                            attachments,
+                            system: None,
+                        });
                     }
                 }
                 Err(e) => respond_err(id.as_deref(), "prompt", &e),
@@ -1102,7 +1383,11 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
                 Ok((data, fresh)) => {
                     respond(id.as_deref(), "follow_up", data);
                     if fresh {
-                        rpc.queue.push(QueuedMessage { text, attachments });
+                        rpc.queue.push(QueuedMessage {
+                            text,
+                            attachments,
+                            system: None,
+                        });
                     }
                 }
                 Err(e) => respond_err(id.as_deref(), "follow_up", &e),
@@ -1146,15 +1431,61 @@ fn dispatch_idle(rpc: &mut Rpc, cmd: Command, exit_code: &mut i32) -> bool {
             respond(id.as_deref(), "get_capabilities", capabilities_json());
             true
         }
-        Command::SetModel { id, model } => {
-            match rpc.session.switch_model(&model) {
+        Command::GetCommands { id } => {
+            respond(
+                id.as_deref(),
+                "get_commands",
+                rpc.session.available_commands(),
+            );
+            true
+        }
+        Command::GetSkills { id } => {
+            respond(id.as_deref(), "get_skills", rpc.session.available_skills());
+            true
+        }
+        Command::RunExtension { id, name, args } => {
+            crate::core::http::clear_interrupt();
+            let result = rpc
+                .session
+                .run_extension_command(&name, &args)
+                .and_then(|outcome| apply_command_outcome(rpc, outcome));
+            rpc.interactions.cancel_all();
+            match result {
+                Ok(data) => respond(id.as_deref(), "run_command", data),
+                Err(error) => respond_err(id.as_deref(), "run_command", &error),
+            }
+            true
+        }
+        Command::Reload { id } => {
+            let result = rpc.session.reload_extensions();
+            // A reload can apply a new host yet fail required-plugin readiness.
+            // Clients must invalidate lists even when execution remains blocked.
+            rpc.resources_changed(
+                "reload",
+                &["commands", "skills", "plugins", "tools", "models"],
+            );
+            match result {
                 Ok(()) => respond(
                     id.as_deref(),
-                    "set_model",
-                    serde_json::json!({
-                        "model": rpc.session.model.as_ref().map(|m| m.qualified_id())
-                    }),
+                    "reload",
+                    serde_json::json!({"done": true, "resources_revision": rpc.resources_revision}),
                 ),
+                Err(error) => respond_err(id.as_deref(), "reload", &error),
+            }
+            true
+        }
+        Command::SetModel { id, model } => {
+            match rpc.session.switch_model(&model) {
+                Ok(()) => {
+                    rpc.resources_changed("set_model", &["models", "tools"]);
+                    respond(
+                        id.as_deref(),
+                        "set_model",
+                        serde_json::json!({
+                            "model": rpc.session.model.as_ref().map(|m| m.qualified_id())
+                        }),
+                    );
+                }
                 Err(e) => respond_err(id.as_deref(), "set_model", &e),
             }
             true
@@ -1959,6 +2290,12 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         deferred: Vec::new(),
         prompts: Vec::new(),
         seen_messages: rpc.seen_messages.clone(),
+        state: rpc.state(),
+        queued_before_run: rpc.queue.len(),
+        events: rpc.events.clone(),
+        interactions: rpc.interactions.clone(),
+        commands: rpc.session.available_commands(),
+        skills: rpc.session.available_skills(),
     }));
     {
         // The reader publishes either to the idle channel or to this run
@@ -1978,6 +2315,7 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
     let wire_events = events.clone();
     let mut terminal_event = None;
     let mut wire = |event: &serde_json::Value| {
+        crate::core::sync::lock(&live).observe(event);
         if matches!(event["type"].as_str(), Some("result" | "error")) {
             terminal_event = Some(event.clone());
         } else {
@@ -2025,6 +2363,7 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
             let (tx, answer_rx) = std::sync::mpsc::channel();
             l.pending_approval = Some(PendingApproval {
                 wire_id: wire_id.clone(),
+                event,
                 reply: tx,
             });
             (wire_id, answer_rx)
@@ -2042,11 +2381,13 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
                 Ok(verdict) => return verdict,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if crate::core::http::interrupted() {
+                        crate::core::sync::lock(&live).pending_approval.take();
                         return crate::agent::ApprovalResponse::Deny;
                     }
                     // stdin closed while an ask is live: fail closed, the
                     // same way a terminal prompt without a terminal does
                     if stdin_closed() {
+                        crate::core::sync::lock(&live).pending_approval.take();
                         return crate::agent::ApprovalResponse::Deny;
                     }
                 }
@@ -2057,7 +2398,20 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         }
     };
 
-    let QueuedMessage { text, attachments } = next;
+    let QueuedMessage {
+        text,
+        attachments,
+        system,
+    } = next;
+    let base_system = rpc.session.system.clone();
+    if let Some(system) = system {
+        rpc.session.task_system_base = Some(base_system.clone());
+        rpc.session.system = Some(match &base_system {
+            Some(base) => format!("{base}\n\n{system}"),
+            None => system,
+        });
+        rpc.session.context_marker = None;
+    }
     let _ = rpc.session.run_task_streamed_pub(
         &text,
         &task_id,
@@ -2066,6 +2420,12 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         &mut on_approval,
         &mut on_steer,
     );
+    rpc.session.task_system_base = None;
+    if rpc.session.system != base_system {
+        rpc.session.system = base_system;
+        rpc.session.context_marker = None;
+        rpc.session.refresh_extension_context();
+    }
     // Normal completion already closed an empty steer queue. An error,
     // cancellation or resource cap can leave accepted messages unprocessed;
     // expose them explicitly, never execute them as an independent task.
@@ -2093,6 +2453,8 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         rpc.queue.push(q);
     }
     rpc.deferred.extend(deferred);
+    rpc.interactions.cancel_all();
+    *crate::core::sync::lock(&rpc.idle_snapshot) = rpc.state();
     // Only publish completion after retiring the active run. A prompt sent
     // in response to result can now be accepted as a new idle task.
     if let Some(event) = terminal_event {
@@ -2124,12 +2486,80 @@ struct LiveRun {
     deferred: Vec<Command>,
     prompts: Vec<QueuedMessage>,
     seen_messages: std::sync::Arc<std::sync::Mutex<SeenMap>>,
+    state: serde_json::Value,
+    queued_before_run: usize,
+    events: std::sync::Arc<std::sync::Mutex<RpcEvents>>,
+    interactions: std::sync::Arc<crate::agent::ext::InteractionBroker>,
+    commands: serde_json::Value,
+    skills: serde_json::Value,
+}
+
+impl LiveRun {
+    fn state(&self) -> serde_json::Value {
+        let mut state = self.state.clone();
+        state["running"] = serde_json::json!(true);
+        state["busy"] = serde_json::json!(true);
+        state["operation"] = serde_json::json!("task");
+        state["task_id"] = serde_json::json!(self.task_id);
+        state["accepting"] = serde_json::json!(self.accepting);
+        state["queued"] = serde_json::json!(self.queued_before_run + self.prompts.len());
+        state["steering_queued"] = serde_json::json!(self.steer_queue.len());
+        state["pending_approval"] = self
+            .pending_approval
+            .as_ref()
+            .map(|pending| pending.event.clone())
+            .unwrap_or(serde_json::Value::Null);
+        state["pending_interactions"] = self.interactions.pending();
+        state["snapshot"] = serde_json::json!("task_boundary");
+        let events = crate::core::sync::lock(&self.events);
+        state["event_seq"] = serde_json::json!(events.seq.get());
+        state["journal_available"] = serde_json::json!(events.journal.is_some());
+        state
+    }
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        for key in ["thread", "turn"] {
+            if let Some(value) = event.get(key) {
+                self.state[key] = value.clone();
+            }
+        }
+        if let Some(kind) = event["type"].as_str() {
+            self.state["phase"] = serde_json::json!(kind);
+            if matches!(kind, "turn_end" | "compacted") {
+                for key in ["input", "output", "cached", "cached_write"] {
+                    if let Some(value) = event["usage"][key].as_u64() {
+                        let previous = self.state["usage"][key].as_u64().unwrap_or(0);
+                        self.state["usage"][key] =
+                            serde_json::json!(previous.saturating_add(value));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Handle an incoming command for the active task. The same mutex covers
 /// submission, message-id deduplication, and the final empty steering drain.
 fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
     match item {
+        Ok(Command::GetState { id }) => respond(id.as_deref(), "get_state", l.state()),
+        Ok(Command::GetCapabilities { id }) => {
+            respond(id.as_deref(), "get_capabilities", capabilities_json())
+        }
+        Ok(Command::GetCommands { id }) => {
+            respond(id.as_deref(), "get_commands", l.commands.clone())
+        }
+        Ok(Command::GetSkills { id }) => respond(id.as_deref(), "get_skills", l.skills.clone()),
+        Ok(Command::RunExtension { id, .. }) => respond_err(
+            id.as_deref(),
+            "run_command",
+            "a task is active; wait for its result before running an extension command",
+        ),
+        Ok(Command::Reload { id }) => respond_err(
+            id.as_deref(),
+            "reload",
+            "a task is active; wait for its result before reloading",
+        ),
         Ok(Command::Steer {
             task_id,
             id,
@@ -2178,7 +2608,11 @@ fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
                     Ok((data, fresh)) => {
                         respond(id.as_deref(), "steer", data);
                         if fresh {
-                            l.steer_queue.push(QueuedMessage { text, attachments });
+                            l.steer_queue.push(QueuedMessage {
+                                text,
+                                attachments,
+                                system: None,
+                            });
                         }
                     }
                     Err(e) => respond_err(id.as_deref(), "steer", &e),
@@ -2235,9 +2669,17 @@ fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
                         respond(id.as_deref(), name, data);
                         if fresh {
                             if steer {
-                                l.steer_queue.push(QueuedMessage { text, attachments });
+                                l.steer_queue.push(QueuedMessage {
+                                    text,
+                                    attachments,
+                                    system: None,
+                                });
                             } else {
-                                l.prompts.push(QueuedMessage { text, attachments });
+                                l.prompts.push(QueuedMessage {
+                                    text,
+                                    attachments,
+                                    system: None,
+                                });
                             }
                         }
                     }
@@ -2247,6 +2689,7 @@ fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
         }
         Ok(Command::Interrupt { id }) => {
             l.accepting = false;
+            l.interactions.cancel_all();
             crate::core::http::request_interrupt();
             respond(
                 id.as_deref(),
@@ -2256,6 +2699,7 @@ fn handle_run_item(l: &mut LiveRun, item: CmdItem) {
         }
         Ok(Command::Abort { id }) => {
             l.accepting = false;
+            l.interactions.cancel_all();
             crate::core::http::request_interrupt();
             respond(id.as_deref(), "abort", serde_json::json!({"running": true}));
         }
@@ -2333,6 +2777,54 @@ mod tests {
     }
 
     #[test]
+    fn extension_command_arguments_and_interaction_frames_are_strict() {
+        assert!(
+            matches!(command(r#"{"type":"run_command","name":"skill:example","args":"one two"}"#),
+            Command::RunExtension { name, args, .. } if name == "skill:example" && args == "one two")
+        );
+        assert!(error(r#"{"type":"run_command","name":"example","args":{}}"#).contains("string"));
+        assert!(
+            error(r#"{"type":"initialize","interaction_methods":[false]}"#).contains("strings")
+        );
+        assert!(
+            error(r#"{"type":"interaction_response","request":"i1","cancelled":"true"}"#)
+                .contains("boolean")
+        );
+    }
+
+    #[test]
+    fn live_snapshot_tracks_usage_and_pending_approval_without_repricing_context() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(RpcEvents::new(false)));
+        let mut live = LiveRun {
+            task_id: "task-1".into(),
+            steer_queue: Vec::new(),
+            accepting: true,
+            pending_approval: pending("ap1").0,
+            deferred: Vec::new(),
+            prompts: Vec::new(),
+            seen_messages: std::sync::Arc::new(std::sync::Mutex::new(SeenMap::new())),
+            state: serde_json::json!({"context_tokens": 123, "usage": {"input": 10, "output": 2, "cached": 0, "cached_write": 0}}),
+            queued_before_run: 2,
+            events,
+            interactions: crate::agent::ext::InteractionBroker::new(|_| {}),
+            commands: serde_json::json!({"commands": []}),
+            skills: serde_json::json!({"skills": []}),
+        };
+        live.observe(&serde_json::json!({"type": "turn_end", "thread": "thread-1", "turn": "round-1", "usage": {"input": 4, "output": 3}}));
+        let state = live.state();
+        assert_eq!(state["running"], true);
+        assert_eq!(state["busy"], true);
+        assert_eq!(state["task_id"], "task-1");
+        assert_eq!(state["thread"], "thread-1");
+        assert_eq!(state["pending_approval"]["id"], "ap1");
+        assert_eq!(state["usage"]["input"], 14);
+        assert_eq!(state["context_tokens"], 123);
+        assert_eq!(state["snapshot"], "task_boundary");
+        live.pending_approval.take();
+        assert!(live.state()["pending_approval"].is_null());
+    }
+
+    #[test]
     fn approval_response_defaults_to_deny_without_an_answer() {
         let Command::ApprovalResponse {
             request, answer, ..
@@ -2359,6 +2851,7 @@ mod tests {
         (
             Some(PendingApproval {
                 wire_id: id.to_string(),
+                event: serde_json::json!({"type": "approval_request", "id": id}),
                 reply: tx,
             }),
             rx,

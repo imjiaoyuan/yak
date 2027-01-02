@@ -26,6 +26,22 @@ pub enum CommandOutcome {
 }
 
 impl Session {
+    pub(super) fn persistent_system(&self) -> Option<&str> {
+        self.task_system_base
+            .as_ref()
+            .unwrap_or(&self.system)
+            .as_deref()
+    }
+
+    pub(super) fn task_system_text(&self) -> Option<&str> {
+        let base = self.task_system_base.as_ref()?;
+        let effective = self.system.as_deref()?;
+        Some(match base {
+            Some(base) => &effective[base.len() + 2..],
+            None => effective,
+        })
+    }
+
     /// Every command mounted by a ready extension, in registry order.
     pub fn available_commands(&self) -> Value {
         let mut seen = HashSet::new();
@@ -202,6 +218,7 @@ mod tests {
             }),
             tools: Vec::new(),
             tool_filter: None,
+            task_system_base: None,
             system: None,
             cwd: std::env::temp_dir(),
             stream: true,

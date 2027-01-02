@@ -17,6 +17,7 @@ pub(super) struct TaskIdentity<'a> {
     pub(super) cwd: &'a std::path::Path,
     /// the assembled system prompt — stamped on the thread's first line only
     pub(super) system: Option<&'a str>,
+    pub(super) task_system: Option<&'a str>,
 }
 
 /// Append one agent round to the thread file. A round is the slice of
@@ -58,6 +59,9 @@ pub(super) fn persist_round(
     turn_options.push(("cwd".to_string(), identity.cwd.display().to_string()));
     if let Some(task_id) = identity.task_id {
         turn_options.push(("task_id".into(), task_id.into()));
+    }
+    if let Some(task_system) = identity.task_system {
+        turn_options.push(("task_system".into(), task_system.into()));
     }
     let attached: Vec<String> = messages
         .iter()

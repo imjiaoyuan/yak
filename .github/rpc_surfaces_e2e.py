@@ -22,6 +22,7 @@ import time
 FIXTURE_EXT = r'''#!/usr/bin/env python3
 import json
 import sys
+from pathlib import Path
 
 EXTRA = False  # fixture reload toggle
 INTERACTION_SEQ = 0
@@ -70,11 +71,13 @@ def initialize_result():
     commands = [
         "rpc_probe",
         "rpc_task",
+        "skill:rpc-skill",
         "rpc_thinking",
         "rpc_ask_confirm",
         "rpc_ask_select",
         "rpc_ask_input",
         "rpc_ask_invalid",
+        "rpc_slow",
     ]
     if EXTRA:
         commands.append("rpc_extra")
@@ -122,7 +125,13 @@ def handle_command(req):
     args = str(req.get("args") or "")
     if name == "rpc_probe":
         return "probe:" + args
-    if name == "rpc_task":
+    if name == "rpc_slow":
+        Path("rpc_slow.started").write_text("started", encoding="utf-8")
+        while True:
+            frame = read_frame()
+            if frame is None or frame.get("type") == "interrupt":
+                return {"__error__": "slow command interrupted"}
+    if name in ("rpc_task", "skill:rpc-skill"):
         return {
             "task": "TASK_PROMPT " + args,
             "system": "TASK_LOCAL_SYSTEM_MARKER " + args,
@@ -236,12 +245,12 @@ class MockServer:
                 with mock.state["lock"]:
                     mock.state["requests"].append(body)
                 messages = body.get("messages", [])
-                has_tool_result = any(m.get("role") == "tool" for m in messages)
-                user_text = " ".join(
-                    content_text(m.get("content"))
-                    for m in messages
-                    if m.get("role") == "user"
+                latest_user = max(
+                    (i for i, m in enumerate(messages) if m.get("role") == "user"),
+                    default=-1,
                 )
+                has_tool_result = any(m.get("role") == "tool" for m in messages[latest_user + 1:])
+                user_text = content_text(messages[latest_user].get("content")) if latest_user >= 0 else ""
                 if "HOLD_MODEL" in user_text:
                     mock.state["hold_seen"].set()
                     mock.state["hold_release"].wait(12)
@@ -255,7 +264,7 @@ class MockServer:
                             "bash",
                             {"command": "echo approval-token"},
                         )
-                elif "TASK_PROMPT rpc_task" in user_text:
+                elif "TASK_PROMPT " in user_text:
                     self.send_text("task-local-done")
                 elif "plain after task" in user_text:
                     self.send_text("plain-done")
@@ -656,6 +665,11 @@ def check(binary):
                 task_system = system_text(task_request)
                 assert "TASK_LOCAL_SYSTEM_MARKER alpha" in task_system, task_system
                 assert "TASK_PROMPT alpha" in json.dumps(task_request.get("messages", [])), task_request
+                thread_id = task_result["thread"]
+                stored_head = json.loads((user / "threads" / (thread_id + ".jsonl")).read_text(encoding="utf-8").splitlines()[0])
+                assert "TASK_LOCAL_SYSTEM_MARKER" not in (stored_head.get("system") or ""), stored_head
+                assert any(pair[0] == "task_system" and "TASK_LOCAL_SYSTEM_MARKER alpha" in pair[1]
+                           for pair in stored_head.get("options", [])), stored_head
 
                 plain_before = mock.count()
                 plain_start = rpc.mark()
@@ -674,6 +688,15 @@ def check(binary):
                 mock.wait_requests(plain_before + 1)
                 plain_system = system_text(mock.request(plain_before))
                 assert "TASK_LOCAL_SYSTEM_MARKER" not in plain_system, plain_system
+
+                skill_start = rpc.mark()
+                skill_reply = rpc.request({
+                    "id": "run-skill", "type": "run_command",
+                    "name": "skill:rpc-skill", "args": "explicit-skill",
+                })
+                assert success_data(skill_reply)["kind"] == "task", skill_reply
+                rpc.wait(lambda r: r.get("type") == "result" and r.get("text") == "task-local-done",
+                         "explicit skill result", start=skill_start)
 
                 # Action command reply: update thinking state, no model call.
                 requests_before = mock.count()
@@ -739,7 +762,13 @@ def check(binary):
                     and row.get("request") == request_id
                 )
                 assert event.get("method") == "confirm", event
+                assert event.get("owner") == "rpc_fixture", event
                 assert event.get("params", {}).get("message") == "Continue go", event
+                pending_ui = success_data(rpc.request({"id": "state-ui", "type": "get_state"}, timeout=3))
+                assert pending_ui["busy"] is True and pending_ui["running"] is False, pending_ui
+                assert pending_ui["pending_interactions"][0]["request"] == request_id, pending_ui
+                reconfigure = rpc.request({"id": "reconfigure-pending", "type": "initialize", "interaction_methods": []})
+                assert reconfigure["success"] is False and "pending" in reconfigure["error"], reconfigure
                 answer_interaction(rpc, request_id, value=True)
                 confirm_reply = rpc.wait_response("ask-confirm", timeout=15, start=start)
                 assert text_of(success_data(confirm_reply)) == "confirm:true", confirm_reply
@@ -812,6 +841,7 @@ def check(binary):
                 task_id = held_state.get("task_id")
                 assert isinstance(task_id, str) and task_id, held_state
                 assert held_state.get("pending_approval") is None, held_state
+                assert held_state.get("process_id"), held_state
                 held_result = rpc.wait(
                     lambda r: r.get("type") == "result" and "held-done" in str(r.get("text", "")),
                     "held result event",
@@ -883,8 +913,35 @@ def check(binary):
                         break
                     time.sleep(0.02)
                 assert tool_seen, "approved tool result never reached the model"
+
+                # A command without an interaction must still be observable and cancellable.
+                slow_start = rpc.mark()
+                rpc.send({"id": "slow-command", "type": "run_command", "name": "rpc_slow"})
+                deadline = time.monotonic() + 5
+                while not (work / "rpc_slow.started").exists():
+                    assert time.monotonic() < deadline, "slow command never started"
+                    time.sleep(0.01)
+                slow_state = success_data(rpc.request({"id": "slow-state", "type": "get_state"}, timeout=3))
+                assert slow_state["busy"] is True and slow_state["operation"] == "run_command", slow_state
+                abort = rpc.request({"id": "slow-abort", "type": "abort"}, timeout=3)
+                assert abort["command"] == "abort" and abort["success"] is True, abort
+                slow_result = rpc.wait_response("slow-command", timeout=5, start=slow_start)
+                assert slow_result["success"] is False, slow_result
             finally:
                 rpc.close()
+
+            # A fresh RPC process resumes the base prompt, not the first task's system addition.
+            resumed = Rpc(binary, work, user)
+            try:
+                resumed.wait(lambda r: r.get("type") == "session", "resume session startup")
+                success_data(resumed.request({"id": "resume-thread", "type": "switch_session", "thread": thread_id}))
+                resume_before = mock.count()
+                resume_start = resumed.mark()
+                success_data(resumed.request({"id": "resume-prompt", "type": "prompt", "message": "plain after task"}))
+                resumed.wait(lambda r: r.get("type") == "result", "resumed task result", start=resume_start)
+                assert "TASK_LOCAL_SYSTEM_MARKER" not in system_text(mock.request(resume_before))
+            finally:
+                resumed.close()
 
             # Unsupported interactions: invalid initialize method, no announced
             # methods, and a method not in the announced subset all fail loudly
@@ -939,6 +996,13 @@ def check(binary):
                     "args": "still",
                 })
                 assert text_of(success_data(still_alive)) == "probe:still"
+
+                # EOF is a disconnect, not detach: pending plugin UI fails closed.
+                eof_start, _ = run_interaction_command(unsupported, "ask-eof", "", "input")
+                unsupported.proc.stdin.close()
+                eof_reply = unsupported.wait_response("ask-eof", timeout=5, start=eof_start)
+                assert eof_reply["success"] is False, eof_reply
+                assert unsupported.proc.wait(timeout=5) == 0
             finally:
                 unsupported.close()
     finally:

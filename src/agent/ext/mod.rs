@@ -3162,9 +3162,11 @@ impl Ext {
         let reader_writer = outbound.clone();
         let reader_child = Arc::clone(&child);
         let reader_cancels = cancels.clone();
+        let reader_owner = self.name.clone();
         std::thread::spawn(move || {
             reader_loop(
                 stdout,
+                &reader_owner,
                 &reader_pending,
                 &reader_dead,
                 &reader_oversized,

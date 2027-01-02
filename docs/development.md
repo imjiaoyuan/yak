@@ -95,6 +95,7 @@ The Python scripts below are CI-local harnesses, not shipped runtime code. Pass 
 | Harness under `.github/` | Coverage |
 |---|---|
 | `ci_e2e.py` | full CLI paths, extensions, RPC and local provider mocks |
+| `rpc_surfaces_e2e.py` | RPC command/skill discovery, command text/task/actions, task-local system restoration, reload invalidation, plugin interactions and cancellation, immediate state queries and pending approvals |
 | `ci_repl.py` | PTY interaction: multiline keys, kitty CSI-u folding, `!` completion, ctrl+g editor round-trip, and `/tree` branching with real file writes and `workspace_checkpoint.py` restore |
 | `provider_e2e.py` | API-key Responses plus plugin-backed Gemini against local mocks |
 | `wf_e2e.py` | `extensions/workflow/main.py` through the extension host against SSE mocks: two-model graph, event log, human-gate park/answer cycle (a real pty REPL, Unix only) |

@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ enum Reply {
 }
 
 struct Pending {
+    owner: String,
     seq: u64,
     method: String,
     params: Value,
@@ -62,6 +63,15 @@ pub struct InteractionBroker {
     emitter: Box<dyn Fn(Value) + Send + Sync>,
     state: Mutex<State>,
     next: AtomicU64,
+    workers: AtomicUsize,
+}
+
+struct InteractionSlot(Arc<InteractionBroker>);
+
+impl Drop for InteractionSlot {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl InteractionBroker {
@@ -81,6 +91,7 @@ impl InteractionBroker {
                 pending: HashMap::new(),
             }),
             next: AtomicU64::new(1),
+            workers: AtomicUsize::new(0),
         })
     }
 
@@ -106,6 +117,9 @@ impl InteractionBroker {
         if state.closed {
             return Err("interaction broker is closed".to_string());
         }
+        if !state.pending.is_empty() {
+            return Err("cannot change interaction methods while requests are pending".to_string());
+        }
         state.methods = Some(supported);
         Ok(())
     }
@@ -122,6 +136,7 @@ impl InteractionBroker {
                 .map(|(id, pending)| {
                     json!({
                         "request": id,
+                        "owner": pending.owner,
                         "method": pending.method,
                         "params": pending.params,
                     })
@@ -201,6 +216,24 @@ impl InteractionBroker {
         }
     }
 
+    fn reserve_worker(self: &Arc<Self>) -> Result<InteractionSlot, String> {
+        let mut count = self.workers.load(Ordering::Relaxed);
+        loop {
+            if count >= MAX_PENDING {
+                return Err(format!("too many interaction workers (max {MAX_PENDING})"));
+            }
+            match self.workers.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(InteractionSlot(self.clone())),
+                Err(current) => count = current,
+            }
+        }
+    }
+
     fn check_supported(&self, method: &str) -> Result<(), String> {
         check_supported_state(&crate::core::sync::lock(&self.state), method)
     }
@@ -209,8 +242,23 @@ impl InteractionBroker {
         crate::core::sync::lock(&self.state).pending.remove(id)
     }
 
-    pub(super) fn request<F>(
+    #[cfg(test)]
+    fn request<F>(
         &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        abort: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut() -> Option<String>,
+    {
+        self.request_owned("fixture", method, params, timeout, abort)
+    }
+
+    fn request_owned<F>(
+        &self,
+        owner: &str,
         method: &str,
         params: Value,
         timeout: Duration,
@@ -237,6 +285,7 @@ impl InteractionBroker {
             state.pending.insert(
                 id.clone(),
                 Pending {
+                    owner: owner.to_string(),
                     seq,
                     method: method.to_string(),
                     params: params.clone(),
@@ -248,6 +297,7 @@ impl InteractionBroker {
         let event = json!({
             "type": "interaction_request",
             "request": id,
+            "owner": owner,
             "method": method,
             "params": params,
         });
@@ -316,6 +366,9 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<(), Strin
     let Some(object) = params.as_object() else {
         return Err(format!("interaction '{method}' params must be an object"));
     };
+    if params.to_string().len() > 32 * 1024 {
+        return Err("interaction params exceed 32 KiB".to_string());
+    }
     let allowed: &[&str] = match method {
         "confirm" => &["title", "message", "prompt"],
         "input" => &["title", "message", "prompt", "default", "placeholder"],
@@ -336,6 +389,11 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<(), Strin
                 "interaction '{method}' field '{key}' must be a string"
             ));
         };
+        if text.len() > 8192 {
+            return Err(format!(
+                "interaction field '{key}' exceeds 8192 UTF-8 bytes"
+            ));
+        }
         if matches!(key.as_str(), "title" | "message" | "prompt") && text.trim().is_empty() {
             return Err(format!(
                 "interaction '{method}' field '{key}' must not be empty"
@@ -369,6 +427,9 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<(), Strin
             let Some(options) = options.as_array() else {
                 return Err("interaction 'select' field 'options' must be a list".to_string());
             };
+            if options.len() > 128 {
+                return Err("interaction 'select' allows at most 128 options".to_string());
+            }
             if options.is_empty() {
                 return Err(
                     "interaction 'select' field 'options' must contain at least one option"
@@ -382,6 +443,9 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<(), Strin
                         "interaction 'select' options must be non-empty strings".to_string()
                     );
                 };
+                if option.len() > 1024 {
+                    return Err("interaction option exceeds 1024 UTF-8 bytes".to_string());
+                }
                 if option.trim().is_empty() {
                     return Err(
                         "interaction 'select' options must be non-empty strings".to_string()
@@ -417,10 +481,10 @@ fn validate_response(method: &str, params: &Value, value: &Value) -> Result<(), 
             }
         }
         "input" => {
-            if value.is_string() {
+            if value.as_str().is_some_and(|text| text.len() <= 32 * 1024) {
                 Ok(())
             } else {
-                Err("interaction 'input' response must be a string".to_string())
+                Err("interaction 'input' response must be a string of at most 32 KiB".to_string())
             }
         }
         "select" => {
@@ -465,6 +529,7 @@ fn send_reply(writer: &Outbound, id: &Value, mut frame: Value, kind: &str) {
 /// stays responsive to replies, interrupts and further plugin frames.
 pub(super) fn handle_interaction_request(
     model: &ModelCell,
+    owner: &str,
     id: &Value,
     method: &Value,
     params: &Value,
@@ -473,6 +538,7 @@ pub(super) fn handle_interaction_request(
 ) {
     handle_interaction_request_with_timeout(
         model,
+        owner,
         id,
         method,
         params,
@@ -482,8 +548,10 @@ pub(super) fn handle_interaction_request(
     );
 }
 
+#[allow(clippy::too_many_arguments)] // requester identity plus its protocol/reply channels
 pub(super) fn handle_interaction_request_with_timeout(
     model: &ModelCell,
+    owner: &str,
     id: &Value,
     method: &Value,
     params: &Value,
@@ -517,12 +585,21 @@ pub(super) fn handle_interaction_request_with_timeout(
         send_reply(writer, id, json!({"error": reason}), "interaction_request");
         return;
     }
+    let slot = match broker.reserve_worker() {
+        Ok(slot) => slot,
+        Err(error) => {
+            send_reply(writer, id, json!({"error": error}), "interaction_request");
+            return;
+        }
+    };
     let id = id.clone();
+    let owner = owner.to_string();
     let method = method.to_string();
     let params = params.clone();
     let writer = writer.clone();
     let dead = Arc::clone(dead);
     std::thread::spawn(move || {
+        let _slot = slot;
         let abort = || {
             if crate::core::http::interrupted() {
                 Some("interaction interrupted".to_string())
@@ -533,7 +610,7 @@ pub(super) fn handle_interaction_request_with_timeout(
                 None
             }
         };
-        let outcome = broker.request(&method, params, timeout, abort);
+        let outcome = broker.request_owned(&owner, &method, params, timeout, abort);
         let frame = match outcome {
             Ok(value) => json!({"result": value}),
             Err(error) => json!({"error": error}),
@@ -548,6 +625,62 @@ mod tests {
     use crate::agent::ext::manifest::ExtManifest;
     use crate::agent::ext::tests::{connect_stub_manifest, write_stub_extension};
     use crate::agent::ext::{ModelCell, empty_model_cell, test_host_context};
+
+    #[test]
+    fn worker_admission_is_bounded_before_threads_are_spawned() {
+        let broker = InteractionBroker::new(|_| {});
+        let slots: Vec<_> = (0..MAX_PENDING)
+            .map(|_| broker.reserve_worker().unwrap())
+            .collect();
+        assert!(broker.reserve_worker().is_err());
+        drop(slots);
+        assert!(broker.reserve_worker().is_ok());
+    }
+
+    #[test]
+    fn interaction_payloads_and_input_answers_are_bounded() {
+        assert!(validate_request("input", &json!({"prompt": "x".repeat(8193)})).is_err());
+        let options: Vec<_> = (0..129).map(|i| i.to_string()).collect();
+        assert!(validate_request("select", &json!({"options": options})).is_err());
+        assert!(validate_request("select", &json!({"options": ["x".repeat(1025)]})).is_err());
+        assert!(validate_response("input", &json!({}), &json!("x".repeat(32769))).is_err());
+    }
+
+    #[test]
+    fn reconfiguration_refuses_pending_requests_and_preserves_origin() {
+        let (broker, events) = broker_with_events(&["confirm"]);
+        let worker = broker.clone();
+        let request = std::thread::spawn(move || {
+            worker.request_owned(
+                "fixture-owner",
+                "confirm",
+                json!({"message": "Continue?"}),
+                Duration::from_secs(2),
+                || None,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while broker.pending().as_array().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pending = broker.pending();
+        assert_eq!(pending[0]["owner"], "fixture-owner");
+        assert!(broker.configure(["input"]).unwrap_err().contains("pending"));
+        broker
+            .respond(
+                pending[0]["request"].as_str().unwrap(),
+                Some(json!(true)),
+                false,
+            )
+            .unwrap();
+        assert_eq!(request.join().unwrap().unwrap(), json!(true));
+        assert_eq!(
+            crate::core::sync::lock(&events)[0]["owner"],
+            "fixture-owner"
+        );
+        broker.configure(["input"]).unwrap();
+    }
 
     fn broker_with_events(methods: &[&str]) -> (Arc<InteractionBroker>, Arc<Mutex<Vec<Value>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -828,6 +961,7 @@ done
         let (writer_side, reader_side) = output_channel_for_test();
         super::handle_interaction_request_with_timeout(
             &cell,
+            "fixture",
             &json!("ui-2"),
             &json!("select"),
             &json!({"options": ["a", "b"]}),

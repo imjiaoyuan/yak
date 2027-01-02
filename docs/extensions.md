@@ -437,6 +437,25 @@ Each model round runs under its own thread-local cancel scope on an agent of its
 
 Extension-initiated `model_request` usage is billed through the same `turn_end` hook via the existing `TurnEnd` update as ordinary model calls: it counts toward the task's `max_tokens` budget, `--json` output, footer totals and `usage_tracker`, without touching the context calibration marker. Idle `/compact` helper usage is billed the same way. Known usage with no messages persists as an existing usage-only turn (append-only; replay counts it once).
 
+### Plugin user interactions
+
+Resident plugins can request transport-neutral user input without reading a terminal. This is separate from the `tool_call` approval gate: an interaction answer never authorizes a tool. The RPC host installs a broker; clients opt into methods using [RPC initialize](usage.md#plugin-interactions). Hosts without a broker, unsupported methods and uninitialized clients return explicit errors. Existing plugins that read a terminal must migrate their own prompts; the host does not intercept stdin or translate TUI components.
+
+```json
+← {"id":"ui-1","type":"interaction_request","v":1,"method":"confirm","params":{"message":"Continue?"}}
+→ {"id":"ui-1","result":true}
+```
+
+The plugin chooses `id` (any JSON value); the host echoes it unchanged. The client sees a separate broker request id and the host-supplied owning plugin name, not a plugin-claimed origin. A reply is either `result` with the validated answer or `error` naming unsupported interaction, validation failure, cancellation, timeout or disconnect. Plugin reader loops must continue handling host frames while waiting for an interaction reply, just as for `model_request`.
+
+| Method | Params | Result |
+|---|---|---|
+| `confirm` | At least one nonempty string `title`, `message` or `prompt` | boolean |
+| `select` | Nonempty unique string `options`; optional `title`, `message`, `prompt`, and `default` matching an option | one offered string |
+| `input` | At least one nonempty string `title`, `message` or `prompt`; optional string `default` and `placeholder` | string |
+
+Unknown fields and non-string display fields fail before an event is emitted. Params are limited to 32 KiB serialized JSON; each display/default string to 8192 UTF-8 bytes; selects to 128 options of at most 1024 UTF-8 bytes each; input answers to 32 KiB. The broker allows at most 64 pending requests and waits at most 300 seconds per request, independently of the shorter deadline of any enclosing command/tool. Interrupt/abort, client EOF and plugin disconnect cancel waits. Client cancellation returns an error to the plugin; invalid answers leave the request pending so the client can correct them. Renegotiating client methods with pending requests is refused. This protocol carries text and choices only, never executable UI code or arbitrary HTML.
+
 ### Provider plugins
 
 A resident with a sidecar `"providers": ["kind", ...]` declaration can own provider kinds. Its `initialize` reply advertises the same set as objects:

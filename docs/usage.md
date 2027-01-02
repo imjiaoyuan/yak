@@ -417,7 +417,7 @@ Commands: `prompt` (with `attachments` by path, URL, `data:` URL or object `{pat
 
 `get_capabilities` returns `{protocol, features, commands, events}` and the opening `session` event carries the same `features` list, so a client can negotiate before issuing commands; protocol 4 adds the `mid-task-steering` and `event-task-ids` tags and the `steer_unprocessed` event. A live writer holds an exclusive advisory lock at `threads/<id>.lock`: resuming, switching or forking into a thread another yak process owns fails loudly instead of interleaving rounds.
 
-Every event record carries a process-wide monotonically increasing `seq` and a millisecond `created` timestamp; session-generated task events also carry `thread`, the task's stable `task_id` and `turn` (the preallocated persisted round id, matching `get_messages`'s turn ids), and tool and approval records carry the model's `call_id` besides their own fields. `result` and `error` close the same `task_id`; the id is also stored in each RPC task's persisted round `options`. A client that loses its event stream can therefore correlate a late retry, cancellation feedback and the saved transcript. Tool and approval records include `task_id` as well, so an approval answered during one task cannot be mistaken for another task's ask. Approval requests use a globally unique `id`, report `tier` (`read`/`write`/`exec`) and `call_id`, and are answered by that id.
+Every event record carries a `process_id`, a process-wide monotonically increasing `seq` and a millisecond `created` timestamp. `seq` restarts in a new process and is not a journal cursor: use `(process_id, seq)` for live-event identity and `get_events.next` for replay pagination. Session-generated task events also carry `thread`, the task's stable `task_id` and `turn` (the preallocated persisted round id, matching `get_messages`'s turn ids), and tool and approval records carry the model's `call_id` besides their own fields. `result` and `error` close the same `task_id`; the id is also stored in each RPC task's persisted round `options`. A client that loses its event stream can therefore correlate a late retry, cancellation feedback and the saved transcript. Tool and approval records include `task_id` as well, so an approval answered during one task cannot be mistaken for another task's ask. Approval requests use a globally unique `id`, report `tier` (`read`/`write`/`exec`) and `call_id`, and are answered by that id.
 
 Query commands read the thread store without touching the live session:
 
@@ -430,7 +430,41 @@ Query commands read the thread store without touching the live session:
 
 Approval over the wire is the mode's reason to exist: an ask blocks the run and emits `approval_request` carrying the ask's own id; `approval_response` names that id and the run continues, and the command is acked with `disposition: "delivered"`, or `"dropped"` when the answer landed after the ask was already gone (a race with the run's own end), so a client always knows whether its verdict took effect rather than guessing. If stdin closes with an ask waiting, the ask fails closed (deny) exactly like a terminal prompt with no terminal. With `--approval allow`, an ask is answered automatically: the wire still receives `approval_request`, but no client response is needed, and a later response is acknowledged as `"dropped"`.
 
-stdout is protocol records only; diagnostics go to stderr, like `--json`.
+### Commands, skills and reload
+
+These surfaces are additive to protocol 4; check `get_capabilities` for `command-discovery`, `skill-discovery`, `extension-commands`, `resource-reload`, `live-state`, `event-process-id` and `plugin-interactions` before using them.
+
+- `get_commands` returns `{commands: [{name, owner}]}` for mounted extension commands, including prompt-template and `skill:<name>` commands when their plugins register them. Names omit `/`; built-in REPL commands are not included.
+- `get_skills` returns `{skills: [{name, description, model_invocation}]}` from installed extensions. It does not discover files independently or install the skills plugin.
+- `run_command` takes `name` without `/` and optional string `args` (default empty). A text reply returns `{kind: "text", text}`. A task reply returns `{kind: "task", disposition: "queued"}`, then runs through the normal task event stream; success means queued, not completed. Its optional system text applies only to that task and is restored afterwards. Host actions return `{kind: "action", action, ...}`. A thinking action must supply a level: terminal pickers are not available over RPC.
+- `reload` incrementally reloads extensions, rebuilds tools with the existing `--tools` filter and refreshes extension context. It does not install plugins or reconstruct the conversation's system prompt. Discovery errors fail explicitly; required-plugin readiness failures keep execution blocked.
+
+During an active model task, discovery and state queries above answer immediately from the published snapshot. `run_command` and `reload` fail with a busy error rather than silently running later. Other existing commands retain their deferred behavior. Ordinary `prompt` text is not slash-command dispatch: use `run_command` explicitly for plugin commands and skills.
+
+`resources_changed` carries `{revision, reason, resources}`. It invalidates the named lists after a reload attempt (including one that reports an error), successful model selection or a thinking action. Refresh affected lists; the event is not a delta, filesystem watcher, remote catalog refresh or automatic plugin updater. Revisions are process-local and also appear as `get_state.resources_revision`.
+
+### Live state and client lifecycle
+
+`get_state` includes `running` (a model task), `busy` (a task or host operation), `operation` (`task`, `run_command`, `reload`, `compact`, or null), `task_id`, `pending_approval`, `pending_interactions`, `process_id`, `event_seq`, `journal_available` and `resources_revision`. Pending approval data contains the original request id and display fields; interaction entries contain their request id, owner, method and params. Only currently pending requests are answerable.
+
+During a model task, `snapshot: "task_boundary"` means context occupancy, message count and other session fields retain their task-start snapshot; task/round/thread identity, queue state, pending requests and reported usage update as execution proceeds. Idle snapshots use `snapshot: "idle"`. A blocking host command remains observable and interruptible even when it has not opened an interaction; its session fields are the pre-command snapshot. Queries do not independently reprice the in-flight conversation.
+
+RPC is a trusted local subprocess interface, not an HTTP/WebSocket server or an authentication boundary. A WebUI bridge must own browser authentication, Origin checks, upload/download authorization and process lifetime. Keep the child stdin open across browser reconnects, recover history with `get_messages`/`get_events`, then query state for live pending requests. Closing stdin closes plugin interactions and denies pending approvals; it is not a detach operation. A new process cannot reattach to the old process's active task or recover its pending requests, and message-id deduplication remains process-local. Use separate child processes for parallel sessions and respect thread writer locks. A missing/disabled journal cannot provide event recovery; inspect `journal_available`.
+
+### Plugin interactions
+
+A client opts into the supported interaction methods before invoking interactive plugins:
+
+```json
+→ {"id":"ui-init","type":"initialize","interaction_methods":["confirm","select","input"]}
+← {"id":"ui-init","type":"response","command":"initialize","success":true,"data":{"protocol":4,"interaction_methods":["confirm","select","input"]}}
+← {"type":"interaction_request","request":"interaction-1","owner":"example","method":"confirm","params":{"message":"Continue?"}}
+→ {"id":"ui-answer","type":"interaction_response","request":"interaction-1","value":true}
+```
+
+`confirm` answers are booleans, `select` answers are one of the offered strings, and `input` answers are strings. Alternatively send `cancelled: true` without `value`. The normal response reports `disposition: "delivered"` or `"dropped"` for a stale id. Invalid answers fail without consuming the pending request. An unsupported method or a client that never initializes produces an explicit plugin error, not an approval or an implicit answer. Changing the announced methods while a request is pending is refused. Interrupt/abort, stdin EOF, plugin disconnect and the host deadline end the corresponding waits. Requests and display text are plugin-supplied: render them as text, show the owner, and never treat them as tool authorization. See the [plugin interaction contract](extensions.md#plugin-user-interactions) for params, bounds and failure replies.
+
+Existing terminal-reading login/configuration plugins need adaptation to this protocol; adding RPC support does not automatically convert their terminal prompts into browser forms. stdout is protocol records only; diagnostics go to stderr, like `--json`.
 
 ## Session names
 
@@ -438,7 +472,7 @@ Session names are set over the rpc wire with the `name` command (`{"type": "name
 
 ## HTML export
 
-The [`export` plugin](../extensions/export) registers `/export [--html] [PATH]`: Markdown by default, or one self-contained HTML file with `--html` or an `.html`/`.htm` path. The HTML file has the branch tree in a sidebar, the active branch as the transcript, images inline as base64, dark/light by the viewer's scheme, one column under a phone's width, and no external assets, so it opens offline exactly as online. Export lives entirely in the plugin: without it there is no `/export`, and the rpc wire has no export command (a client renders `get_messages`/`get_tree` itself).
+The [`export` plugin](../extensions/export) registers `/export [--html] [PATH]`: Markdown by default, or one self-contained HTML file with `--html` or an `.html`/`.htm` path. The HTML file has the branch tree in a sidebar, the active branch as the transcript, images inline as base64, dark/light by the viewer's scheme, one column under a phone's width, and no external assets, so it opens offline exactly as online. Export lives entirely in the plugin: without it there is no `/export`. RPC clients can invoke the installed plugin with `run_command` or render `get_messages`/`get_tree` themselves.
 
 ## Plugins
 
