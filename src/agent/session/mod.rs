@@ -1325,11 +1325,15 @@ impl Session {
 }
 
 /// Presentation needs the received text on error; history stays in the session.
+mod commands;
 mod images;
 mod persistence;
 #[cfg(test)]
 mod tests;
 
+pub use commands::CommandOutcome;
+#[cfg(test)]
+pub(crate) use commands::{command_reply_text, thinking_action_level};
 pub(crate) use images::budget_images;
 #[allow(unused_imports)]
 use persistence::stored_messages;

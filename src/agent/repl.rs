@@ -1,7 +1,7 @@
 //! The interactive REPL: prompt loop, slash commands, banners, model
 //! switching, session resume and shell passthrough.
 
-use crate::agent::session::Session;
+use crate::agent::session::{CommandOutcome, Session};
 use crate::core::threads::StoredTurn;
 use std::io::Write;
 
@@ -121,13 +121,18 @@ pub fn repl(
 }
 
 fn completion_data(session: &Session) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let skills = session
-        .extensions
-        .skills()
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
-    let commands = session.extensions.command_names();
+    let names = |value: serde_json::Value, key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect()
+    };
+    let skills = names(session.available_skills(), "skills");
+    let commands = names(session.available_commands(), "commands");
     let mut all: Vec<String> = SLASH_COMMANDS
         .iter()
         .map(|c| c.strip_prefix('/').unwrap_or(c).to_string())
@@ -1018,34 +1023,6 @@ fn path_files(word: &str, cwd: &str) -> Vec<String> {
 }
 
 /// Handle a /command. Returns true when the REPL should exit.
-fn command_context(session: &Session) -> serde_json::Value {
-    session.context_json()
-}
-
-/// The rows a `/command` reply prints: a string result verbatim, its line
-/// breaks and Unicode intact, any other value as its pretty JSON form.
-fn command_reply_text(reply: &serde_json::Value) -> String {
-    match reply.as_str() {
-        Some(text) => text.to_string(),
-        None => crate::jsonfmt::dumps_indent(reply, 2),
-    }
-}
-
-/// An extension command's `action: "thinking"` reply. `Ok(None)` asks the
-/// host to open its picker; `Ok(Some(level))` carries an explicit level
-/// (`None` inside means the model default from `/thinking off`).
-fn thinking_action_level(reply: &serde_json::Value) -> Result<Option<Option<String>>, String> {
-    match reply.get("level") {
-        None => Ok(None),
-        Some(serde_json::Value::String(raw)) => {
-            crate::providers::parse_thinking_level(raw).map(Some)
-        }
-        Some(other) => Err(format!(
-            "extension thinking action level must be a string, not {other}"
-        )),
-    }
-}
-
 fn repl_command(
     session: &mut Session,
     settings: &mut crate::agent::settings::AgentSettings,
@@ -1126,11 +1103,9 @@ fn repl_command(
             // incremental: residents whose files did not change keep running
             // (state, live progress and children survive), only new, changed
             // and removed plugins are spawned and dropped
-            match session.extensions.reload(&session.cwd) {
+            match session.reload_extensions() {
                 Ok(()) => {
                     *settings = crate::agent::settings::load();
-                    session.rebuild_tools();
-                    session.refresh_extension_context();
                     eprintln!(
                         "{}reloaded plugin tools and settings{}",
                         crate::theme::err().dim,
@@ -1149,84 +1124,57 @@ fn repl_command(
             // work for the model, not text for the terminal) or asks the
             // host to fold the context (`action: "compact"` — the manual
             // compaction surface is an extension; the fold engine stays)
-            if other.starts_with('/')
-                && let Some(ext) = session.extensions.command_owner(name)
-            {
-                // an extension command executes the plugin out of process;
-                // while a declared hard dependency is not ready it is
-                // refused like a tool call. Reading commands (/help,
-                // /status, …) stay available so the user can diagnose.
-                if let Err(e) = session.extensions.ensure_required() {
-                    eprintln!("Error: {e}");
-                    return false;
-                }
-                let context = command_context(session);
-                match ext.run_command(name, arg, Some(&context)) {
-                    Ok(reply) => {
-                        let action = reply.get("action").and_then(serde_json::Value::as_str);
-                        if action == Some("compact") {
-                            let focus = reply
-                                .get("focus")
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                                .map(str::to_string);
-                            if let Err(e) = session.compact_manual(focus.as_deref()) {
-                                eprintln!("Error: {e}");
+            if other.starts_with('/') && session.extensions.command_owner(name).is_some() {
+                match session.run_extension_command(name, arg) {
+                    Ok(CommandOutcome::Compact { focus }) => {
+                        if let Err(e) = session.compact_manual(focus.as_deref()) {
+                            eprintln!("Error: {e}");
+                        }
+                    }
+                    Ok(CommandOutcome::Thinking { level }) => {
+                        let selected = match level {
+                            Some(level) => Some(level),
+                            None => crate::commands::models::thinking_picker(
+                                session.thinking.as_deref(),
+                            ),
+                        };
+                        if let Some(thinking) = selected {
+                            session.thinking = thinking;
+                            session.refresh_extension_context();
+                            if let Err(e) = crate::core::config::try_set_default_thinking(
+                                session.thinking.as_deref(),
+                            ) {
+                                eprintln!("Warning: could not save thinking: {e}");
                             }
-                        } else if action == Some("thinking") {
-                            let selected = match thinking_action_level(&reply) {
-                                Ok(Some(level)) => Some(level),
-                                Ok(None) => crate::commands::models::thinking_picker(
-                                    session.thinking.as_deref(),
-                                ),
-                                Err(e) => {
-                                    eprintln!("Error: {e}");
-                                    return false;
-                                }
-                            };
-                            if let Some(thinking) = selected {
-                                session.thinking = thinking;
-                                session.refresh_extension_context();
-                                if let Err(e) = crate::core::config::try_set_default_thinking(
-                                    session.thinking.as_deref(),
-                                ) {
-                                    eprintln!("Warning: could not save thinking: {e}");
-                                }
-                                eprintln!(
-                                    "thinking → {}",
-                                    session.thinking.as_deref().unwrap_or("model default")
-                                );
-                            }
-                        } else if let Some(task) =
-                            reply.get("task").and_then(serde_json::Value::as_str)
-                            && !task.trim().is_empty()
-                        {
-                            let base = session.system.clone();
-                            if let Some(system) = reply
-                                .get("system")
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                session.system = Some(match &base {
-                                    Some(b) => format!("{b}\n\n{system}"),
-                                    None => system.to_string(),
-                                });
-                                session.context_marker = None;
-                            }
-                            run_task_logged(session, task, &mut Vec::new(), false);
-                            if session.system != base {
-                                session.system = base;
-                                session.context_marker = None;
-                                session.refresh_extension_context();
-                            }
-                        } else {
-                            for line in command_reply_text(&reply).lines() {
-                                eprintln!(
-                                    "  {}{line}{}",
-                                    crate::theme::err().dim,
-                                    crate::theme::err().reset
-                                );
-                            }
+                            eprintln!(
+                                "thinking → {}",
+                                session.thinking.as_deref().unwrap_or("model default")
+                            );
+                        }
+                    }
+                    Ok(CommandOutcome::Task { prompt, system }) => {
+                        let base = session.system.clone();
+                        if let Some(system) = system {
+                            session.system = Some(match &base {
+                                Some(b) => format!("{b}\n\n{system}"),
+                                None => system,
+                            });
+                            session.context_marker = None;
+                        }
+                        run_task_logged(session, &prompt, &mut Vec::new(), false);
+                        if session.system != base {
+                            session.system = base;
+                            session.context_marker = None;
+                            session.refresh_extension_context();
+                        }
+                    }
+                    Ok(CommandOutcome::Text(text)) => {
+                        for line in text.lines() {
+                            eprintln!(
+                                "  {}{line}{}",
+                                crate::theme::err().dim,
+                                crate::theme::err().reset
+                            );
                         }
                     }
                     Err(e) => eprintln!("Error: {e}"),
@@ -1255,6 +1203,7 @@ fn repl_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::session::{command_reply_text, thinking_action_level};
     use crate::core::threads::tree_depths;
     use crate::term::render::turn_label;
 
