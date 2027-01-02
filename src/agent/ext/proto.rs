@@ -220,6 +220,10 @@ impl Outbound {
         crate::core::sync::lock(&self.inner.state).fatal.clone()
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        crate::core::sync::lock(&self.inner.state).closed
+    }
+
     pub(super) fn close(&self) {
         let mut state = crate::core::sync::lock(&self.inner.state);
         state.closed = true;
@@ -323,7 +327,7 @@ pub(super) fn lossy_lines<'a>(
 pub(super) fn reader_loop(
     stdout: impl std::io::Read,
     pending: &PendingMap,
-    dead: &AtomicBool,
+    dead: &Arc<AtomicBool>,
     oversized: &AtomicBool,
     tail: &Mutex<VecDeque<String>>,
     lanes: &Mutex<VecDeque<(String, String)>>,
@@ -391,6 +395,21 @@ pub(super) fn reader_loop(
                         ));
                     }
                 }
+                if kind == "interaction_request"
+                    && let Some(id) = value.get("id")
+                {
+                    let reply = json!({
+                        "id": id,
+                        "error": format!(
+                            "unsupported interaction_request frame version; this host writes v {FRAME_VERSION}"
+                        )
+                    });
+                    if let Err(error) = writer.push_control(frame_line(&reply)) {
+                        writer.fail(format!(
+                            "interaction_request error reply could not be delivered: {error}"
+                        ));
+                    }
+                }
                 if kind == "provider_event"
                     && let Some(id) = value.get("id").and_then(Value::as_u64)
                     && let Some(waiter) = crate::core::sync::lock(pending).remove(&id)
@@ -414,6 +433,14 @@ pub(super) fn reader_loop(
                 let id = value.get("id").unwrap_or(&empty).clone();
                 let params = value.get("params").unwrap_or(&empty).clone();
                 super::handle_model_request(model, model_allowed, &id, &params, writer, cancels);
+            } else if kind == "interaction_request" {
+                let empty = Value::Null;
+                let id = value.get("id").unwrap_or(&empty);
+                let method = value.get("method").unwrap_or(&empty);
+                let params = value.get("params").unwrap_or(&empty);
+                super::interaction::handle_interaction_request(
+                    model, id, method, params, writer, dead,
+                );
             } else if kind == "provider_event" {
                 let Some(id) = value.get("id").and_then(Value::as_u64) else {
                     let mut t = crate::core::sync::lock(tail);
